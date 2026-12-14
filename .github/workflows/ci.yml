@@ -1,8 +1,7 @@
 name: CI
 
+# Runs only when started by hand from the Actions tab, to save Actions minutes.
 on:
-  push:
-  pull_request:
   workflow_dispatch:
 
 env:
