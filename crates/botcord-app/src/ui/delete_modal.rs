@@ -8,12 +8,12 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use jiff::tz::TimeZone;
 
-use super::avatar::Avatar;
+use super::{avatar::Avatar, chat::Look};
 use crate::{messages::MessageStore, theme::ActiveColors};
 
 pub struct DeleteModal {
     store: Entity<MessageStore>,
-    message: Option<Rc<ChatMessage>>,
+    message: Option<(Rc<ChatMessage>, Look)>,
     focus: FocusHandle,
     tz: TimeZone,
 }
@@ -23,8 +23,8 @@ impl DeleteModal {
         Self { store, message: None, focus: cx.focus_handle(), tz: TimeZone::system() }
     }
 
-    pub fn show(&mut self, message: Rc<ChatMessage>, window: &mut Window, cx: &mut Context<Self>) {
-        self.message = Some(message);
+    pub fn show(&mut self, message: Rc<ChatMessage>, look: Look, window: &mut Window, cx: &mut Context<Self>) {
+        self.message = Some((message, look));
         window.focus(&self.focus, cx);
         cx.notify();
     }
@@ -36,7 +36,7 @@ impl DeleteModal {
     }
 
     fn confirm(&mut self, cx: &mut Context<Self>) {
-        if let Some(message) = self.message.take() {
+        if let Some((message, _)) = self.message.take() {
             self.store.update(cx, |store, cx| store.delete(message.channel_id, message.id, cx));
             cx.notify();
         }
@@ -45,7 +45,7 @@ impl DeleteModal {
 
 impl Render for DeleteModal {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let Some(message) = self.message.clone() else {
+        let Some((message, look)) = self.message.clone() else {
             return div().into_any_element();
         };
         let c = cx.colors();
@@ -63,7 +63,7 @@ impl Render for DeleteModal {
             .border_1()
             .border_color(c.border)
             .shadow_sm()
-            .child(Avatar::new(message.author.avatar_url.clone(), message.author.name.clone(), message.author.id.get()))
+            .child(Avatar::new(look.avatar_url.clone(), look.name.clone(), message.author.id.get()))
             .child(
                 div()
                     .flex_1()
@@ -76,7 +76,12 @@ impl Render for DeleteModal {
                             .flex()
                             .items_baseline()
                             .gap_2()
-                            .child(div().font_weight(FontWeight::MEDIUM).child(message.author.name.clone()))
+                            .child(
+                                div()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .when_some(look.color, |this, color| this.text_color(color))
+                                    .child(look.name.clone()),
+                            )
                             .child(
                                 div()
                                     .text_size(px(12.))

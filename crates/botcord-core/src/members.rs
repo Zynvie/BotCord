@@ -145,6 +145,42 @@ pub fn member_list(
     group_members(members, &roles)
 }
 
+/// How someone looks in a server's chat, as far as the cache knows: their
+/// name there, their picture and the colour of their highest coloured role.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AuthorLook {
+    pub name: Option<String>,
+    pub avatar_url: Option<String>,
+    pub color: Option<u32>,
+}
+
+/// `None` if they aren't a cached member of the server. Message history
+/// from Discord carries no member info, so this is where nicknames, server
+/// pictures and role colours come from.
+pub fn author_look(cache: &Cache, guild: Id<GuildMarker>, user: Id<UserMarker>, size: u16) -> Option<AuthorLook> {
+    let member = cache.member(guild, user)?;
+    let account = cache.user(user);
+    let name = member
+        .nick()
+        .map(str::to_owned)
+        .or_else(|| account.as_ref().map(|account| account.global_name.clone().unwrap_or_else(|| account.name.clone())));
+    let avatar_url = match member.avatar() {
+        Some(hash) => Some(member_avatar_url(guild, user, hash, size)),
+        None => account.as_ref().map(|account| avatar_url(user, account.avatar, size)),
+    };
+    Some(AuthorLook { name, avatar_url, color: role_color(cache, member.roles()) })
+}
+
+/// The colour of the highest role that has one, like names in Discord.
+pub fn role_color(cache: &Cache, roles: &[Id<RoleMarker>]) -> Option<u32> {
+    roles
+        .iter()
+        .filter_map(|id| cache.role(*id))
+        .filter(|role| role.colors.primary_color != 0)
+        .max_by_key(|role| (role.position, Reverse(role.id)))
+        .map(|role| role.colors.primary_color)
+}
+
 /// Sorts members into sections: online members under their highest hoisted
 /// role, or "Online"; then everyone offline. Without presences everyone
 /// counts as online, and the catch-all section is called "Members".

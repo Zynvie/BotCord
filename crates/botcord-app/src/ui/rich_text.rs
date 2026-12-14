@@ -124,10 +124,36 @@ impl RenderOnce for RichText {
             }
             highlights.push((start..range.end, piece(n)));
         }
+        // GPUI fills a highlight's background the whole line high with square
+        // corners. Mentions want a shorter, slightly rounded box, so those
+        // backgrounds are drawn behind the text instead.
+        let mut boxes = Vec::new();
+        if self.align == TextAlign::Left {
+            for (range, style) in &mut highlights {
+                if let Some(color) = style.background_color.take() {
+                    boxes.push((range.clone(), color));
+                }
+            }
+        }
         // GPUI wants highlights in text order.
         highlights.sort_by_key(|(range, _)| range.start);
         let text = StyledText::new(self.text).with_highlights(highlights);
         let layout = text.layout().clone();
+        let backgrounds = (!boxes.is_empty()).then(|| {
+            let layout = layout.clone();
+            canvas(
+                |_, _, _| {},
+                move |_, _, window, _| {
+                    for (range, color) in &boxes {
+                        for bounds in range_bounds(&layout, range.clone()) {
+                            window.paint_quad(fill(bounds, *color).corner_radii(px(3.)));
+                        }
+                    }
+                },
+            )
+            .absolute()
+            .inset_0()
+        });
         state.update(cx, |state, _| state.layout = Some(layout.clone()));
         let hovered = state;
         let align = self.align;
@@ -165,8 +191,50 @@ impl RenderOnce for RichText {
                     None => {}
                 }
             })
+            .relative()
+            .children(backgrounds)
             .child(text)
     }
+}
+
+/// How far a mention's box stays from the top and bottom of its line.
+const BOX_INSET: Pixels = px(1.5);
+/// How far it reaches past the text on either side.
+const BOX_PAD: Pixels = px(2.);
+
+/// The boxes behind a range of left-aligned text, one per row it's on.
+fn range_bounds(layout: &TextLayout, range: Range<usize>) -> Vec<Bounds<Pixels>> {
+    let mut out = Vec::new();
+    let origin = layout.bounds().origin;
+    let line_height = layout.line_height();
+    let mut line_start = 0;
+    let mut y = px(0.);
+    for line in layout.line_layouts() {
+        let line_end = line_start + line.len();
+        let mut row_starts = vec![0];
+        for boundary in &line.wrap_boundaries {
+            row_starts.push(line.unwrapped_layout.runs[boundary.run_ix].glyphs[boundary.glyph_ix].index);
+        }
+        for (row, &row_start) in row_starts.iter().enumerate() {
+            let row_end = row_starts.get(row + 1).copied().unwrap_or(line.len());
+            let start = range.start.max(line_start + row_start);
+            let end = range.end.min(line_start + row_end);
+            if start < end {
+                let x = |ix: usize| line.unwrapped_layout.x_for_index(ix - line_start) - line.unwrapped_layout.x_for_index(row_start);
+                let top = y + line_height * row as f32 + BOX_INSET;
+                out.push(Bounds::from_corners(
+                    origin + point(x(start) - BOX_PAD, top),
+                    origin + point(x(end) + BOX_PAD, top + line_height - BOX_INSET * 2.),
+                ));
+            }
+        }
+        y += line_height * row_starts.len() as f32;
+        line_start = line_end + 1;
+        if line_start > range.end {
+            break;
+        }
+    }
+    out
 }
 
 #[derive(Default)]

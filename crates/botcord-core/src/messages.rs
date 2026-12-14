@@ -118,8 +118,8 @@ fn author(message: &Message) -> Author {
         .or_else(|| user.global_name.clone())
         .unwrap_or_else(|| user.name.clone());
     let avatar_url = match (member.and_then(|member| member.avatar), message.guild_id) {
-        (Some(hash), Some(guild)) => member_avatar_url(guild, user.id, hash, 80),
-        _ => avatar_url(user.id, user.avatar, 80),
+        (Some(hash), Some(guild)) => member_avatar_url(guild, user.id, hash, 128),
+        _ => avatar_url(user.id, user.avatar, 128),
     };
     Author { id: user.id, name, avatar_url, bot: user.bot }
 }

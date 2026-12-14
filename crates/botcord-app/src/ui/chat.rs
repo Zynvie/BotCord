@@ -4,6 +4,7 @@ use std::{collections::HashMap, rc::Rc, time::Duration};
 
 use botcord_core::{
     guilds::{self, SidebarChannel},
+    members,
     messages::{self, Author, Body, ChatMessage, ReplyPreview, Segment},
     session::{Cache, ReplyTo},
 };
@@ -154,7 +155,8 @@ impl ChatView {
                 MessageAction::Reply(message) => this.reply_to(message.clone(), window, cx),
                 MessageAction::Delete(message) => {
                     let message = message.clone();
-                    this.delete.update(cx, |delete, cx| delete.show(message, window, cx));
+                    let look = look(&message.author, this.session.read(cx).selected_guild, &this.session, cx);
+                    this.delete.update(cx, |delete, cx| delete.show(message, look, window, cx));
                 }
                 MessageAction::EditEnded => this.composer.update(cx, |composer, cx| composer.focus(window, cx)),
             }),
@@ -255,7 +257,7 @@ impl ChatView {
             return;
         }
         let Status::Ready(user) = &self.session.read(cx).status else { return };
-        let author = Author { id: Id::new(user.id), name: user.name.clone(), avatar_url: user.avatar_url(80), bot: true };
+        let author = Author { id: Id::new(user.id), name: user.name.clone(), avatar_url: user.avatar_url(128), bot: true };
         let content = content.to_owned();
         let reply = self.replying.take().map(|replying| {
             let original = &replying.message;
@@ -361,7 +363,9 @@ impl ChatView {
                         .gap_1()
                         .min_w_0()
                         .child("Replying to")
-                        .child(div().truncate().font_weight(FontWeight::SEMIBOLD).text_color(c.text).child(replying.message.author.name.clone())),
+                        .child(div().truncate().font_weight(FontWeight::SEMIBOLD).text_color(c.text).child(
+                            look(&replying.message.author, self.session.read(cx).selected_guild, &self.session, cx).name,
+                        )),
                 )
                 .child(
                     div()
@@ -1071,7 +1075,10 @@ fn message_row(
                         .justify_center()
                         .child(Icon::new(IconName::ArrowRight).size(px(16.)).text_color(c.success)),
                 )
-                .child(div().font_weight(FontWeight::MEDIUM).child(message.author.name.clone()))
+                .child({
+                    let look = look(&message.author, context.guild, &context.session, cx);
+                    div().font_weight(FontWeight::MEDIUM).when_some(look.color, |this, color| this.text_color(color)).child(look.name)
+                })
                 .child(div().text_color(c.text_muted).child(text.clone()))
                 .child(timestamp(messages::format_timestamp(message.timestamp, now, tz), cx))
                 .children(tools),
@@ -1157,6 +1164,7 @@ fn message_row(
     }
 
     let author = &message.author;
+    let author_look = look(author, context.guild, &context.session, cx);
     // Clicking someone's picture or name opens their profile beside it.
     let open_profile = |element: Stateful<Div>| {
         let Some((popout, guild)) = profile.clone() else { return element };
@@ -1170,7 +1178,7 @@ fn message_row(
     let avatar_top = if reply.is_some() { px(4.) + REPLY_HEIGHT } else { px(4.) };
     div().pt_4().child(
         row.child(open_profile(div().id(("author-avatar", id)).absolute().left_4().top(avatar_top)).child(
-            Avatar::new(author.avatar_url.clone(), author.name.clone(), author.id.get()),
+            Avatar::new(author_look.avatar_url.clone(), author_look.name.clone(), author.id.get()),
         ))
         .children(reply)
         .child(
@@ -1178,13 +1186,40 @@ fn message_row(
                 .flex()
                 .items_center()
                 .gap_2()
-                .child(open_profile(div().id(("author-name", id))).font_weight(FontWeight::MEDIUM).child(author.name.clone()))
+                .child(
+                    open_profile(div().id(("author-name", id)))
+                        .font_weight(FontWeight::MEDIUM)
+                        .when_some(author_look.color, |this, color| this.text_color(color))
+                        .hover(|this| this.underline())
+                        .child(author_look.name.clone()),
+                )
                 .when(author.bot, |this| this.child(app_badge(cx)))
                 .child(timestamp(messages::format_timestamp(message.timestamp, now, tz), cx)),
         )
         .child(content)
         .children(tools),
     )
+}
+
+/// How an author shows up where their message is.
+#[derive(Clone)]
+pub struct Look {
+    pub name: SharedString,
+    pub avatar_url: SharedString,
+    pub color: Option<Hsla>,
+}
+
+/// The author's nickname, server picture and role colour from the cache,
+/// falling back to what came with the message: fetched history doesn't say
+/// who's a member of what.
+pub fn look(author: &Author, guild: Option<Id<GuildMarker>>, session: &Entity<SessionModel>, cx: &App) -> Look {
+    let cached = guild.zip(session.read(cx).cache()).and_then(|(guild, cache)| members::author_look(cache, guild, author.id, 128));
+    let cached = cached.as_ref();
+    Look {
+        name: cached.and_then(|look| look.name.clone()).unwrap_or_else(|| author.name.clone()).into(),
+        avatar_url: cached.and_then(|look| look.avatar_url.clone()).unwrap_or_else(|| author.avatar_url.clone()).into(),
+        color: cached.and_then(|look| look.color).map(|color| rgb(color).into()),
+    }
 }
 
 type ClickHandler = Box<dyn Fn(&ClickEvent, &mut Window, &mut App)>;
@@ -1351,9 +1386,17 @@ fn reply_line(reply: &ReplyPreview, message: &ChatMessage, context: &RowContext,
                 plain_text(text, mentions, context, cx)
             };
             let (view, channel, original) = (context.view.clone(), message.channel_id, *id);
+            let author_look = look(author, context.guild, &context.session, cx);
             line.cursor_pointer()
-                .child(Avatar::new(author.avatar_url.clone(), author.name.clone(), author.id.get()).size(px(16.)))
-                .child(div().flex_none().font_weight(FontWeight::MEDIUM).text_color(c.text).opacity(0.85).child(format!("@{}", author.name)))
+                .child(Avatar::new(author_look.avatar_url.clone(), author_look.name.clone(), author.id.get()).size(px(16.)))
+                .child(
+                    div()
+                        .flex_none()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(author_look.color.unwrap_or(c.text))
+                        .opacity(0.85)
+                        .child(format!("@{}", author_look.name)),
+                )
                 .child(div().min_w_0().truncate().hover(|this| this.text_color(c.text)).child(text))
                 .on_click(move |_, _, cx| {
                     view.update(cx, |view, cx| view.jump_to(channel, original, cx)).ok();
