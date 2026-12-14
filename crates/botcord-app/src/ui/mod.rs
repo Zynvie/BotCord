@@ -2,12 +2,13 @@ mod channel_sidebar;
 mod chat;
 mod login;
 mod member_list;
+pub mod rich_text;
 mod server_rail;
 mod title_bar;
 mod user_panel;
 
 use botcord_core::session::BotUser;
-use gpui_kit::component::window_border;
+use gpui_kit::component::{window_border, window_corner_radii};
 use gpui_kit::*;
 
 use crate::{
@@ -35,8 +36,9 @@ impl AppShell {
 }
 
 impl Render for AppShell {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let c = cx.colors();
+        let radii = window_corner_radii(window, cx);
         let body = match &self.session.read(cx).status {
             Status::Ready(user) => main_layout(user.clone(), self.session.clone()).into_any_element(),
             Status::Connecting if !self.login_was_shown(cx) => login::ConnectingScreen.into_any_element(),
@@ -49,6 +51,11 @@ impl Render for AppShell {
                 .flex()
                 .flex_col()
                 .bg(c.base)
+                .rounded_tl(radii.top_left)
+                .rounded_tr(radii.top_right)
+                .rounded_bl(radii.bottom_left)
+                .rounded_br(radii.bottom_right)
+                .font_family(crate::assets::UI_FONT)
                 .text_color(c.text)
                 .text_size(px(14.))
                 .child(title_bar::TitleBar)

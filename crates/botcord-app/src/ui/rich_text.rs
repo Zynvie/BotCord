@@ -1,0 +1,200 @@
+//! Text with inline links.
+//!
+//! GPUI's own `InteractiveText` maps the mouse to a character without taking
+//! centred or right-aligned text into account, so its links react in the
+//! wrong place there. [`RichText`] does that mapping itself.
+
+use std::ops::Range;
+
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::*;
+
+use crate::theme::ActiveColors;
+
+/// A paragraph built from plain pieces and links, e.g.
+/// `RichText::new("hint").text("See the ").link("docs", URL).text(".")`.
+#[derive(IntoElement)]
+pub struct RichText {
+    id: ElementId,
+    text: String,
+    links: Vec<(Range<usize>, SharedString)>,
+    align: TextAlign,
+}
+
+impl RichText {
+    pub fn new(id: impl Into<ElementId>) -> Self {
+        Self { id: id.into(), text: String::new(), links: Vec::new(), align: TextAlign::Left }
+    }
+
+    pub fn text(mut self, text: &str) -> Self {
+        self.text.push_str(text);
+        self
+    }
+
+    pub fn link(mut self, text: &str, url: impl Into<SharedString>) -> Self {
+        let start = self.text.len();
+        self.text.push_str(text);
+        self.links.push((start..self.text.len(), url.into()));
+        self
+    }
+
+    pub fn align(mut self, align: TextAlign) -> Self {
+        self.align = align;
+        self
+    }
+}
+
+impl RenderOnce for RichText {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let link_color = cx.colors().link;
+        let state = window.use_keyed_state(self.id.clone(), cx, |_, _| State::default());
+        let hovered_link = state.read(cx).hovered;
+        // Where the text wrapped last frame. The underline only shows once the
+        // mouse is over a link, so the previous layout is always there by then.
+        let wraps = match (&state.read(cx).layout, hovered_link) {
+            (Some(layout), Some(_)) => wrap_indices(layout),
+            _ => Vec::new(),
+        };
+
+        let mut highlights = Vec::new();
+        for (ix, (range, _)) in self.links.iter().enumerate() {
+            let hovered = hovered_link == Some(ix);
+            let style = HighlightStyle {
+                color: Some(link_color),
+                underline: hovered.then(|| UnderlineStyle { thickness: px(1.), ..Default::default() }),
+                ..Default::default()
+            };
+            // GPUI draws an underline that carries on past a line wrap from the
+            // wrong x in centred text. One that ends at the wrap and starts again
+            // is drawn right, so split the link there.
+            // Equal neighbouring styles get merged back together, so every
+            // other piece names the underline colour explicitly. It's the same
+            // colour either way.
+            let piece = |n: usize| HighlightStyle {
+                underline: style.underline.map(|underline| UnderlineStyle {
+                    color: (n % 2 == 1).then_some(link_color),
+                    ..underline
+                }),
+                ..style
+            };
+            let mut start = range.start;
+            let mut n = 0;
+            for &wrap in wraps.iter().filter(|&&wrap| hovered && range.start < wrap && wrap < range.end) {
+                highlights.push((start..wrap, piece(n)));
+                start = wrap;
+                n += 1;
+            }
+            highlights.push((start..range.end, piece(n)));
+        }
+        let text = StyledText::new(self.text).with_highlights(highlights);
+        let layout = text.layout().clone();
+        state.update(cx, |state, _| state.layout = Some(layout.clone()));
+        let hovered = state;
+        let align = self.align;
+        let ranges: Vec<_> = self.links.iter().map(|(range, _)| range.clone()).collect();
+        let urls: Vec<_> = self.links.into_iter().map(|(_, url)| url).collect();
+
+        div()
+            .id(self.id)
+            .map(|this| match align {
+                TextAlign::Left => this,
+                TextAlign::Center => this.text_center(),
+                TextAlign::Right => this.text_right(),
+            })
+            .when(hovered_link.is_some(), |this| this.cursor_pointer())
+            .on_mouse_move({
+                let hovered = hovered.clone();
+                move |event, _, cx| {
+                    let link = index_for_position(&layout, event.position, align)
+                        .and_then(|index| ranges.iter().position(|range| range.contains(&index)));
+                    set_hovered(&hovered, link, cx);
+                }
+            })
+            .on_hover({
+                let hovered = hovered.clone();
+                move |is_hovered, _, cx| {
+                    if !is_hovered {
+                        set_hovered(&hovered, None, cx);
+                    }
+                }
+            })
+            .on_click(move |_, _, cx| {
+                if let Some(url) = hovered.read(cx).hovered.and_then(|ix| urls.get(ix)) {
+                    cx.open_url(url);
+                }
+            })
+            .child(text)
+    }
+}
+
+#[derive(Default)]
+struct State {
+    /// The link under the mouse.
+    hovered: Option<usize>,
+    /// The text's layout from the last frame.
+    layout: Option<TextLayout>,
+}
+
+fn set_hovered(state: &Entity<State>, link: Option<usize>, cx: &mut App) {
+    state.update(cx, |state, cx| {
+        if state.hovered != link {
+            state.hovered = link;
+            cx.notify();
+        }
+    });
+}
+
+/// Byte indices where a wrapped row starts, across all lines of the text.
+fn wrap_indices(layout: &TextLayout) -> Vec<usize> {
+    let mut indices = Vec::new();
+    let mut line_start = 0;
+    for line in layout.line_layouts() {
+        for boundary in &line.wrap_boundaries {
+            let glyph = &line.unwrapped_layout.runs[boundary.run_ix].glyphs[boundary.glyph_ix];
+            indices.push(line_start + glyph.index);
+        }
+        line_start += line.len() + 1;
+    }
+    indices
+}
+
+/// The byte index of the character under `position`, if any, for text laid
+/// out with the given alignment.
+fn index_for_position(layout: &TextLayout, position: Point<Pixels>, align: TextAlign) -> Option<usize> {
+    let bounds = layout.bounds();
+    let line_height = layout.line_height();
+    if position.y < bounds.top() {
+        return None;
+    }
+
+    // Find the visual row under the mouse, then undo that row's alignment
+    // shift the same way GPUI applies it when painting.
+    let mut line_top = bounds.top();
+    for line in layout.line_layouts() {
+        let rows = line.wrap_boundaries.len() + 1;
+        let line_bottom = line_top + line_height * rows as f32;
+        if position.y > line_bottom {
+            line_top = line_bottom;
+            continue;
+        }
+
+        let row = (((position.y - line_top) / line_height) as usize).min(rows - 1);
+        let glyph_x = |boundary: &WrapBoundary| {
+            line.unwrapped_layout.runs[boundary.run_ix].glyphs[boundary.glyph_ix].position.x
+        };
+        let row_start = if row == 0 { px(0.) } else { glyph_x(&line.wrap_boundaries[row - 1]) };
+        let row_end = line
+            .wrap_boundaries
+            .get(row)
+            .map(glyph_x)
+            .unwrap_or(line.unwrapped_layout.width);
+        let row_width = row_end - row_start;
+        let shift = match align {
+            TextAlign::Left => px(0.),
+            TextAlign::Center => (bounds.size.width - row_width) / 2.,
+            TextAlign::Right => bounds.size.width - row_width,
+        };
+        return layout.index_for_position(point(position.x - shift, position.y)).ok();
+    }
+    None
+}

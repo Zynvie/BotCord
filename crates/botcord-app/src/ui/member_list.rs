@@ -1,3 +1,4 @@
+use gpui_kit::component::window_corner_radii;
 use gpui_kit::*;
 
 use super::section_label;
@@ -8,8 +9,10 @@ use crate::theme::ActiveColors;
 pub struct MemberList;
 
 impl RenderOnce for MemberList {
-    fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let c = cx.colors();
+        // It sits in the window's bottom-right corner, which may be rounded.
+        let radii = window_corner_radii(window, cx);
 
         div()
             .w(px(240.))
@@ -20,6 +23,7 @@ impl RenderOnce for MemberList {
             .pt_4()
             .px_2()
             .bg(c.sidebar)
+            .rounded_br(radii.bottom_right)
             .border_t_1()
             .border_color(c.border)
             .child(section_label("Members", cx))

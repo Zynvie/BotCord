@@ -22,13 +22,14 @@ pub fn run(options: RunOptions) {
     let RunOptions { session_source } = options;
     tracing_subscriber::fmt()
         .with_env_filter(
-            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("warn,botcord=info")),
+            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("warn,botcord=info,gpui::text_system=error,gpui_component::theme::mono_font=error")),
         )
         .init();
 
     gpui_kit::application()
         .with_assets(assets::Assets)
         .run(move |cx: &mut App| {
+            assets::load_fonts(cx);
             gpui_kit::init(cx);
             Theme::change(ThemeMode::Dark, None, cx);
             let colors = theme::Colors::dark();
@@ -41,6 +42,13 @@ pub fn run(options: RunOptions) {
                 window_min_size: Some(size(px(940.), px(500.))),
                 window_decorations: Some(WindowDecorations::Client),
                 app_id: Some(APP_ID.into()),
+                // The window border draws a soft shadow around the window on
+                // Linux, which needs a transparent window or X11 paints it black.
+                window_background: if cfg!(target_os = "linux") {
+                    WindowBackgroundAppearance::Transparent
+                } else {
+                    WindowBackgroundAppearance::Opaque
+                },
                 ..TitleBar::window_options()
             };
 

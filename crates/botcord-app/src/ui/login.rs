@@ -1,12 +1,16 @@
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
+use super::rich_text::RichText;
 use crate::{
-    assets::APP_ICON,
+    assets::LOGO,
     session::{SessionModel, Status},
     theme::ActiveColors,
 };
+
+const DEVELOPER_PORTAL: &str = "https://discord.com/developers/applications";
 
 /// Asks for a bot token. Shown whenever no bot is logged in.
 pub struct LoginView {
@@ -59,7 +63,6 @@ impl Render for LoginView {
             .flex()
             .items_center()
             .justify_center()
-            .bg(c.base)
             .child(
                 div()
                     .w(px(440.))
@@ -78,7 +81,7 @@ impl Render for LoginView {
                             .flex_col()
                             .items_center()
                             .gap_2()
-                            .child(img(APP_ICON).size(px(64.)))
+                            .child(svg().path(LOGO).w(px(64.)).h(px(49.)).text_color(c.text))
                             .child(
                                 div()
                                     .text_size(px(24.))
@@ -86,10 +89,13 @@ impl Render for LoginView {
                                     .child("Log in to BotCord"),
                             )
                             .child(
-                                div()
-                                    .text_center()
-                                    .text_color(c.text_muted)
-                                    .child("Use the token from your bot's page in the Discord Developer Portal."),
+                                div().text_color(c.text_muted).child(
+                                    RichText::new("portal-hint")
+                                        .text("Use the token from your bot's page in the ")
+                                        .link("Discord Developer Portal", DEVELOPER_PORTAL)
+                                        .text(".")
+                                        .align(TextAlign::Center),
+                                ),
                             ),
                     )
                     .child(
@@ -115,13 +121,8 @@ impl Render for LoginView {
                             .label("Log in")
                             .loading(busy)
                             .w_full()
+                            .when(!busy, |button| button.cursor_pointer())
                             .on_click(cx.listener(|this, _, window, cx| this.submit(window, cx))),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(12.))
-                            .text_color(c.text_muted)
-                            .child("The token is kept in your system keyring, never in a plain file."),
                     ),
             )
     }
@@ -141,8 +142,7 @@ impl RenderOnce for ConnectingScreen {
             .items_center()
             .justify_center()
             .gap_4()
-            .bg(c.base)
-            .child(img(APP_ICON).size(px(72.)))
+            .child(svg().path(LOGO).w(px(72.)).h(px(55.)).text_color(c.text))
             .child(div().text_color(c.text_muted).child("Connecting to Discord…"))
     }
 }

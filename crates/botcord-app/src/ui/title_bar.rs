@@ -2,7 +2,7 @@ use botcord_core::APP_NAME;
 use gpui_kit::component::TitleBar as KitTitleBar;
 use gpui_kit::*;
 
-use crate::{assets::APP_ICON, theme::ActiveColors};
+use crate::{assets::LOGO, theme::ActiveColors};
 
 #[derive(IntoElement)]
 pub struct TitleBar;
@@ -19,7 +19,7 @@ impl RenderOnce for TitleBar {
                 .text_size(px(13.))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(c.text_muted)
-                .child(img(APP_ICON).size(px(16.)))
+                .child(svg().path(LOGO).w(px(16.)).h(px(12.)).text_color(c.text))
                 .child(APP_NAME),
         )
     }

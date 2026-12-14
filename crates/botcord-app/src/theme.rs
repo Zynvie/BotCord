@@ -18,6 +18,7 @@ pub struct Colors {
     pub text: Hsla,
     pub text_muted: Hsla,
     pub accent: Hsla,
+    pub link: Hsla,
     pub danger: Hsla,
 }
 
@@ -37,6 +38,7 @@ impl Colors {
             text: rgb(0xececf1).into(),
             text_muted: rgb(0xa3a3ad).into(),
             accent: rgb(0x6d74e8).into(),
+            link: rgb(0x8f9bff).into(),
             danger: rgb(0xf2606a).into(),
         }
     }
@@ -67,5 +69,6 @@ pub fn apply_to_components(colors: &Colors, cx: &mut App) {
         theme.button_primary_active = active;
         theme.button_primary_foreground = white();
         theme.ring = accent;
+        theme.font_family = crate::assets::UI_FONT.into();
     });
 }
