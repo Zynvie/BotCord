@@ -2,6 +2,8 @@
 //! the left, opened from the server's menu. Each section checks what the
 //! bot may do, since a bot only ever has the permissions its roles give it.
 
+mod audit_log;
+mod bans;
 mod overview;
 mod roles;
 
@@ -38,6 +40,8 @@ const RADIUS: f32 = 12.;
 pub enum Section {
     Overview,
     Roles,
+    AuditLog,
+    Bans,
 }
 
 impl Section {
@@ -45,6 +49,8 @@ impl Section {
         match self {
             Self::Overview => "Overview",
             Self::Roles => "Roles",
+            Self::AuditLog => "Audit Log",
+            Self::Bans => "Bans",
         }
     }
 
@@ -52,6 +58,8 @@ impl Section {
         match self {
             Self::Overview => IconName::Settings,
             Self::Roles => IconName::Shield,
+            Self::AuditLog => IconName::ScrollText,
+            Self::Bans => IconName::Gavel,
         }
     }
 
@@ -60,6 +68,8 @@ impl Section {
         match self {
             Self::Overview => Permissions::MANAGE_GUILD,
             Self::Roles => Permissions::MANAGE_ROLES,
+            Self::AuditLog => Permissions::VIEW_AUDIT_LOG,
+            Self::Bans => Permissions::BAN_MEMBERS,
         }
     }
 
@@ -67,12 +77,14 @@ impl Section {
         match self {
             Self::Overview => "Manage Server",
             Self::Roles => "Manage Roles",
+            Self::AuditLog => "View Audit Log",
+            Self::Bans => "Ban Members",
         }
     }
 }
 
 /// The groups of the nav, as Discord groups them.
-const GROUPS: &[(Option<&str>, &[Section])] = &[(None, &[Section::Overview, Section::Roles])];
+const GROUPS: &[(Option<&str>, &[Section])] = &[(None, &[Section::Overview, Section::Roles]), (Some("Moderation"), &[Section::AuditLog, Section::Bans])];
 
 type ConfirmAction = Rc<dyn Fn(&mut ServerSettings, &mut Window, &mut Context<ServerSettings>)>;
 
@@ -112,6 +124,8 @@ pub struct ServerSettings {
     confirm: Option<Confirm>,
     overview: overview::Overview,
     roles: roles::RolesPage,
+    audit: audit_log::AuditPage,
+    bans: bans::BansPage,
     /// Where each dropdown was drawn, so its menu opens under it.
     selects: RefCell<HashMap<&'static str, Spot>>,
     _watch: Vec<Subscription>,
@@ -138,6 +152,8 @@ impl ServerSettings {
         Self {
             overview: overview::Overview::new(window, cx),
             roles: roles::RolesPage::new(window, cx),
+            audit: audit_log::AuditPage::default(),
+            bans: bans::BansPage::new(window, cx),
             session,
             guild: None,
             section: Section::Overview,
@@ -157,6 +173,8 @@ impl ServerSettings {
         self.clear_state();
         self.overview.load(guild, &self.session, window, cx);
         self.roles.close_editor();
+        self.audit.clear();
+        self.bans.clear();
         window.focus(&self.focus, cx);
         cx.notify();
     }
@@ -190,6 +208,8 @@ impl ServerSettings {
             match section {
                 Section::Overview => self.overview.load(guild, &self.session, window, cx),
                 Section::Roles => self.roles.close_editor(),
+                Section::AuditLog => self.load_audit(false, window, cx),
+                Section::Bans => self.load_bans(window, cx),
             }
         }
         cx.notify();
@@ -206,6 +226,7 @@ impl ServerSettings {
         match self.section {
             Section::Overview => self.overview.dirty(guild, &self.session, cx),
             Section::Roles => self.roles.dirty(guild, &self.session, cx),
+            Section::AuditLog | Section::Bans => false,
         }
     }
 
@@ -238,6 +259,7 @@ impl ServerSettings {
                     this.roles.saved(&role);
                 }, window, cx);
             }
+            Section::AuditLog | Section::Bans => {}
         }
         cx.notify();
     }
@@ -249,6 +271,7 @@ impl ServerSettings {
         match self.section {
             Section::Overview => self.overview.load(guild, &self.session, window, cx),
             Section::Roles => self.roles.reset(guild, &self.session, window, cx),
+            Section::AuditLog | Section::Bans => {}
         }
         cx.notify();
     }
@@ -476,6 +499,8 @@ impl ServerSettings {
             Section::Overview => self.render_overview(guild, allowed, cx).into_any_element(),
             Section::Roles if full_page => self.render_role_editor(guild, window, cx).into_any_element(),
             Section::Roles => self.render_roles(guild, cx).into_any_element(),
+            Section::AuditLog => self.render_audit_log(guild, allowed, cx).into_any_element(),
+            Section::Bans => self.render_bans(allowed, cx).into_any_element(),
         };
         let notice = (!allowed).then(|| {
             div()
@@ -490,7 +515,7 @@ impl ServerSettings {
                 .text_size(px(14.))
                 .text_color(c.text_muted)
                 .child(Icon::new(IconName::Lock).size(px(16.)))
-                .child(format!("The bot needs the {} permission to change these.", section.needs_name()))
+                .child(format!("The bot needs the {} permission to {} these.", section.needs_name(), if matches!(section, Section::AuditLog | Section::Bans) { "see" } else { "change" }))
         });
         let error = self.error.clone().filter(|_| !self.dirty(cx)).map(|error| error_banner(error, cx));
         let dirty = self.dirty(cx);

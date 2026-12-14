@@ -47,7 +47,7 @@ fn send(api: &Arc<dyn Api>, method: RawMethod, path: String, body: Option<Value>
     })
 }
 
-fn send_json<T: DeserializeOwned + Send + 'static>(
+pub(crate) fn send_json<T: DeserializeOwned + Send + 'static>(
     api: &Arc<dyn Api>,
     method: RawMethod,
     path: String,
@@ -61,7 +61,7 @@ fn send_json<T: DeserializeOwned + Send + 'static>(
     })
 }
 
-fn send_empty(api: &Arc<dyn Api>, method: RawMethod, path: String, body: Option<Value>, reason: Option<String>) -> ApiFuture<()> {
+pub(crate) fn send_empty(api: &Arc<dyn Api>, method: RawMethod, path: String, body: Option<Value>, reason: Option<String>) -> ApiFuture<()> {
     let call = send(api, method, path, body, reason);
     Box::pin(async move { call.await.map(drop) })
 }
