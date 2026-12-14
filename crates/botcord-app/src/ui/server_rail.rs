@@ -4,7 +4,13 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use super::LEFT_COLUMN_BOTTOM_SPACE;
-use crate::{assets::APP_ICON, session::SessionModel, theme::ActiveColors};
+use crate::{assets::LOGO, session::SessionModel, theme::ActiveColors};
+
+const TILE: f32 = 48.;
+/// A critically damped spring: quick, with no wobble.
+const SHAPE_SPRING: SpringConfig = SpringConfig::new(700., 53., 1.);
+/// The pill on the left bounces a little, like Discord's.
+const PILL_SPRING: SpringConfig = SpringConfig::new(600., 34., 1.);
 
 /// The column of server icons on the far left.
 #[derive(IntoElement)]
@@ -13,7 +19,7 @@ pub struct ServerRail {
 }
 
 impl RenderOnce for ServerRail {
-    fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let c = cx.colors();
         let model = self.session.read(cx);
         let selected = model.selected_guild;
@@ -28,6 +34,11 @@ impl RenderOnce for ServerRail {
             })
             .unwrap_or_default();
 
+        let home = ServerTile::new("home", window, cx)
+            .tooltip("Direct Messages")
+            .render(false, c.card, c.accent, cx)
+            .child(svg().path(LOGO).w(px(28.)).h(px(21.)).text_color(c.text));
+
         div()
             .id("server-rail")
             .w(px(72.))
@@ -39,71 +50,155 @@ impl RenderOnce for ServerRail {
             .pt(px(6.))
             .pb(LEFT_COLUMN_BOTTOM_SPACE)
             .overflow_y_scroll()
-            .child(
-                div()
-                    .id("home")
-                    .size(px(48.))
-                    .flex_none()
-                    .rounded(px(24.))
-                    .bg(c.card)
-                    .hover(|style| style.rounded(px(16.)))
-                    .cursor_pointer()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .tooltip(|window, cx| Tooltip::new("Direct Messages").build(window, cx))
-                    .child(img(APP_ICON).size(px(32.))),
-            )
+            .child(home)
             .child(div().w(px(32.)).h(px(2.)).flex_none().rounded(px(1.)).bg(c.border))
             .children(servers.into_iter().map(|server| {
-                let is_selected = selected == Some(server.id);
-                let session = self.session.clone();
                 let id = server.id;
-                let name: SharedString = server.name.clone().into();
-                let group = SharedString::from(format!("server-{id}"));
-
-                div()
-                    .relative()
-                    .w(px(72.))
-                    .flex_none()
-                    .flex()
-                    .justify_center()
-                    .group(group.clone())
-                    .child(
-                        div()
-                            .absolute()
-                            .left_0()
-                            .top(px(if is_selected { 4. } else { 20. }))
-                            .w(px(4.))
-                            .h(px(if is_selected { 40. } else { 8. }))
-                            .rounded_r(px(4.))
-                            .bg(c.text)
-                            .when(!is_selected, |pill| {
-                                pill.invisible().group_hover(group.clone(), |style| style.visible().top(px(14.)).h(px(20.)))
-                            }),
-                    )
-                    .child(
-                        div()
-                            .id(ElementId::Name(format!("guild-{id}").into()))
-                            .size(px(48.))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .cursor_pointer()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_size(px(15.))
-                            .when(is_selected, |tile| tile.rounded(px(16.)).bg(c.accent))
-                            .when(!is_selected, |tile| {
-                                tile.rounded(px(24.))
-                                    .bg(c.card)
-                                    .hover(|style| style.rounded(px(16.)).bg(c.accent))
-                            })
-                            .tooltip(move |window, cx| Tooltip::new(name.clone()).build(window, cx))
-                            .on_click(move |_, _, cx| {
-                                session.update(cx, |session, cx| session.select_guild(id, cx))
-                            })
-                            .child(guilds::initials(&server.name)),
-                    )
+                let session = self.session.clone();
+                ServerTile::new(format!("guild-{id}"), window, cx)
+                    .tooltip(server.name.clone())
+                    .on_click(move |cx| session.update(cx, |session, cx| session.select_guild(id, cx)))
+                    .render(selected == Some(id), c.card, c.accent, cx)
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_size(px(15.))
+                    .child(guilds::initials(&server.name))
             }))
     }
+}
+
+type ClickHandler = Box<dyn Fn(&mut App)>;
+
+/// One round button in the server bar. It turns into a rounded square and
+/// grows a pill on its left when hovered or selected, springing between the
+/// two instead of snapping.
+struct ServerTile {
+    id: SharedString,
+    hovered: Entity<bool>,
+    tooltip: Option<SharedString>,
+    on_click: Option<ClickHandler>,
+}
+
+impl ServerTile {
+    fn new(id: impl Into<SharedString>, window: &mut Window, cx: &mut App) -> Self {
+        let id = id.into();
+        let hovered = window.use_keyed_state(SharedString::from(format!("{id}-hovered")), cx, |_, _| false);
+        Self { id, hovered, tooltip: None, on_click: None }
+    }
+
+    fn tooltip(mut self, text: impl Into<SharedString>) -> Self {
+        self.tooltip = Some(text.into());
+        self
+    }
+
+    fn on_click(mut self, handler: impl Fn(&mut App) + 'static) -> Self {
+        self.on_click = Some(Box::new(handler));
+        self
+    }
+
+    /// Lays out the tile; the caller adds what goes inside it.
+    fn render(self, selected: bool, idle_bg: Hsla, active_bg: Hsla, cx: &App) -> TileContent {
+        let c = cx.colors();
+        let hovered = *self.hovered.read(cx);
+        let active = selected || hovered;
+        let pill_height = if selected {
+            40.
+        } else if hovered {
+            20.
+        } else {
+            0.
+        };
+        let hovered_state = self.hovered.clone();
+        let tooltip = self.tooltip;
+        let on_click = self.on_click;
+
+        let pill = div()
+            .absolute()
+            .left_0()
+            .w(px(4.))
+            .rounded_r(px(4.))
+            .bg(c.text)
+            .with_spring(
+                SharedString::from(format!("{}-pill", self.id)),
+                SpringAnimation::new(PILL_SPRING).to(pill_height),
+                |pill, height: f32| {
+                    let height = height.max(0.);
+                    pill.top(px((TILE - height) / 2.))
+                        .h(px(height))
+                        // Half the width while it's tiny, so it slides in from the edge.
+                        .w(px((height / 2.).min(4.)))
+                },
+            );
+
+        let tile = div()
+            .id(self.id.clone())
+            .size(px(TILE))
+            .flex()
+            .items_center()
+            .justify_center()
+            .cursor_pointer()
+            .on_hover(move |is_hovered, _, cx| {
+                hovered_state.update(cx, |hovered, cx| {
+                    if *hovered != *is_hovered {
+                        *hovered = *is_hovered;
+                        cx.notify();
+                    }
+                })
+            })
+            .when_some(tooltip, |tile, text| {
+                tile.tooltip(move |window, cx| Tooltip::new(text.clone()).build(window, cx))
+            })
+            .when_some(on_click, |tile, on_click| tile.on_click(move |_, _, cx| on_click(cx)));
+
+        TileContent { id: self.id, active, idle_bg, active_bg, pill, tile }
+    }
+}
+
+/// A [`ServerTile`] waiting for its contents.
+struct TileContent {
+    id: SharedString,
+    active: bool,
+    idle_bg: Hsla,
+    active_bg: Hsla,
+    pill: SpringAnimationElement<Div>,
+    tile: Stateful<Div>,
+}
+
+impl TileContent {
+    fn child(self, child: impl IntoElement) -> impl IntoElement {
+        let (idle_bg, active_bg) = (self.idle_bg, self.active_bg);
+        let tile = self.tile.child(child).with_spring(
+            SharedString::from(format!("{}-shape", self.id)),
+            SpringAnimation::new(SHAPE_SPRING).to(self.active),
+            move |tile, phase: AnimationPhase| {
+                let t = phase.0.clamp(0., 1.);
+                tile.rounded(px(24. - 8. * t)).bg(mix(idle_bg, active_bg, t))
+            },
+        );
+
+        div()
+            .relative()
+            .w(px(72.))
+            .flex_none()
+            .flex()
+            .justify_center()
+            .child(self.pill)
+            .child(tile)
+    }
+
+    fn font_weight(mut self, weight: FontWeight) -> Self {
+        self.tile = self.tile.font_weight(weight);
+        self
+    }
+
+    fn text_size(mut self, size: Pixels) -> Self {
+        self.tile = self.tile.text_size(size);
+        self
+    }
+}
+
+/// Blends two colours; `t` of 0 is `from` and 1 is `to`.
+fn mix(from: Hsla, to: Hsla, t: f32) -> Hsla {
+    let (a, b) = (from.to_rgb(), to.to_rgb());
+    let lerp = |x: f32, y: f32| x + (y - x) * t;
+    Rgba { r: lerp(a.r, b.r), g: lerp(a.g, b.g), b: lerp(a.b, b.b), a: lerp(a.a, b.a) }.into()
 }
