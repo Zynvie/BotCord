@@ -1,0 +1,16 @@
+[package]
+name = "botcord-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "botcord"
+path = "src/main.rs"
+
+[dependencies]
+botcord-core.workspace = true
+gpui-kit.workspace = true
+anyhow.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
