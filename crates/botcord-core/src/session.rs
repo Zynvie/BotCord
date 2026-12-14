@@ -20,6 +20,7 @@ use twilight_http::{
 
 use crate::devtools::{ApiSource, recorder};
 use twilight_model::{
+    http::attachment::Attachment,
     channel::{
         Message,
         message::{AllowedMentions, MentionType},
@@ -230,6 +231,38 @@ pub enum ApiError {
     Network(String),
 }
 
+/// A file sent with a message.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Upload {
+    pub name: String,
+    pub bytes: Arc<[u8]>,
+    /// Hidden until clicked, which Discord marks with `SPOILER_` in front of
+    /// the name.
+    pub spoiler: bool,
+}
+
+impl Upload {
+    /// The name Discord gets.
+    pub fn sent_name(&self) -> String {
+        if self.spoiler && !self.name.starts_with("SPOILER_") { format!("SPOILER_{}", self.name) } else { self.name.clone() }
+    }
+}
+
+/// The biggest file a bot can send in a server with this many boosts'
+/// worth of perks, or in a DM with `None`.
+pub fn upload_limit(premium_tier: Option<twilight_model::guild::PremiumTier>) -> u64 {
+    use twilight_model::guild::PremiumTier;
+    const MB: u64 = 1024 * 1024;
+    match premium_tier {
+        Some(PremiumTier::Tier2) => 50 * MB,
+        Some(PremiumTier::Tier3) => 100 * MB,
+        _ => 10 * MB,
+    }
+}
+
+/// How many files one message can have.
+pub const MAX_UPLOADS: usize = 10;
+
 /// What a message answers, and whether its author gets pinged.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ReplyTo {
@@ -270,6 +303,7 @@ pub trait Api: Send + Sync + 'static {
         content: String,
         nonce: u64,
         reply: Option<ReplyTo>,
+        uploads: Vec<Upload>,
     ) -> ApiFuture<Message>;
 
     /// Changes what one of the bot's messages says.
@@ -411,11 +445,23 @@ impl Api for HttpApi {
         content: String,
         nonce: u64,
         reply: Option<ReplyTo>,
+        uploads: Vec<Upload>,
     ) -> ApiFuture<Message> {
         let client = self.0.clone();
         Box::pin(async move {
             let mentions = reply.map(ReplyTo::allowed_mentions);
-            let mut request = client.create_message(channel).content(&content).nonce(nonce);
+            let files: Vec<Attachment> = uploads
+                .iter()
+                .enumerate()
+                .map(|(ix, upload)| Attachment::from_bytes(upload.sent_name(), upload.bytes.to_vec(), ix as u64))
+                .collect();
+            let mut request = client.create_message(channel).nonce(nonce);
+            if !content.is_empty() {
+                request = request.content(&content);
+            }
+            if !files.is_empty() {
+                request = request.attachments(&files);
+            }
             if let Some(reply) = reply {
                 // A reply to a message deleted meanwhile is sent as a plain one.
                 request = request.reply(reply.message).fail_if_not_exists(false).allowed_mentions(mentions.as_ref());
@@ -574,13 +620,22 @@ impl Api for RecordingApi {
         content: String,
         nonce: u64,
         reply: Option<ReplyTo>,
+        uploads: Vec<Upload>,
     ) -> ApiFuture<Message> {
         let mut body = serde_json::json!({ "content": content, "nonce": nonce.to_string() });
         if let Some(reply) = reply {
             body["message_reference"] = serde_json::json!({ "message_id": reply.message.to_string(), "fail_if_not_exists": false });
             body["allowed_mentions"] = serde_json::to_value(reply.allowed_mentions()).unwrap_or_default();
         }
-        let call = self.0.create_message(channel, content, nonce, reply);
+        if !uploads.is_empty() {
+            // The files themselves go alongside, not in the JSON.
+            body["attachments"] = uploads
+                .iter()
+                .enumerate()
+                .map(|(ix, upload)| serde_json::json!({ "id": ix, "filename": upload.sent_name(), "size": upload.bytes.len() }))
+                .collect();
+        }
+        let call = self.0.create_message(channel, content, nonce, reply, uploads);
         record(ApiSource::App, "POST", format!("channels/{channel}/messages"), Some(&body.to_string()), call, json_answer)
     }
 
@@ -874,6 +929,18 @@ fn fatal_close(code: u16, reason: &str) -> Option<LoginError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn names_and_limits_uploads() {
+        let upload = |name: &str, spoiler| Upload { name: name.to_owned(), bytes: Arc::from(&b"x"[..]), spoiler };
+        assert_eq!(upload("cat.png", false).sent_name(), "cat.png");
+        assert_eq!(upload("cat.png", true).sent_name(), "SPOILER_cat.png");
+        assert_eq!(upload("SPOILER_cat.png", true).sent_name(), "SPOILER_cat.png");
+        use twilight_model::guild::PremiumTier;
+        assert_eq!(upload_limit(None), 10 * 1024 * 1024);
+        assert_eq!(upload_limit(Some(PremiumTier::Tier1)), 10 * 1024 * 1024);
+        assert_eq!(upload_limit(Some(PremiumTier::Tier3)), 100 * 1024 * 1024);
+    }
 
     #[test]
     fn cleans_bot_prefix_and_whitespace() {

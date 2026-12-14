@@ -3,7 +3,9 @@
 use std::{
     cell::RefCell,
     collections::{HashMap, HashSet},
+    path::PathBuf,
     rc::Rc,
+    sync::Arc,
     time::Duration,
 };
 
@@ -12,11 +14,11 @@ use botcord_core::{
     members,
     embeds,
     messages::{self, Author, Body, ChatMessage, ReplyPreview, Segment},
-    session::{Cache, ReplyTo},
+    session::{self, Cache, MAX_UPLOADS, ReplyTo},
 };
 use gpui_kit::assets::IconName;
 use gpui_kit::component::Icon;
-use gpui_kit::component::input::{InputEvent, MoveUp, Textarea, TextareaState};
+use gpui_kit::component::input::{InputEvent, MoveUp, Paste, Textarea, TextareaState};
 use gpui_kit::component::message_scroller::{MessageScroller, MessageScrollerState};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -40,6 +42,7 @@ use super::{
     markdown,
     rich_text::RichText,
     tooltip::{Tooltip, TooltipExt as _},
+    uploads::{self, Attached, Read},
 };
 use crate::{
     messages::{History, HistoryChanged, LoadStatus, MessageStore},
@@ -136,6 +139,12 @@ pub struct ChatView {
     drafts: HashMap<Id<ChannelMarker>, String>,
     replying: Option<Replying>,
     delete: Entity<DeleteModal>,
+    /// Files waiting to be sent, by channel, kept like drafts.
+    attached: HashMap<Id<ChannelMarker>, Vec<Attached>>,
+    next_attached: usize,
+    /// Why a file couldn't be added, shown above the message box for a bit.
+    upload_error: Option<SharedString>,
+    _upload_error_timer: Option<Task<()>>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -180,6 +189,10 @@ impl ChatView {
             drafts: HashMap::new(),
             replying: None,
             delete,
+            attached: HashMap::new(),
+            next_attached: 0,
+            upload_error: None,
+            _upload_error_timer: None,
             _subscriptions: subscriptions,
         };
         this.follow_selection(window, cx);
@@ -192,6 +205,7 @@ impl ChatView {
         if model.cache().is_none() {
             // Logged out: whatever comes next is a new session.
             self.drafts.clear();
+            self.attached.clear();
             self.channel = None;
             self.replying = None;
             self.composer.update(cx, |composer, cx| composer.set_value("", window, cx));
@@ -263,7 +277,8 @@ impl ChatView {
         let Some(channel) = self.channel else { return };
         let text = self.composer.read(cx).value();
         let content = text.trim();
-        if content.is_empty() || content.chars().count() > messages::MAX_LENGTH || !self.can_send(cx) {
+        let has_files = self.attached.get(&channel).is_some_and(|files| !files.is_empty());
+        if (content.is_empty() && !has_files) || content.chars().count() > messages::MAX_LENGTH || !self.can_send(cx) {
             return;
         }
         let Status::Ready(user) = &self.session.read(cx).status else { return };
@@ -283,9 +298,123 @@ impl ChatView {
             (ReplyTo { message: original.id, ping: replying.ping }, preview)
         });
         self.messages.update(cx, |messages, cx| messages.set_replying(None, cx));
-        self.store.update(cx, |store, cx| store.send(channel, content, author, reply, cx));
+        let uploads = self.attached.remove(&channel).unwrap_or_default().into_iter().map(|file| file.upload).collect();
+        self.upload_error = None;
+        self.store.update(cx, |store, cx| store.send(channel, content, author, reply, uploads, cx));
         self.composer.update(cx, |composer, cx| composer.clean(window, cx));
         self.messages.update(cx, |messages, cx| messages.scroll_to_end(channel, cx));
+    }
+
+    /// The biggest file the bot can send in the open channel.
+    fn upload_limit(&self, cx: &App) -> u64 {
+        let model = self.session.read(cx);
+        let tier = model.selected_guild.zip(model.cache()).and_then(|(guild, cache)| Some(cache.guild(guild)?.premium_tier()));
+        session::upload_limit(tier)
+    }
+
+    fn show_upload_error(&mut self, text: impl Into<SharedString>, cx: &mut Context<Self>) {
+        self.upload_error = Some(text.into());
+        self._upload_error_timer = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(Duration::from_secs(6)).await;
+            this.update(cx, |this, cx| {
+                this.upload_error = None;
+                cx.notify();
+            })
+            .ok();
+        }));
+        cx.notify();
+    }
+
+    /// Adds a file to the message box.
+    fn attach(&mut self, name: String, bytes: Arc<[u8]>, cx: &mut Context<Self>) {
+        let Some(channel) = self.channel.filter(|_| self.can_send(cx)) else { return };
+        let limit = self.upload_limit(cx);
+        if bytes.len() as u64 > limit {
+            self.show_upload_error(uploads::too_big(limit), cx);
+            return;
+        }
+        let files = self.attached.entry(channel).or_default();
+        if files.len() >= MAX_UPLOADS {
+            self.show_upload_error(format!("You can only send {MAX_UPLOADS} files at a time."), cx);
+            return;
+        }
+        files.push(Attached::new(self.next_attached, name, bytes));
+        self.next_attached += 1;
+        cx.notify();
+    }
+
+    /// Reads files from disk into the message box.
+    fn attach_paths(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
+        if self.channel.is_none() || !self.can_send(cx) {
+            return;
+        }
+        let limit = self.upload_limit(cx);
+        let reading = cx.background_spawn(async move { uploads::read(paths, limit) });
+        cx.spawn(async move |this, cx| {
+            let files = reading.await;
+            this.update(cx, |this, cx| {
+                for file in files {
+                    match file {
+                        Read::File(name, bytes) => this.attach(name, bytes, cx),
+                        Read::TooBig => this.show_upload_error(uploads::too_big(limit), cx),
+                        Read::Failed(name, error) => this.show_upload_error(format!("Couldn't read {name}: {error}"), cx),
+                    }
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Opens the system's file picker for files to send.
+    fn pick_files(&mut self, cx: &mut Context<Self>) {
+        let picked = cx.prompt_for_paths(PathPromptOptions { files: true, directories: false, multiple: true, prompt: Some("Upload".into()) });
+        cx.spawn(async move |this, cx| {
+            let picked = picked.await;
+            this.update(cx, |this, cx| match picked {
+                Ok(Ok(Some(paths))) => this.attach_paths(paths, cx),
+                Ok(Err(error)) => {
+                    tracing::warn!(%error, "couldn't open the file picker");
+                    // On Linux the picker is the desktop's, through xdg-desktop-portal.
+                    let why = if cfg!(target_os = "linux") { " It needs xdg-desktop-portal running." } else { "" };
+                    this.show_upload_error(format!("Couldn't open the file picker.{why} You can drag files in or paste them instead."), cx);
+                }
+                _ => {}
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Pasted pictures and files go in as files; anything else is typed.
+    fn paste(&mut self, _: &Paste, _: &mut Window, cx: &mut Context<Self>) {
+        let mut handled = false;
+        if let Some(item) = cx.read_from_clipboard() {
+            for entry in item.entries() {
+                match entry {
+                    ClipboardEntry::Image(image) => {
+                        self.attach(uploads::pasted_name(image.format()), Arc::from(image.bytes()), cx);
+                        handled = true;
+                    }
+                    ClipboardEntry::ExternalPaths(paths) => {
+                        self.attach_paths(paths.paths().to_vec(), cx);
+                        handled = true;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if !handled {
+            cx.propagate();
+        }
+    }
+
+    fn change_attached(&mut self, id: usize, change: impl FnOnce(&mut Vec<Attached>, usize), cx: &mut Context<Self>) {
+        let Some(files) = self.channel.and_then(|channel| self.attached.get_mut(&channel)) else { return };
+        if let Some(ix) = files.iter().position(|file| file.id == id) {
+            change(files, ix);
+            cx.notify();
+        }
     }
 
     /// Starts answering a message from the message box.
@@ -422,6 +551,7 @@ impl ChatView {
                 .py(COMPOSER_TEXT_PADDING)
                 .capture_key_down(cx.listener(Self::composer_key))
                 .capture_action(cx.listener(Self::composer_up))
+                .capture_action(cx.listener(Self::paste))
                 .child(Textarea::new(&self.composer).appearance(false))
         } else {
             let text = if self.channel.is_some() {
@@ -439,33 +569,65 @@ impl ChatView {
                 .child(text)
         };
 
-        let reply_bar = if can_send { self.render_reply_bar(cx) } else { None };
+        let reply_bar = if can_send { self.render_reply_bar(cx).map(IntoElement::into_any_element) } else { None };
         let replying = reply_bar.is_some();
+        let files = self.channel.and_then(|channel| self.attached.get(&channel)).filter(|files| can_send && !files.is_empty());
+        let tray = files.map(|files| {
+            let this = cx.entity();
+            let spoiler: uploads::OnFile = Rc::new({
+                let this = this.clone();
+                move |id, _, cx| this.update(cx, |this, cx| this.change_attached(id, |files, ix| files[ix].upload.spoiler ^= true, cx))
+            });
+            let remove: uploads::OnFile = Rc::new(move |id, _, cx| {
+                this.update(cx, |this, cx| {
+                    this.change_attached(id, |files, ix| drop(files.remove(ix)), cx);
+                })
+            });
+            div().border_b_1().border_color(c.border).child(uploads::tray(files, spoiler, remove, cx))
+        });
+        let error = self.upload_error.clone().filter(|_| can_send).map(|error| {
+            div().px_1().pb_1().text_size(px(13.)).text_color(c.danger).child(error)
+        });
+        let plus = div()
+            .h(COMPOSER_HEIGHT - px(2.))
+            .w(px(52.))
+            .flex_none()
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(
+                div()
+                    .id("attach-files")
+                    .text_color(c.text_muted)
+                    .when(can_send, |this| {
+                        this.cursor_pointer()
+                            .hover(|style| style.text_color(c.text))
+                            .on_click(cx.listener(|this, _, _, cx| this.pick_files(cx)))
+                    })
+                    .child(Icon::new(IconName::CirclePlus).size(px(22.))),
+            );
         // Bottom edge and height line up with the user panel on the left.
-        div().flex_none().px_4().pb(px(8.)).children(reply_bar).child(
+        div().flex_none().px_4().pb(px(8.)).children(error).children(reply_bar).child(
             div()
                 .relative()
                 .min_h(COMPOSER_HEIGHT)
-                .pr_3()
                 .flex()
-                .items_start()
+                .flex_col()
                 .rounded_b(px(10.))
                 .when(!replying, |this| this.rounded_t(px(10.)))
                 .bg(c.input)
                 .border_1()
                 .border_color(if remaining < 0 { c.danger } else { c.border })
+                .children(tray)
                 .child(
-                    // Stays level with the first line as the box grows.
                     div()
-                        .h(COMPOSER_HEIGHT - px(2.))
-                        .w(px(52.))
-                        .flex_none()
+                        .pr_3()
                         .flex()
-                        .items_center()
-                        .justify_center()
-                        .child(Icon::new(IconName::Plus).size(px(22.)).text_color(c.text_muted)),
+                        .items_start()
+                        // Stays level with the first line as the box grows.
+                        .child(plus)
+                        .child(field),
                 )
-                .child(field)
                 .children(counter),
         )
     }
@@ -916,6 +1078,8 @@ impl Render for ChatView {
         };
 
         let body = self.messages.clone().cached(StyleRefinement::default().flex_1().min_h_0().w_full());
+        let can_drop = self.channel.is_some() && self.can_send(cx);
+        let accent = c.accent;
 
         div()
             .flex_1()
@@ -942,6 +1106,18 @@ impl Render for ChatView {
             })
             .child(body)
             .child(self.render_composer(cx))
+            .when(can_drop, |this| {
+                // Files dragged over the chat light it up, and go in the
+                // message box when dropped.
+                this.relative().child(
+                    div()
+                        .id("drop-files")
+                        .absolute()
+                        .inset_0()
+                        .drag_over::<ExternalPaths>(move |style, _, _, _| style.bg(accent.opacity(0.12)).border_2().border_color(accent))
+                        .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| this.attach_paths(paths.paths().to_vec(), cx))),
+                )
+            })
     }
 }
 

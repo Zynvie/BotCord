@@ -81,6 +81,10 @@ fn media_items(message: &ChatMessage) -> Vec<(String, video_player::Media, Size<
     };
     let mut items = Vec::new();
     for (ix, attachment) in message.attachments.iter().enumerate() {
+        // Still being sent: nothing to play yet.
+        if attachment.url.is_empty() {
+            continue;
+        }
         let kind = match attachment.kind {
             FileKind::Video => MediaKind::Video,
             FileKind::Audio => MediaKind::Audio,
@@ -326,6 +330,14 @@ fn file_card(message: &ChatMessage, ix: usize, attachment: &Attachment, cx: &App
         FileKind::Other => IconName::File,
     };
     let url = attachment.url.clone();
+    // A file still being sent has nowhere to link to yet.
+    let sending = url.is_empty();
+    let name = if sending {
+        div().text_color(c.text).child(attachment.name.clone()).into_any_element()
+    } else {
+        RichText::new(SharedString::from(format!("file-{}-{ix}", message.id))).link(&attachment.name, attachment.url.clone()).into_any_element()
+    };
+    let size = embeds::format_size(attachment.size);
     div()
         .flex()
         .items_center()
@@ -342,14 +354,10 @@ fn file_card(message: &ChatMessage, ix: usize, attachment: &Attachment, cx: &App
             div()
                 .flex_1()
                 .min_w_0()
-                .child(
-                    div().truncate().text_size(px(16.)).child(
-                        RichText::new(SharedString::from(format!("file-{}-{ix}", message.id))).link(&attachment.name, attachment.url.clone()),
-                    ),
-                )
-                .child(div().text_size(px(12.)).text_color(c.text_muted).child(embeds::format_size(attachment.size))),
+                .child(div().truncate().text_size(px(16.)).child(name))
+                .child(div().text_size(px(12.)).text_color(c.text_muted).child(if sending { format!("Sending… {size}") } else { size })),
         )
-        .child(
+        .when(!sending, |this| this.child(
             div()
                 .id(SharedString::from(format!("download-{}-{ix}", message.id)))
                 .flex_none()
@@ -360,7 +368,7 @@ fn file_card(message: &ChatMessage, ix: usize, attachment: &Attachment, cx: &App
                 .hover(|style| style.text_color(c.text))
                 .on_click(move |_, _, cx| cx.open_url(&url))
                 .child(Icon::new(IconName::Download).size(px(24.))),
-        )
+        ))
 }
 
 /// One embed: a bare picture for links to pictures, else a card.

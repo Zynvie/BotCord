@@ -6,7 +6,8 @@ use std::{collections::HashMap, sync::Arc};
 
 use botcord_core::{
     messages::{self, Author, Body, ChatMessage, ReplyPreview},
-    session::{self, Api, ApiError, ReplyTo},
+    embeds::{self, Attachment},
+    session::{self, Api, ApiError, ReplyTo, Upload},
 };
 use gpui_kit::*;
 use twilight_model::{
@@ -36,6 +37,7 @@ pub struct Pending {
     pub message: ChatMessage,
     pub content: String,
     pub reply: Option<ReplyTo>,
+    pub uploads: Vec<Upload>,
     /// Why sending failed, if it did.
     pub error: Option<SharedString>,
 }
@@ -154,6 +156,7 @@ impl MessageStore {
         content: String,
         author: Author,
         reply: Option<(ReplyTo, ReplyPreview)>,
+        uploads: Vec<Upload>,
         cx: &mut Context<Self>,
     ) {
         let Some(history) = self.channels.get_mut(&channel) else { return };
@@ -170,13 +173,30 @@ impl MessageStore {
             edited: false,
             is_reply: reply.is_some(),
             reply: reply.as_ref().map(|(_, preview)| Box::new(preview.clone())),
-            attachments: Vec::new(),
+            // Shown as cards while they upload.
+            attachments: uploads
+                .iter()
+                .map(|upload| {
+                    let name = upload.sent_name();
+                    Attachment {
+                        kind: embeds::file_kind(None, &name),
+                        name,
+                        url: String::new(),
+                        proxy_url: String::new(),
+                        size: upload.bytes.len() as u64,
+                        width: None,
+                        height: None,
+                        spoiler: upload.spoiler,
+                        description: None,
+                    }
+                })
+                .collect(),
             embeds: Vec::new(),
             stickers: Vec::new(),
             mentions: Vec::new(),
         };
         let reply = reply.map(|(reply, _)| reply);
-        history.pending.push(Pending { message, content, reply, error: None });
+        history.pending.push(Pending { message, content, reply, uploads, error: None });
         cx.emit(HistoryChanged(channel));
         self.post(channel, nonce, cx);
     }
@@ -207,13 +227,13 @@ impl MessageStore {
             .channels
             .get(&channel)
             .and_then(|history| history.pending.iter().find(|p| p.message.id.get() == nonce))
-            .map(|pending| (pending.content.clone(), pending.reply))
+            .map(|pending| (pending.content.clone(), pending.reply, pending.uploads.clone()))
         else {
             return;
         };
-        let (content, reply) = content;
+        let (content, reply, uploads) = content;
         let generation = self.generation;
-        let request = session::runtime().spawn(api.create_message(channel, content, nonce, reply));
+        let request = session::runtime().spawn(api.create_message(channel, content, nonce, reply, uploads));
         cx.spawn(async move |this, cx| {
             let result = match request.await {
                 Ok(result) => result,
