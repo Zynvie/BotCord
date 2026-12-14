@@ -210,7 +210,13 @@ impl Session {
     pub fn connect(token: String) -> (Self, EventReceiver) {
         let cache = new_cache();
         let (events, receiver) = mpsc::unbounded_channel();
-        let api = Arc::new(HttpApi(Arc::new(Client::new(token.clone()))));
+        // The client starts its rate limiter as a tokio task, so it has to be
+        // made inside the runtime.
+        let client = {
+            let _runtime = runtime().enter();
+            Client::new(token.clone())
+        };
+        let api = Arc::new(HttpApi(Arc::new(client)));
         let task = runtime().spawn(run_gateway(token, cache.clone(), events));
         (Self { cache, api, task }, receiver)
     }
@@ -298,6 +304,13 @@ mod tests {
 #[cfg(test)]
 mod network_tests {
     use super::*;
+
+    /// Connecting from outside the runtime, as the UI thread does, mustn't panic.
+    #[test]
+    fn connects_from_outside_the_runtime() {
+        let (session, _events) = Session::connect("not.a.real-token".into());
+        drop(session);
+    }
 
     /// Talks to the real Discord API, so it only runs with `--ignored`.
     #[test]
