@@ -1,0 +1,26 @@
+use botcord_core::APP_NAME;
+use gpui_kit::component::TitleBar as KitTitleBar;
+use gpui_kit::*;
+
+use crate::{assets::APP_ICON, theme::ActiveColors};
+
+#[derive(IntoElement)]
+pub struct TitleBar;
+
+impl RenderOnce for TitleBar {
+    fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let c = cx.colors();
+
+        KitTitleBar::new().bg(c.base).border_b_0().child(
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .text_size(px(13.))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(c.text_muted)
+                .child(img(APP_ICON).size(px(16.)))
+                .child(APP_NAME),
+        )
+    }
+}

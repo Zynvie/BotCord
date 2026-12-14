@@ -1,0 +1,12 @@
+//! Everything BotCord does with Discord, with no UI code.
+
+use std::path::PathBuf;
+
+/// Application ID, used as the Wayland app ID and the desktop file name.
+pub const APP_ID: &str = "cat.emir.botcord";
+pub const APP_NAME: &str = "BotCord";
+
+/// Where BotCord keeps its settings, e.g. `~/.config/botcord` on Linux.
+pub fn config_dir() -> Option<PathBuf> {
+    dirs::config_dir().map(|dir| dir.join("botcord"))
+}
