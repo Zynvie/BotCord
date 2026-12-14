@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=BotCord
+Comment=Desktop client for Discord bot accounts
+Exec=botcord
+Icon=cat.emir.botcord
+Terminal=false
+Categories=Network;InstantMessaging;
+StartupWMClass=cat.emir.botcord
