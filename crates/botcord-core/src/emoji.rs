@@ -230,6 +230,57 @@ pub fn split(text: &str) -> Vec<Piece<'_>> {
     out
 }
 
+/// Turns `:name:` into emoji, like Discord does with what's typed:
+/// `custom` is looked in first (a server emoji's name and how it's written),
+/// then the Unicode names. Code is left alone.
+pub fn replace_names(text: &str, custom: impl Fn(&str) -> Option<String>) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while !rest.is_empty() {
+        // Code blocks and code spans go through untouched.
+        if rest.starts_with('`') {
+            let fence = if rest.starts_with("```") { "```" } else { "`" };
+            match rest[fence.len()..].find(fence) {
+                Some(end) => {
+                    let end = fence.len() + end + fence.len();
+                    out.push_str(&rest[..end]);
+                    rest = &rest[end..];
+                    continue;
+                }
+                None => {
+                    out.push_str(rest);
+                    break;
+                }
+            }
+        }
+        // A custom emoji already written out stays as it is.
+        if rest.starts_with('<')
+            && let Some(end) = rest.find('>')
+            && rest[1..end].starts_with([':', 'a'])
+            && rest[1..end].matches(':').count() == 2
+        {
+            out.push_str(&rest[..=end]);
+            rest = &rest[end + 1..];
+            continue;
+        }
+        if rest.starts_with(':')
+            && let Some(end) = rest[1..].find(':')
+        {
+            let name = &rest[1..1 + end];
+            let valid = !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-' || c == '+');
+            if valid && let Some(emoji) = custom(name).or_else(|| by_name(name).map(str::to_owned)) {
+                out.push_str(&emoji);
+                rest = &rest[end + 2..];
+                continue;
+            }
+        }
+        let next = rest.char_indices().nth(1).map_or(rest.len(), |(ix, _)| ix);
+        out.push_str(&rest[..next]);
+        rest = &rest[next..];
+    }
+    out
+}
+
 /// The name of an emoji's Twemoji picture: its code points in hex joined by
 /// `-`, without the emoji variation selector unless it's a joined sequence.
 pub fn twemoji_name(text: &str) -> String {
@@ -239,7 +290,16 @@ pub fn twemoji_name(text: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{Category, Piece, by_name, entry, search, split, twemoji_name};
+    use super::{Category, Piece, by_name, entry, replace_names, search, split, twemoji_name};
+
+    #[test]
+    fn replaces_names() {
+        let custom = |name: &str| (name == "blob").then(|| "<:blob:1>".to_owned());
+        assert_eq!(replace_names(":joy: :blob: :nope: 10:30 :wave_tone2:", custom), "😂 <:blob:1> :nope: 10:30 👋🏼");
+        assert_eq!(replace_names("`:joy:` and ```\n:joy:\n``` :joy:", custom), "`:joy:` and ```\n:joy:\n``` 😂");
+        assert_eq!(replace_names("<:blob:1> <a:joy:2>", custom), "<:blob:1> <a:joy:2>");
+        assert_eq!(replace_names("::joy:: :+1:", custom), ":😂: 👍");
+    }
 
     #[test]
     fn names_and_skins() {

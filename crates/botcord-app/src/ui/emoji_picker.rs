@@ -1,0 +1,697 @@
+//! The emoji picker by the message box, laid out like Discord's: a search
+//! box and skin tone at the top, servers and categories down the left, the
+//! emoji in a grid, and the one under the pointer named at the bottom.
+
+use std::{cell::Cell, collections::HashMap, rc::Rc};
+
+use botcord_core::{
+    emoji::{self, Category},
+    guilds::{self, GuildSummary, ServerEmojis},
+    messages,
+};
+use gpui_kit::assets::IconName;
+use gpui_kit::component::Icon;
+use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::scroll::{Scrollbar, ScrollbarMode};
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::*;
+use twilight_model::id::{Id, marker::ChannelMarker};
+
+use crate::{
+    assets,
+    session::{SessionModel, Status},
+    settings::AppSettings,
+    theme::ActiveColors,
+    ui::tooltip::{Side, Tooltip, TooltipExt as _},
+};
+
+const WIDTH: f32 = 498.;
+const HEIGHT: f32 = 444.;
+const COLUMNS: usize = 9;
+const CELL: f32 = 48.;
+const PICTURE: f32 = 32.;
+const HEADER: f32 = 32.;
+/// The raised hand, shown in the skin tone picked.
+const TONE_HAND: &str = "\u{270b}";
+
+/// What the picker tells the message box.
+pub enum PickerEvent {
+    /// Put `text` in the message box. `close` is false while Shift is held,
+    /// for picking several.
+    Picked { text: SharedString, close: bool },
+    Closed,
+}
+
+/// One emoji in the grid.
+#[derive(Clone)]
+struct Item {
+    /// What goes in the message box.
+    text: SharedString,
+    /// How it's kept in the recent emoji: a Unicode emoji without its skin
+    /// tone, or a custom emoji written out.
+    key: SharedString,
+    /// Its picture, or `None` to draw the text.
+    picture: Option<SharedString>,
+    /// The picture moving, for animated custom emoji under the pointer.
+    moving: Option<SharedString>,
+    name: SharedString,
+    /// The server a custom emoji is from.
+    from: Option<SharedString>,
+    usable: bool,
+}
+
+enum SectionIcon {
+    Icon(IconName),
+    Server(GuildSummary),
+}
+
+struct Section {
+    label: SharedString,
+    icon: SectionIcon,
+    items: Vec<Item>,
+}
+
+#[derive(Clone, Copy)]
+enum Row {
+    Header(usize),
+    /// Up to a row's worth of a section's items, from `start`.
+    Emoji { section: usize, start: usize },
+    Nothing,
+}
+
+pub struct EmojiPicker {
+    session: Entity<SessionModel>,
+    open: bool,
+    channel: Option<Id<ChannelMarker>>,
+    search: Entity<InputState>,
+    focus: FocusHandle,
+    /// The sections without a search, kept to search in.
+    sections: Rc<Vec<Section>>,
+    /// What the grid shows: the sections, or one with what was searched for.
+    shown: Rc<Vec<Section>>,
+    rows: Rc<Vec<Row>>,
+    list: ListState,
+    hovered: Option<Item>,
+    choosing_tone: bool,
+    list_hovered: bool,
+    /// Where the button that opens it is, to hang above it.
+    button: Rc<Cell<Option<Bounds<Pixels>>>>,
+    _subscriptions: Vec<Subscription>,
+}
+
+impl EventEmitter<PickerEvent> for EmojiPicker {}
+
+impl EmojiPicker {
+    pub fn new(session: Entity<SessionModel>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let search = cx.new(|cx| InputState::new(window, cx).placeholder("Find the perfect emoji"));
+        let subscriptions = vec![cx.subscribe_in(&search, window, |this, _, event: &InputEvent, window, cx| match event {
+            InputEvent::Change => this.show_search(cx),
+            InputEvent::PressEnter { .. } => {
+                let first = this.shown.iter().flat_map(|section| &section.items).find(|item| item.usable).cloned();
+                if let Some(item) = first {
+                    this.pick(&item, !window.modifiers().shift, window, cx);
+                }
+            }
+            _ => {}
+        })];
+        Self {
+            session,
+            open: false,
+            channel: None,
+            search,
+            focus: cx.focus_handle(),
+            sections: Rc::default(),
+            shown: Rc::default(),
+            rows: Rc::default(),
+            list: ListState::new(0, ListAlignment::Top, px(200.)),
+            hovered: None,
+            choosing_tone: false,
+            list_hovered: false,
+            button: Rc::default(),
+            _subscriptions: subscriptions,
+        }
+    }
+
+    pub fn is_open(&self) -> bool {
+        self.open
+    }
+
+    /// Records where the button is, from the message box's layout.
+    pub fn button_bounds(&self) -> Rc<Cell<Option<Bounds<Pixels>>>> {
+        self.button.clone()
+    }
+
+    pub fn toggle(&mut self, channel: Option<Id<ChannelMarker>>, window: &mut Window, cx: &mut Context<Self>) {
+        if self.open {
+            self.close(cx);
+            return;
+        }
+        self.open = true;
+        self.channel = channel;
+        self.choosing_tone = false;
+        self.search.update(cx, |search, cx| {
+            search.set_value("", window, cx);
+            search.focus(window, cx);
+        });
+        self.build(cx);
+        self.list.scroll_to(ListOffset::default());
+        cx.notify();
+    }
+
+    pub fn close(&mut self, cx: &mut Context<Self>) {
+        if self.open {
+            self.open = false;
+            self.hovered = None;
+            cx.emit(PickerEvent::Closed);
+            cx.notify();
+        }
+    }
+
+    /// Gathers every emoji, in Discord's order: the recent ones, each
+    /// server's, then the Unicode categories.
+    fn build(&mut self, cx: &mut Context<Self>) {
+        let tone = AppSettings::skin_tone(cx);
+        let servers = self.servers(cx);
+        let names = custom_names(&servers);
+        let mut by_code: HashMap<String, Item> = HashMap::new();
+        let mut sections = Vec::new();
+        let mut server_sections = Vec::new();
+        for server in &servers {
+            let from: SharedString = server.guild.name.clone().into();
+            let items: Vec<Item> = server
+                .emoji
+                .iter()
+                .map(|emoji| {
+                    let code = emoji.code();
+                    // `:name:` if that's the one it turns into when sent.
+                    let text = if names.get(&emoji.name) == Some(&code) { format!(":{}:", emoji.name) } else { code.clone() };
+                    let item = Item {
+                        text: text.into(),
+                        key: code.clone().into(),
+                        picture: Some(messages::emoji_url(emoji.id, false, 64).into()),
+                        moving: emoji.animated.then(|| messages::emoji_url(emoji.id, true, 64).into()),
+                        name: format!(":{}:", emoji.name).into(),
+                        from: Some(from.clone()),
+                        usable: emoji.usable,
+                    };
+                    by_code.insert(code, item.clone());
+                    item
+                })
+                .collect();
+            server_sections.push(Section { label: from, icon: SectionIcon::Server(server.guild.clone()), items });
+        }
+
+        let recent: Vec<Item> = AppSettings::recent_emoji(cx)
+            .iter()
+            .filter_map(|key| match emoji::entry(key) {
+                Some(entry) => Some(unicode_item(entry, tone)),
+                None => by_code.get(key).cloned(),
+            })
+            .collect();
+        if !recent.is_empty() {
+            sections.push(Section { label: "Frequently Used".into(), icon: SectionIcon::Icon(IconName::Clock), items: recent });
+        }
+        sections.extend(server_sections);
+        for category in Category::ALL {
+            // Ones too new for Twemoji are left out, as Discord does.
+            let items = emoji::all().iter().filter(|entry| entry.category == category).map(|entry| unicode_item(entry, tone)).filter(|item| item.picture.is_some()).collect();
+            sections.push(Section { label: category.label().into(), icon: SectionIcon::Icon(category_icon(category)), items });
+        }
+        self.sections = Rc::new(sections);
+        self.show_search(cx);
+    }
+
+    fn servers(&self, cx: &App) -> Vec<ServerEmojis> {
+        let model = self.session.read(cx);
+        let (Some(cache), Status::Ready(user)) = (model.cache(), &model.status) else { return Vec::new() };
+        guilds::server_emojis(cache, self.channel, Id::new(user.id), &model.guild_order)
+    }
+
+    /// Shows what matches the search, or every section without one.
+    fn show_search(&mut self, cx: &mut Context<Self>) {
+        let query = self.search.read(cx).value().trim().trim_matches(':').to_lowercase();
+        self.shown = if query.is_empty() {
+            self.sections.clone()
+        } else {
+            let tone = AppSettings::skin_tone(cx);
+            // Server emoji first, the ones that can be used before the rest.
+            let mut custom: Vec<Item> = self
+                .sections
+                .iter()
+                .filter(|section| matches!(section.icon, SectionIcon::Server(_)))
+                .flat_map(|section| &section.items)
+                .filter(|item| item.name.to_lowercase().contains(&query))
+                .cloned()
+                .collect();
+            custom.sort_by_key(|item| !item.usable);
+            let unicode = emoji::search(&query, 200).into_iter().map(|entry| unicode_item(entry, tone)).filter(|item| item.picture.is_some());
+            let items = custom.into_iter().chain(unicode).collect();
+            Rc::new(vec![Section { label: "Search Results".into(), icon: SectionIcon::Icon(IconName::Search), items }])
+        };
+        let searching = !query.is_empty();
+        let mut rows = Vec::new();
+        for (ix, section) in self.shown.iter().enumerate() {
+            if !searching {
+                rows.push(Row::Header(ix));
+            }
+            rows.extend((0..section.items.len()).step_by(COLUMNS).map(|start| Row::Emoji { section: ix, start }));
+        }
+        if rows.is_empty() {
+            rows.push(Row::Nothing);
+        }
+        self.rows = Rc::new(rows);
+        self.list.reset(self.rows.len());
+        self.hovered = self.shown.first().and_then(|section| section.items.first()).cloned();
+        cx.notify();
+    }
+
+    fn pick(&mut self, item: &Item, close: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if !item.usable {
+            return;
+        }
+        AppSettings::used_emoji(&item.key, cx);
+        cx.emit(PickerEvent::Picked { text: item.text.clone(), close });
+        if close {
+            self.close(cx);
+        } else {
+            // Shift-picking keeps the search box typed in.
+            self.search.update(cx, |search, cx| search.focus(window, cx));
+        }
+    }
+
+    fn set_tone(&mut self, tone: u8, window: &mut Window, cx: &mut Context<Self>) {
+        self.choosing_tone = false;
+        self.search.update(cx, |search, cx| search.focus(window, cx));
+        AppSettings::set_skin_tone(tone, cx);
+        let top = self.list.logical_scroll_top();
+        self.build(cx);
+        self.list.scroll_to(top);
+    }
+
+    /// The section the top of the grid is in, lit up in the rail.
+    fn current_section(&self) -> Option<usize> {
+        let mut ix = self.list.logical_scroll_top().item_ix.min(self.rows.len().saturating_sub(1));
+        loop {
+            match self.rows.get(ix)? {
+                Row::Header(section) | Row::Emoji { section, .. } => return Some(*section),
+                Row::Nothing => ix = ix.checked_sub(1)?,
+            }
+        }
+    }
+
+    fn jump_to(&mut self, section: usize, cx: &mut Context<Self>) {
+        if let Some(row) = self.rows.iter().position(|row| matches!(row, Row::Header(ix) if *ix == section)) {
+            self.list.scroll_to(ListOffset { item_ix: row, offset_in_item: px(0.) });
+            cx.notify();
+        }
+    }
+}
+
+impl Render for EmojiPicker {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if !self.open {
+            return div().into_any_element();
+        }
+        let c = cx.colors();
+        let button = self.button.get().unwrap_or_default();
+        let on_button = self.button.clone();
+
+        let panel = div()
+            .id("emoji-picker")
+            .occlude()
+            .track_focus(&self.focus)
+            .w(px(WIDTH))
+            .h(px(HEIGHT))
+            .flex()
+            .flex_col()
+            .rounded(px(8.))
+            .overflow_hidden()
+            .bg(c.sidebar)
+            .border_1()
+            .border_color(c.border)
+            .shadow_lg()
+            .on_mouse_down_out(cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                // The button closes it itself.
+                if !on_button.get().is_some_and(|bounds| bounds.contains(&event.position)) {
+                    this.close(cx);
+                }
+            }))
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                if event.keystroke.key == "escape" {
+                    if this.choosing_tone {
+                        this.choosing_tone = false;
+                        cx.notify();
+                    } else {
+                        this.close(cx);
+                    }
+                    cx.stop_propagation();
+                }
+            }))
+            .relative()
+            .child(self.render_top(cx))
+            .child(div().flex_1().min_h_0().flex().child(self.render_rail(cx)).child(self.render_grid(cx)))
+            .child(self.render_preview(cx))
+            .children(self.render_tones(cx));
+
+        // Above the button, its right edge level with the message box's.
+        deferred(
+            anchored()
+                .attach(button, Anchor::TopRight)
+                .anchor(Anchor::BottomRight)
+                .offset(point(px(16.), px(-24.)))
+                .snap_to_window_with_margin(px(8.))
+                .child(panel),
+        )
+        .with_priority(4)
+        .into_any_element()
+    }
+}
+
+impl EmojiPicker {
+    /// The skin tones to pick from, hanging over the grid from the button.
+    fn render_tones(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+        let c = cx.colors();
+        let tone = AppSettings::skin_tone(cx);
+        self.choosing_tone.then(|| {
+            div()
+                .id("skin-tones")
+                .absolute()
+                .top(px(8.))
+                .right(px(8.))
+                .p_1()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .rounded(px(8.))
+                .bg(c.tooltip)
+                .border_1()
+                .border_color(c.border)
+                .shadow_lg()
+                .children((0..=5u8).map(|option| {
+                    let hand = hand(option);
+                    div()
+                        .id(("skin-tone", option as usize))
+                        .size(px(32.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded(px(4.))
+                        .cursor_pointer()
+                        .when(option == tone, |this| this.bg(c.selected))
+                        .hover(|style| style.bg(c.hover))
+                        .on_click(cx.listener(move |this, _, window, cx| this.set_tone(option, window, cx)))
+                        .child(picture(hand.picture.clone(), hand.text.clone(), px(24.), false))
+                }))
+        })
+    }
+
+    fn render_top(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let c = cx.colors();
+        let current = hand(AppSettings::skin_tone(cx));
+        div()
+            .relative()
+            .flex_none()
+            .h(px(56.))
+            .px_4()
+            .flex()
+            .items_center()
+            .gap_3()
+            .border_b_1()
+            .border_color(c.border)
+            .child(div().flex_1().min_w_0().child(Input::new(&self.search).cleanable(true).prefix(Icon::new(IconName::Search).size(px(16.)).text_color(c.text_muted))))
+            .child(
+                div()
+                    .id("skin-tone-button")
+                    .size(px(32.))
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(4.))
+                    .cursor_pointer()
+                    .hover(|style| style.bg(c.hover))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.choosing_tone = !this.choosing_tone;
+                        cx.notify();
+                    }))
+                    .child(picture(current.picture, current.text, px(24.), false))
+                    .with_tooltip("skin-tone-tip", Tooltip::text("Default Skin Tone").side(Side::Top)),
+            )
+    }
+
+    fn render_rail(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let c = cx.colors();
+        let current = self.current_section();
+        let searching = !self.search.read(cx).value().trim().is_empty();
+        let buttons = self.sections.iter().enumerate().map(|(ix, section)| {
+            let lit = !searching && current == Some(ix);
+            let inner = match &section.icon {
+                SectionIcon::Icon(icon) => Icon::new(*icon).size(px(20.)).into_any_element(),
+                SectionIcon::Server(guild) => server_icon(guild, cx).into_any_element(),
+            };
+            div()
+                .id(("emoji-section", ix))
+                .flex_none()
+                .size(px(32.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(px(4.))
+                .cursor_pointer()
+                .text_color(if lit { c.text } else { c.text_muted })
+                .when(lit, |this| this.bg(c.selected))
+                .hover(|style| style.bg(c.hover).text_color(c.text))
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    if searching {
+                        this.search.update(cx, |search, cx| search.set_value("", window, cx));
+                        this.show_search(cx);
+                    }
+                    this.jump_to(ix, cx);
+                }))
+                .child(inner)
+                .with_tooltip(("emoji-section-tip", ix), Tooltip::text(section.label.clone()).side(Side::Right))
+        });
+        div()
+            .id("emoji-rail")
+            .flex_none()
+            .w(px(48.))
+            .h_full()
+            .py_2()
+            .flex()
+            .flex_col()
+            .items_center()
+            .gap_1()
+            .overflow_y_scroll()
+            .bg(c.base)
+            .children(buttons)
+    }
+
+    fn render_grid(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let c = cx.colors();
+        let rows = self.rows.clone();
+        let shown = self.shown.clone();
+        let this = cx.entity().downgrade();
+        let list = list(self.list.clone(), move |ix, _, cx| {
+            let c = cx.colors();
+            match rows.get(ix).copied() {
+                Some(Row::Header(section)) => {
+                    let section = &shown[section];
+                    div()
+                        .h(px(HEADER))
+                        .px_1()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .text_size(px(12.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(c.text_muted)
+                        .when_some(match &section.icon {
+                            SectionIcon::Icon(icon) => Some(*icon),
+                            SectionIcon::Server(_) => None,
+                        }, |this, icon| this.child(Icon::new(icon).size(px(14.))))
+                        .when_some(match &section.icon {
+                            SectionIcon::Server(guild) => Some(guild.clone()),
+                            SectionIcon::Icon(_) => None,
+                        }, |this, guild| this.child(div().size(px(16.)).child(server_icon(&guild, cx))))
+                        .child(section.label.to_uppercase())
+                        .into_any_element()
+                }
+                Some(Row::Emoji { section, start }) => {
+                    let items = &shown[section].items;
+                    let end = (start + COLUMNS).min(items.len());
+                    div()
+                        .flex()
+                        .children(items[start..end].iter().enumerate().map(|(column, item)| emoji_cell(item, (section, start + column), this.clone(), cx)))
+                        .into_any_element()
+                }
+                Some(Row::Nothing) => div()
+                    .pt(px(80.))
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .gap_2()
+                    .text_color(c.text_muted)
+                    .child(Icon::new(IconName::Search).size(px(40.)))
+                    .child("No emoji match that search.")
+                    .into_any_element(),
+                None => div().into_any_element(),
+            }
+        })
+        .size_full()
+        .pl_2()
+        .pr(px(10.))
+        .pb_2();
+        let mode = if self.list_hovered { ScrollbarMode::Always } else { ScrollbarMode::Scrolling };
+        div()
+            .id("emoji-grid")
+            .relative()
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .bg(c.sidebar)
+            .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                this.list_hovered = *hovered;
+                cx.notify();
+            }))
+            .on_scroll(cx.listener(|_, _, _, cx| cx.notify()))
+            .child(list)
+            .child(div().absolute().inset_0().child(Scrollbar::vertical(&self.list).id("emoji-grid-bar").mode(mode)))
+    }
+
+    fn render_preview(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let c = cx.colors();
+        let bar = div().flex_none().h(px(48.)).px_4().flex().items_center().gap_2().bg(c.base);
+        let Some(item) = self.hovered.clone() else { return bar };
+        let big = item.moving.clone().or(item.picture.clone());
+        bar.child(div().flex_none().child(picture(big, item.text.clone(), px(28.), false)))
+            .child(
+                div()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .child(div().truncate().font_weight(FontWeight::SEMIBOLD).child(item.name.clone()))
+                    .when_some(item.from.clone(), |this, from| {
+                        let note = if item.usable { format!("from {from}") } else { format!("from {from}, can't be used here") };
+                        this.child(div().truncate().text_size(px(12.)).text_color(c.text_muted).child(note))
+                    }),
+            )
+    }
+}
+
+fn emoji_cell(item: &Item, at: (usize, usize), picker: WeakEntity<EmojiPicker>, cx: &App) -> impl IntoElement {
+    let c = cx.colors();
+    let (hover_item, click_item) = (item.clone(), item.clone());
+    let hover_picker = picker.clone();
+    div()
+        .id(("emoji", at.0 * 100_000 + at.1))
+        .flex_none()
+        .size(px(CELL))
+        .p(px(4.))
+        .child(
+            div()
+                .size_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(px(6.))
+                .when(item.usable, |this| this.cursor_pointer().hover(|style| style.bg(c.hover)))
+                .when(!item.usable, |this| this.opacity(0.35))
+                .child(picture(item.picture.clone(), item.text.clone(), px(PICTURE), !item.usable)),
+        )
+        .on_hover(move |hovered, _, cx| {
+            if *hovered {
+                let item = hover_item.clone();
+                hover_picker
+                    .update(cx, |picker, cx| {
+                        picker.hovered = Some(item);
+                        cx.notify();
+                    })
+                    .ok();
+            }
+        })
+        .on_click(move |event, window, cx| {
+            let close = !event.modifiers().shift;
+            picker.update(cx, |picker, cx| picker.pick(&click_item, close, window, cx)).ok();
+        })
+}
+
+/// An emoji's picture, or its text if there isn't one; gray if it can't
+/// be used.
+fn picture(picture: Option<SharedString>, text: SharedString, side: Pixels, gray: bool) -> AnyElement {
+    match picture {
+        Some(picture) => img(picture).size(side).flex_none().object_fit(ObjectFit::Contain).grayscale(gray).into_any_element(),
+        None => div().text_size(side * 0.8).child(text).into_any_element(),
+    }
+}
+
+fn server_icon(guild: &GuildSummary, cx: &App) -> impl IntoElement {
+    let c = cx.colors();
+    let base = div().size_full().min_w(px(16.)).min_h(px(16.)).rounded_full().overflow_hidden();
+    match &guild.icon_url {
+        Some(url) => base.child(img(SharedString::from(url.clone())).size_full().object_fit(ObjectFit::Cover)),
+        None => base
+            .size(px(24.))
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(c.selected)
+            .text_size(px(9.))
+            .text_color(c.text)
+            .child(guilds::initials(&guild.name)),
+    }
+}
+
+fn unicode_item(entry: &emoji::Emoji, tone: u8) -> Item {
+    let text = entry.with_skin(tone);
+    let name = match tone {
+        1..=5 if text != entry.emoji => format!(":{}_tone{tone}:", entry.name()),
+        _ => format!(":{}:", entry.name()),
+    };
+    Item {
+        text: text.into(),
+        key: entry.emoji.into(),
+        picture: assets::twemoji(text),
+        moving: None,
+        name: name.into(),
+        from: None,
+        usable: true,
+    }
+}
+
+fn hand(tone: u8) -> Item {
+    match emoji::entry(TONE_HAND) {
+        Some(entry) => unicode_item(entry, tone),
+        None => Item {
+            text: TONE_HAND.into(),
+            key: TONE_HAND.into(),
+            picture: None,
+            moving: None,
+            name: ":raised_hand:".into(),
+            from: None,
+            usable: true,
+        },
+    }
+}
+
+fn category_icon(category: Category) -> IconName {
+    match category {
+        Category::People => IconName::FaceSlightlySmiling,
+        Category::Nature => IconName::Leaf,
+        Category::Food => IconName::Apple,
+        Category::Activities => IconName::Gamepad2,
+        Category::Travel => IconName::Car,
+        Category::Objects => IconName::Lightbulb,
+        Category::Symbols => IconName::Heart,
+        Category::Flags => IconName::Flag,
+    }
+}
+
+/// Each server emoji name that can be used, and which emoji `:name:` turns
+/// into when sent: the first that can be used, the open server's first.
+pub fn custom_names(servers: &[ServerEmojis]) -> HashMap<String, String> {
+    let mut names = HashMap::new();
+    for emoji in servers.iter().flat_map(|server| &server.emoji).filter(|emoji| emoji.usable) {
+        names.entry(emoji.name.clone()).or_insert_with(|| emoji.code());
+    }
+    names
+}

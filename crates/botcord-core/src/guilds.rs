@@ -228,3 +228,78 @@ mod tests {
         );
     }
 }
+
+/// A server's own emoji, as the emoji picker lists it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ServerEmoji {
+    pub id: u64,
+    pub name: String,
+    pub animated: bool,
+    /// Whether `viewer` can send it in the channel the picker is for.
+    pub usable: bool,
+}
+
+impl ServerEmoji {
+    /// How it's written in a message.
+    pub fn code(&self) -> String {
+        format!("<{}:{}:{}>", if self.animated { "a" } else { "" }, self.name, self.id)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ServerEmojis {
+    pub guild: GuildSummary,
+    pub emoji: Vec<ServerEmoji>,
+}
+
+/// The emoji of every server `viewer` is in, the channel's own server first
+/// and the rest in `order` (the server list's), each marked with whether
+/// it can be sent in `channel`: it has to be available, `viewer` needs one
+/// of its roles if it's limited to some, and emoji from other servers need
+/// Use External Emojis.
+pub fn server_emojis(cache: &Cache, channel: Option<Id<ChannelMarker>>, viewer: Id<UserMarker>, order: &[Id<GuildMarker>]) -> Vec<ServerEmojis> {
+    let here = channel.and_then(|channel| cache.channel(channel)).and_then(|channel| channel.guild_id);
+    let external = match (channel, here) {
+        (Some(channel), Some(_)) => {
+            cache.permissions().in_channel(viewer, channel).is_ok_and(|permissions| permissions.contains(Permissions::USE_EXTERNAL_EMOJIS))
+        }
+        // In DMs a bot can use the emoji of every server it's in.
+        _ => true,
+    };
+    let mut guilds: Vec<Id<GuildMarker>> = order.to_vec();
+    for cached in cache.iter().guilds() {
+        if !guilds.contains(&cached.id()) {
+            guilds.push(cached.id());
+        }
+    }
+    if let Some(here) = here {
+        guilds.retain(|guild| *guild != here);
+        guilds.insert(0, here);
+    }
+    guilds
+        .into_iter()
+        .filter_map(|guild| {
+            let summary = self::guild(cache, guild)?;
+            let ids = cache.guild_emojis(guild)?;
+            let member_roles: Vec<_> = cache.member(guild, viewer).map(|member| member.roles().to_vec()).unwrap_or_default();
+            let mut emoji: Vec<ServerEmoji> = ids
+                .iter()
+                .filter_map(|id| cache.emoji(*id))
+                .map(|cached| ServerEmoji {
+                    id: cached.id().get(),
+                    name: cached.name().to_owned(),
+                    animated: cached.animated(),
+                    usable: cached.available()
+                        && (cached.roles().is_empty() || cached.roles().iter().any(|role| member_roles.contains(role)))
+                        && (Some(guild) == here || external),
+                })
+                .collect();
+            if emoji.is_empty() {
+                return None;
+            }
+            // Discord lists a server's emoji oldest first.
+            emoji.sort_by_key(|emoji| emoji.id);
+            Some(ServerEmojis { guild: summary, emoji })
+        })
+        .collect()
+}

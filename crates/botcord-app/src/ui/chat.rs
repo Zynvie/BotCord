@@ -38,6 +38,7 @@ use super::{
     attachments::{self, Players},
     stickers::{self, Stickers},
     delete_modal::DeleteModal,
+    emoji_picker::{self, EmojiPicker, PickerEvent},
     image_viewer::ImageViewer,
     profile::{ProfilePopout, Side},
     markdown,
@@ -157,6 +158,7 @@ pub struct ChatView {
     _upload_error_timer: Option<Task<()>>,
     /// Set while a paste with no files is sent on to the message box.
     typing_paste: bool,
+    emoji_picker: Entity<EmojiPicker>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -174,8 +176,22 @@ impl ChatView {
         let composer = cx.new(|cx| {
             TextareaState::new(window, cx).auto_grow(1, 12).submit_on_enter(true).placeholder("Message")
         });
+        let emoji_picker = cx.new(|cx| EmojiPicker::new(session.clone(), window, cx));
         let subscriptions = vec![
             cx.observe_in(&session, window, |this, _, window, cx| this.follow_selection(window, cx)),
+            cx.subscribe_in(&emoji_picker, window, |this, _, event: &PickerEvent, window, cx| match event {
+                PickerEvent::Picked { text, close } => {
+                    let text = text.clone();
+                    this.composer.update(cx, |composer, cx| {
+                        composer.insert(text, window, cx);
+                        if *close {
+                            composer.focus(window, cx);
+                        }
+                    });
+                    cx.notify();
+                }
+                PickerEvent::Closed => this.composer.update(cx, |composer, cx| composer.focus(window, cx)),
+            }),
             cx.subscribe_in(&composer, window, |this, _, event: &InputEvent, window, cx| match event {
                 InputEvent::PressEnter { shift: false, .. } => this.submit(window, cx),
                 // For the character counter.
@@ -206,6 +222,7 @@ impl ChatView {
             upload_error: None,
             _upload_error_timer: None,
             typing_paste: false,
+            emoji_picker,
             _subscriptions: subscriptions,
         };
         this.follow_selection(window, cx);
@@ -237,6 +254,7 @@ impl ChatView {
         if channel == self.channel {
             return;
         }
+        self.emoji_picker.update(cx, |picker, cx| picker.close(cx));
         // Keep what was typed for when the person comes back.
         if let Some(previous) = self.channel {
             let draft = self.composer.read(cx).value().to_string();
@@ -296,7 +314,7 @@ impl ChatView {
         }
         let Status::Ready(user) = &self.session.read(cx).status else { return };
         let author = Author { id: Id::new(user.id), name: user.name.clone(), avatar_url: user.avatar_url(128), bot: true };
-        let content = content.to_owned();
+        let content = self.with_emoji(content, cx);
         let reply = self.replying.take().map(|replying| {
             let original = &replying.message;
             let preview = ReplyPreview::Message {
@@ -316,6 +334,16 @@ impl ChatView {
         self.store.update(cx, |store, cx| store.send(channel, content, author, reply, uploads, cx));
         self.composer.update(cx, |composer, cx| composer.clean(window, cx));
         self.messages.update(cx, |messages, cx| messages.scroll_to_end(channel, cx));
+    }
+
+    /// What was typed with `:name:` turned into emoji, the open server's
+    /// own first, like Discord does.
+    fn with_emoji(&self, text: &str, cx: &App) -> String {
+        let model = self.session.read(cx);
+        let (Some(cache), Status::Ready(user)) = (model.cache(), &model.status) else { return text.to_owned() };
+        let servers = guilds::server_emojis(cache, self.channel, Id::new(user.id), &model.guild_order);
+        let names = emoji_picker::custom_names(&servers);
+        emoji::replace_names(text, |name| names.get(name).cloned())
     }
 
     /// The biggest file the bot can send in the open channel.
@@ -648,6 +676,30 @@ impl ChatView {
                     })
                     .child(Icon::new(IconName::CirclePlus).size(px(22.))),
             );
+        let emoji_button = can_send.then(|| {
+            let open = self.emoji_picker.read(cx).is_open();
+            let bounds = self.emoji_picker.read(cx).button_bounds();
+            div()
+                .h(COMPOSER_HEIGHT - px(2.))
+                .flex_none()
+                .flex()
+                .items_center()
+                .child(
+                    div()
+                        .id("emoji-button")
+                        .relative()
+                        .cursor_pointer()
+                        .text_color(if open { c.text } else { c.text_muted })
+                        .hover(|style| style.text_color(c.text))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            let channel = this.channel;
+                            this.emoji_picker.update(cx, |picker, cx| picker.toggle(channel, window, cx));
+                        }))
+                        .child(Icon::new(IconName::FaceSlightlySmiling).size(px(22.)))
+                        .child(canvas(move |area, _, _| bounds.set(Some(area)), |_, _, _, _| {}).absolute().inset_0())
+                        .with_tooltip("emoji-button-tip", Tooltip::text("Select emoji")),
+                )
+        });
         // Bottom edge and height line up with the user panel on the left.
         div().flex_none().px_4().pb(px(8.)).children(error).children(reply_bar).child(
             div()
@@ -668,7 +720,8 @@ impl ChatView {
                         .items_start()
                         // Stays level with the first line as the box grows.
                         .child(plus)
-                        .child(field),
+                        .child(field)
+                        .children(emoji_button),
                 )
                 .children(counter),
         )
@@ -1153,6 +1206,7 @@ impl Render for ChatView {
             })
             .child(body)
             .child(self.render_composer(cx))
+            .child(self.emoji_picker.clone())
             .when(can_drop, |this| {
                 // Files dragged over the chat light it up, and go in the
                 // message box when dropped.

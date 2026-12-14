@@ -113,9 +113,9 @@ pub fn twemoji(emoji: &str) -> Option<SharedString> {
     if index.contains_key(name.as_str()) {
         return Some(format!("{TWEMOJI}{name}.svg").into());
     }
-    // A few are named with the variation selector after all.
-    let with_selector = emoji.chars().map(|c| format!("{:x}", c as u32)).collect::<Vec<_>>().join("-");
-    index.contains_key(with_selector.as_str()).then(|| format!("{TWEMOJI}{with_selector}.svg").into())
+    // A few are named with every variation selector, and a few with none.
+    let hex = |keep: bool| emoji.chars().filter(|&c| keep || c != '\u{fe0f}').map(|c| format!("{:x}", c as u32)).collect::<Vec<_>>().join("-");
+    [hex(true), hex(false)].into_iter().find(|name| index.contains_key(name.as_str())).map(|name| format!("{TWEMOJI}{name}.svg").into())
 }
 
 fn twemoji_svg(name: &str) -> Option<Vec<u8>> {

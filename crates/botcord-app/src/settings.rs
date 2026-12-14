@@ -6,6 +6,9 @@ use gpui_kit::{App, Global};
 /// Development builds always record for DevTools.
 pub const DEV_BUILD: bool = cfg!(debug_assertions);
 
+/// How many recent emoji are kept.
+const RECENT_EMOJI: usize = 36;
+
 pub struct AppSettings {
     saved: Settings,
 }
@@ -41,6 +44,29 @@ impl AppSettings {
             return;
         }
         cx.global_mut::<Self>().saved.trusted_domains.push(domain.to_owned());
+        Self::save(cx);
+    }
+
+    /// Emoji picked lately, newest first.
+    pub fn recent_emoji(cx: &App) -> &[String] {
+        &cx.global::<Self>().saved.recent_emoji
+    }
+
+    /// Moves `emoji` to the front of the recent emoji, keeping the newest few.
+    pub fn used_emoji(emoji: &str, cx: &mut App) {
+        let recent = &mut cx.global_mut::<Self>().saved.recent_emoji;
+        recent.retain(|other| other != emoji);
+        recent.insert(0, emoji.to_owned());
+        recent.truncate(RECENT_EMOJI);
+        Self::save(cx);
+    }
+
+    pub fn skin_tone(cx: &App) -> u8 {
+        cx.global::<Self>().saved.skin_tone.min(5)
+    }
+
+    pub fn set_skin_tone(tone: u8, cx: &mut App) {
+        cx.global_mut::<Self>().saved.skin_tone = tone.min(5);
         Self::save(cx);
     }
 

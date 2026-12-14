@@ -3,6 +3,7 @@ mod channel_sidebar;
 mod chat;
 mod attachments;
 mod delete_modal;
+mod emoji_picker;
 mod link_modal;
 mod image_viewer;
 mod markdown;
