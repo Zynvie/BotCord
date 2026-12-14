@@ -36,7 +36,7 @@ impl DmChannel {
             channel,
             user: user.id.get(),
             name: user.global_name.clone().unwrap_or_else(|| user.name.clone()),
-            username: user.name.clone(),
+            username: crate::members::username(&user.name, user.discriminator),
             avatar: user.avatar.map(|hash| hash.to_string()),
             bot: user.bot,
             verified: crate::members::verified_bot(user),

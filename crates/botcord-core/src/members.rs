@@ -68,6 +68,12 @@ pub struct ActivityLine {
     pub text: String,
 }
 
+/// Someone's username as Discord shows it: with a #discriminator for
+/// accounts that still have one, which bots do.
+pub fn username(name: &str, discriminator: u16) -> String {
+    if discriminator == 0 { name.to_owned() } else { format!("{name}#{discriminator:04}") }
+}
+
 /// Whether Discord has verified this bot.
 pub fn verified_bot(user: &User) -> bool {
     user.bot && user.public_flags.is_some_and(|flags| flags.contains(UserFlags::VERIFIED_BOT))
@@ -281,7 +287,7 @@ pub fn find_people(cache: &Cache, order: &[Id<GuildMarker>], query: &str, viewer
                 }
             }).min();
             let Some(rank) = rank else { continue };
-            found.push((rank, Person { id, name, username: user.name.clone(), avatar_url: avatar_url(id, user.avatar, 64), bot: user.bot, verified: verified_bot(&user), servers: Vec::new() }));
+            found.push((rank, Person { id, name, username: username(&user.name, user.discriminator), avatar_url: avatar_url(id, user.avatar, 64), bot: user.bot, verified: verified_bot(&user), servers: Vec::new() }));
         }
     }
     found.sort_by(|(a, x), (b, y)| a.cmp(b).then_with(|| x.name.to_lowercase().cmp(&y.name.to_lowercase())));
@@ -464,11 +470,7 @@ pub fn profile(
         .or(account.global_name.as_deref())
         .unwrap_or(&account.name)
         .to_owned();
-    let username = if account.discriminator == 0 {
-        account.name.clone()
-    } else {
-        format!("{}#{:04}", account.name, account.discriminator)
-    };
+    let username = username(&account.name, account.discriminator);
     let avatar_url = match guild.zip(member.as_ref().and_then(|member| member.avatar)) {
         Some((guild, hash)) => member_avatar_url(guild, user, hash, 256),
         None => avatar_url(user, account.avatar, 256),

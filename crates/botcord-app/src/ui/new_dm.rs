@@ -75,7 +75,7 @@ impl NewDmModal {
         if let Some(id) = user_id(&query)
             && !people.iter().any(|person| person.id == id)
         {
-            let known = cache.user(id).map(|user| (user.global_name.clone().unwrap_or_else(|| user.name.clone()), user.name.clone(), user.avatar, user.bot, members::verified_bot(&user)));
+            let known = cache.user(id).map(|user| (user.global_name.clone().unwrap_or_else(|| user.name.clone()), members::username(&user.name, user.discriminator), user.avatar, user.bot, members::verified_bot(&user)));
             let (name, username, avatar, bot, verified) = known.unwrap_or_else(|| (format!("User {id}"), id.to_string(), None, false, false));
             let avatar_url = botcord_core::messages::avatar_url(id, avatar, 64);
             people.insert(0, Person { id, name, username, avatar_url, bot, verified, servers: Vec::new() });

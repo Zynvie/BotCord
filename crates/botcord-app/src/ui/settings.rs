@@ -8,7 +8,7 @@ use botcord_core::{
 use gpui_kit::assets::IconName;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::switch::Switch;
-use gpui_kit::component::{Disableable as _, Icon, Sizable as _};
+use gpui_kit::component::{Disableable as _, Icon};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use crate::zoom::px;
@@ -191,8 +191,8 @@ impl Render for SettingsModal {
         let dialog = div()
             .id("settings-dialog")
             .size_full()
-            .max_w(px(1080.))
-            .max_h(px(680.))
+            .max_w(px(1440.))
+            .max_h(px(1000.))
             .flex()
             .rounded(px(RADIUS))
             .border_1()
@@ -216,8 +216,8 @@ impl Render for SettingsModal {
             }))
             .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| this.close(cx)))
             .bg(hsla(0., 0., 0., 0.62))
-            .px(px(48.))
-            .py(px(36.))
+            .px(px(40.))
+            .py(px(32.))
             .flex()
             .items_center()
             .justify_center()
@@ -284,7 +284,7 @@ impl SettingsModal {
             .overflow_y_scroll()
             .child(
                 Input::new(&self.search)
-                    .small()
+                    .h(px(36.))
                     .cleanable(true)
                     .aria_label("Search settings")
                     .prefix(Icon::new(IconName::Search).size(px(14.)).text_color(c.text_muted)),

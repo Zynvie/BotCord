@@ -483,7 +483,7 @@ impl SessionModel {
                 let mut dm = match recipient {
                     Some(recipient) => DmChannel::new(channel.id.get(), &recipient),
                     None => {
-                        let cached = this.cache().and_then(|cache| cache.user(user).map(|user| (user.name.clone(), user.global_name.clone(), user.avatar, user.bot, botcord_core::members::verified_bot(&user))));
+                        let cached = this.cache().and_then(|cache| cache.user(user).map(|user| (botcord_core::members::username(&user.name, user.discriminator), user.global_name.clone(), user.avatar, user.bot, botcord_core::members::verified_bot(&user))));
                         let (username, global, avatar, bot, verified) = cached.unwrap_or_else(|| (user.to_string(), None, None, false, false));
                         DmChannel { channel: channel.id.get(), user: user.get(), name: global.unwrap_or_else(|| username.clone()), username, avatar: avatar.map(|hash| hash.to_string()), bot, verified, last_message: 0 }
                     }
