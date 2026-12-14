@@ -3,6 +3,8 @@ mod chat;
 mod login;
 mod member_list;
 pub mod rich_text;
+pub mod scroll_list;
+pub mod tooltip;
 mod server_rail;
 mod title_bar;
 mod user_panel;
@@ -16,8 +18,9 @@ use crate::{
     theme::ActiveColors,
 };
 
-/// Space left free under the server bar and channel list for the floating user panel.
-pub const LEFT_COLUMN_BOTTOM_SPACE: Pixels = px(80.);
+/// Space left free under the server bar and channel list for the floating
+/// user panel: its 56px, the 8px below it and 8px above it.
+pub const LEFT_COLUMN_BOTTOM_SPACE: Pixels = px(72.);
 
 /// The main window: title bar on top, then either the login screen or
 /// servers, channels, chat and members.
@@ -45,7 +48,8 @@ impl Render for AppShell {
             _ => self.login.clone().into_any_element(),
         };
 
-        window_border().child(
+        // No shadow margin: some X11 setups paint it black instead of transparent.
+        window_border().shadow_size(px(0.)).child(
             div()
                 .size_full()
                 .flex()

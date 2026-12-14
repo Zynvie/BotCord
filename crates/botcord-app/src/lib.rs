@@ -42,13 +42,6 @@ pub fn run(options: RunOptions) {
                 window_min_size: Some(size(px(940.), px(500.))),
                 window_decorations: Some(WindowDecorations::Client),
                 app_id: Some(APP_ID.into()),
-                // The window border draws a soft shadow around the window on
-                // Linux, which needs a transparent window or X11 paints it black.
-                window_background: if cfg!(target_os = "linux") {
-                    WindowBackgroundAppearance::Transparent
-                } else {
-                    WindowBackgroundAppearance::Opaque
-                },
                 ..TitleBar::window_options()
             };
 
