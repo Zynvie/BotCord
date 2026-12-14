@@ -19,6 +19,7 @@ mod manage_accounts;
 mod member_list;
 mod menus;
 mod moderation_modal;
+mod polls;
 mod dm_profile;
 mod forum;
 mod thread_list;
@@ -68,6 +69,7 @@ pub struct AppShell {
     settings: Entity<settings::SettingsModal>,
     delete: Entity<delete_modal::DeleteModal>,
     moderation: Entity<moderation_modal::ModerationModal>,
+    polls: Entity<polls::PollModal>,
     viewer: Entity<image_viewer::ImageViewer>,
     links: Entity<link_modal::LinkModal>,
     new_dm: Entity<new_dm::NewDmModal>,
@@ -107,6 +109,7 @@ impl AppShell {
         let add_account = cx.new(|cx| add_account::AddAccountModal::new(session.clone(), window, cx));
         let manage_accounts = cx.new(|cx| manage_accounts::ManageAccountsModal::new(session.clone(), cx));
         let moderation = cx.new(|cx| moderation_modal::ModerationModal::new(session.clone(), window, cx));
+        let polls = cx.new(|cx| polls::PollModal::new(session.clone(), window, cx));
         let chat = cx.new(|cx| chat::ChatView::new(chat::Pane::Main, session.clone(), profile.clone(), delete.clone(), viewer.clone(), window, cx));
         let thread = cx.new(|cx| chat::ChatView::new(chat::Pane::Side, session.clone(), profile.clone(), delete.clone(), viewer.clone(), window, cx));
         let members = cx.new(|cx| member_list::MemberList::new(session.clone(), profile.clone(), cx));
@@ -121,7 +124,7 @@ impl AppShell {
             this.chat.update(cx, |chat, cx| chat.insert_mention(*user, window, cx));
         })
         .detach();
-        Self { session, login, chat, thread, members, dm_profile, profile, bot_profile, menu, settings, delete, moderation, viewer, links, new_dm, add_account, manage_accounts, resize: None, last_press: None, title_mentions: 0 }
+        Self { session, login, chat, thread, members, dm_profile, profile, bot_profile, menu, settings, delete, moderation, polls, viewer, links, new_dm, add_account, manage_accounts, resize: None, last_press: None, title_mentions: 0 }
     }
 }
 
@@ -199,6 +202,7 @@ impl Render for AppShell {
                         .child(self.links.clone())
                         .child(self.new_dm.clone())
                         .child(self.moderation.clone())
+                        .child(self.polls.clone())
                         .child(self.manage_accounts.clone())
                         .child(self.add_account.clone())
                         .when(self.resize.is_some(), |this| this.child(self.resize_overlay(cx))),

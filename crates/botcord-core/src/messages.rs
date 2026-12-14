@@ -68,6 +68,7 @@ pub struct ChatMessage {
     /// The thread started on it, or, for "started a thread", the thread.
     pub thread: Option<ThreadLink>,
     pub pinned: bool,
+    pub poll: Option<Box<crate::polls::PollView>>,
 }
 
 /// A thread as a message mentions it. The cache has the live name and
@@ -263,6 +264,7 @@ impl ChatMessage {
             attachments: message.attachments.iter().map(Attachment::from_discord).collect(),
             embeds: embeds::embeds(&message.embeds),
             stickers: message.sticker_items.iter().map(Sticker::from_discord).collect(),
+            poll: message.poll.as_ref().map(|poll| Box::new(crate::polls::PollView::new(poll))),
             reactions: message
                 .reactions
                 .iter()
@@ -777,6 +779,7 @@ mod tests {
             mentions: Vec::new(),
             thread: None,
             pinned: false,
+            poll: None,
         }
     }
 

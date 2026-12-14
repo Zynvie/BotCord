@@ -38,7 +38,7 @@ impl PollDraft {
 }
 
 /// One answer of a posted poll, with how it's doing.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AnswerTally {
     pub id: u8,
     pub text: String,
@@ -46,8 +46,6 @@ pub struct AnswerTally {
     pub emoji: Option<AnswerEmoji>,
     pub votes: u64,
     pub me_voted: bool,
-    /// Its share of all votes, 0 to 1.
-    pub share: f32,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -57,7 +55,7 @@ pub enum AnswerEmoji {
 }
 
 /// A posted poll, as the chat shows it.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PollView {
     pub question: String,
     pub answers: Vec<AnswerTally>,
@@ -91,7 +89,6 @@ impl PollView {
                     emoji,
                     votes,
                     me_voted: count.is_some_and(|count| count.me_voted),
-                    share: if total == 0 { 0. } else { votes as f32 / total as f32 },
                 }
             })
             .collect();
@@ -108,6 +105,23 @@ impl PollView {
     /// Whether it's over, given the time now in Unix seconds.
     pub fn ended(&self, now: i64) -> bool {
         self.finalized || self.expiry.is_some_and(|expiry| expiry <= now)
+    }
+
+    /// Counts a vote coming or going, as the gateway reports them.
+    pub fn vote(&mut self, answer: u8, add: bool) {
+        let Some(tally) = self.answers.iter_mut().find(|tally| tally.id == answer) else { return };
+        if add {
+            tally.votes += 1;
+            self.total += 1;
+        } else if tally.votes > 0 {
+            tally.votes -= 1;
+            self.total -= 1;
+        }
+    }
+
+    /// An answer's share of all votes, 0 to 1.
+    pub fn share(&self, answer: &AnswerTally) -> f32 {
+        if self.total == 0 { 0. } else { answer.votes as f32 / self.total as f32 }
     }
 
     /// The answers with the most votes, once there are any.
@@ -141,6 +155,18 @@ mod tests {
         let body: serde_json::Value = serde_json::from_str(&draft.body()).unwrap();
         assert_eq!(body["poll"]["duration"], 24);
         assert_eq!(body["poll"]["answers"][1]["poll_media"]["text"], "No");
+    }
+
+    #[test]
+    fn votes_move_the_shares() {
+        let tally = |id, votes| AnswerTally { id, text: String::new(), emoji: None, votes, me_voted: false };
+        let mut poll = PollView { question: String::new(), answers: vec![tally(1, 1), tally(2, 0)], multiselect: false, expiry: None, finalized: false, total: 1 };
+        poll.vote(2, true);
+        poll.vote(2, true);
+        poll.vote(1, false);
+        poll.vote(1, false);
+        assert_eq!((poll.total, poll.answers[0].votes, poll.share(&poll.answers[1])), (2, 0, 1.));
+        assert_eq!(poll.winners(), vec![2]);
     }
 
     #[test]

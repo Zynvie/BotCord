@@ -1,7 +1,7 @@
 //! The message area in the middle: channel header, messages and composer.
 
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     collections::{HashMap, HashSet},
     path::PathBuf,
     rc::Rc,
@@ -181,6 +181,8 @@ pub struct ChatView {
     drafts: HashMap<Id<ChannelMarker>, String>,
     replying: Option<Replying>,
     delete: Entity<DeleteModal>,
+    /// Where the + button was drawn, for its menu to sit over it.
+    plus_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     /// Files waiting to be sent, by channel, kept like drafts.
     attached: HashMap<Id<ChannelMarker>, Vec<Attached>>,
     next_attached: usize,
@@ -336,6 +338,7 @@ impl ChatView {
             drafts: HashMap::new(),
             replying: None,
             delete,
+            plus_bounds: Rc::default(),
             attached: HashMap::new(),
             next_attached: 0,
             upload_error: None,
@@ -682,6 +685,20 @@ impl ChatView {
             .ok();
         })
         .detach();
+    }
+
+    /// The + button's menu: send files, or post a poll in a channel.
+    fn plus_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(button) = self.plus_bounds.get() else { return };
+        let this = cx.weak_entity();
+        let mut items = vec![MenuItem::action("Upload a File", move |_, cx| {
+            this.update(cx, |this, cx| this.pick_files(cx)).ok();
+        }).icon(IconName::Upload)];
+        if let (Some(channel), None) = (self.channel, self.composing(cx)) {
+            let store = self.store.clone();
+            items.push(MenuItem::action("Create Poll", move |window, cx| super::polls::create(channel, store.clone(), window, cx)).icon(IconName::Vote));
+        }
+        context_menu::open_above(items, button, window, cx);
     }
 
     /// Opens the system's file picker for files to send.
@@ -1114,9 +1131,14 @@ impl ChatView {
                     .when(can_send, |this| {
                         this.cursor_pointer()
                             .hover(|style| style.text_color(c.text))
-                            .on_click(cx.listener(|this, _, _, cx| this.pick_files(cx)))
+                            .on_click(cx.listener(|this, _, window, cx| this.plus_menu(window, cx)))
                     })
-                    .child(Icon::new(IconName::CirclePlus).size(px(22.))),
+                    .relative()
+                    .child(Icon::new(IconName::CirclePlus).size(px(22.)))
+                    .child({
+                        let bounds = self.plus_bounds.clone();
+                        canvas(move |area, _, _| bounds.set(Some(area)), |_, _, _, _| {}).absolute().inset_0()
+                    }),
             );
         let picker_button = |tab: Tab, icon: IconName, tip: &'static str, cx: &mut Context<Self>| {
             let open = self.emoji_picker.read(cx).open_tab() == Some(tab);
@@ -2419,7 +2441,8 @@ fn message_row(
     let nothing_to_show = matches!(&message.body, Body::Text(text) if text.is_empty())
         && message.attachments.is_empty()
         && message.embeds.is_empty()
-        && message.stickers.is_empty();
+        && message.stickers.is_empty()
+        && message.poll.is_none();
     let content = div()
         .flex()
         .flex_col()
@@ -2439,6 +2462,10 @@ fn message_row(
         .children(attachments::attachments(message, context, cx))
         .children(message.embeds.iter().enumerate().map(|(ix, embed)| attachments::embed(message, ix, embed, context, cx)))
     .children(stickers::stickers(message, context, cx))
+    .children(message.poll.as_deref().map(|poll| {
+        let end = (context.bot == Some(message.author.id) && *state == SendState::Sent).then(|| store.clone());
+        super::polls::card(message, poll, now / 1_000_000, end, cx)
+    }))
     .children(reactions(message, state, context, cx))
     .children(message.thread.as_ref().map(|link| thread_card(link, context, cx)));
     let content = match state {
@@ -3007,6 +3034,12 @@ fn message_menu(message: &Rc<ChatMessage>, context: &MenuContext, at: Point<Pixe
         items.push(MenuItem::action(if pin { "Pin Message" } else { "Unpin Message" }, move |_, cx| {
             store.update(cx, |store, cx| store.pin(message.channel_id, message.id, pin, cx));
         }).icon(IconName::Pin));
+    }
+    if own && message.poll.as_ref().is_some_and(|poll| !poll.ended(jiff::Timestamp::now().as_second())) {
+        let (store, message) = (context.store.clone(), message.clone());
+        items.push(MenuItem::action("End Poll", move |_, cx| {
+            store.update(cx, |store, cx| store.end_poll(message.channel_id, message.id, cx));
+        }).icon(IconName::Vote));
     }
     items.push(MenuItem::Separator);
     if let Some(text) = text.filter(|text| !text.is_empty()) {

@@ -84,6 +84,8 @@ const ITEM_HEIGHT: f32 = 32.;
 struct Opened {
     items: Rc<Vec<MenuItem>>,
     at: Point<Pixels>,
+    /// Which corner of the menu sits at `at`.
+    corner: Anchor,
     /// The submenu shown, by its item's place.
     submenu: Option<usize>,
 }
@@ -116,10 +118,20 @@ impl ContextMenu {
 /// Opens a menu at `at`, replacing any open one. Does nothing if `items`
 /// is empty.
 pub fn open(items: Vec<MenuItem>, at: Point<Pixels>, window: &mut Window, cx: &mut App) {
+    show(items, at, Anchor::TopLeft, window, cx);
+}
+
+/// Opens a menu just above `button`, lined up with its left edge, the way
+/// tooltips sit over what they're about.
+pub fn open_above(items: Vec<MenuItem>, button: Bounds<Pixels>, window: &mut Window, cx: &mut App) {
+    show(items, point(button.left(), button.top() - px(8.)), Anchor::BottomLeft, window, cx);
+}
+
+fn show(items: Vec<MenuItem>, at: Point<Pixels>, corner: Anchor, window: &mut Window, cx: &mut App) {
     let items = tidy(items);
     let Some(menu) = cx.try_global::<Menus>().map(|menus| menus.0.clone()) else { return };
     menu.update(cx, |menu, cx| {
-        menu.opened = (!items.is_empty()).then(|| Opened { items: Rc::new(items), at, submenu: None });
+        menu.opened = (!items.is_empty()).then(|| Opened { items: Rc::new(items), at, corner, submenu: None });
         menu.focus.focus(window, cx);
         cx.notify();
     });
@@ -143,7 +155,7 @@ impl Render for ContextMenu {
                 }
             }))
             .child(list);
-        deferred(anchored().position(opened.at).snap_to_window_with_margin(px(8.)).child(menu)).with_priority(10).into_any_element()
+        deferred(anchored().position(opened.at).anchor(opened.corner).snap_to_window_with_margin(px(8.)).child(menu)).with_priority(10).into_any_element()
     }
 }
 

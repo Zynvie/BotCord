@@ -1126,6 +1126,8 @@ impl SessionModel {
             Event::MessageUpdate(_)
             | Event::MessageDelete(_)
             | Event::MessageDeleteBulk(_)
+            | Event::MessagePollVoteAdd(_)
+            | Event::MessagePollVoteRemove(_)
             | Event::ReactionAdd(_)
             | Event::ReactionRemove(_)
             | Event::ReactionRemoveAll(_)

@@ -7,6 +7,7 @@ use std::{collections::HashMap, rc::Rc, sync::Arc};
 use botcord_core::{
     messages::{self, Author, Body, ChatMessage, Reaction, ReactionEmoji, ReplyPreview, Sticker},
     embeds::{self, Attachment},
+    polls::PollDraft,
     session::{self, Api, ApiError, ReplyTo, Upload},
 };
 use gpui_kit::*;
@@ -292,6 +293,7 @@ impl MessageStore {
             mentions: Vec::new(),
             thread: None,
             pinned: false,
+            poll: None,
         };
         let reply = reply.map(|(reply, _)| reply);
         history.pending.push(Pending { message, content, reply, uploads, stickers, error: None });
@@ -497,6 +499,42 @@ impl MessageStore {
 
     /// Pins or unpins a message. Discord sends no update for it, so it's
     /// marked here.
+    /// Posts a poll. It shows up when the gateway sends it back.
+    pub fn send_poll(&mut self, channel: Id<ChannelMarker>, draft: PollDraft, cx: &mut Context<Self>) {
+        let Some(api) = self.api.clone() else { return };
+        if let Some(history) = self.channels.get_mut(&channel) {
+            history.action_error = None;
+        }
+        let request = session::runtime().spawn(api.create_poll(channel, draft));
+        self.after(channel, request, move |history, result| match result {
+            Ok(message) => history.upsert(ChatMessage::from_message(&message)),
+            Err(error) => {
+                tracing::warn!(%error, %channel, "could not post a poll");
+                let text = match error {
+                    ApiError::Forbidden => "The bot doesn't have permission to post polls here.".into(),
+                    error => format!("Couldn't post the poll: {error}"),
+                };
+                history.action_error = Some(text.into());
+            }
+        }, cx);
+    }
+
+    /// Ends one of the bot's polls early.
+    pub fn end_poll(&mut self, channel: Id<ChannelMarker>, id: Id<MessageMarker>, cx: &mut Context<Self>) {
+        let Some(api) = self.api.clone() else { return };
+        if let Some(history) = self.channels.get_mut(&channel) {
+            history.action_error = None;
+        }
+        let request = session::runtime().spawn(api.end_poll(channel, id));
+        self.after(channel, request, move |history, result| match result {
+            Ok(message) => history.upsert(ChatMessage::from_message(&message)),
+            Err(error) => {
+                tracing::warn!(%error, %channel, "could not end a poll");
+                history.action_error = Some(format!("Couldn't end the poll: {error}").into());
+            }
+        }, cx);
+    }
+
     pub fn pin(&mut self, channel: Id<ChannelMarker>, id: Id<MessageMarker>, pin: bool, cx: &mut Context<Self>) {
         let Some(api) = self.api.clone() else { return };
         let Some(history) = self.channels.get_mut(&channel) else { return };
@@ -669,6 +707,25 @@ impl MessageStore {
     /// Applies a live event to the channels already open. Messages in other
     /// channels are fetched when those open. `me` is the bot, whose own
     /// reactions are already shown.
+    /// Counts a poll vote on a message that's held, telling whether it was.
+    fn poll_vote(&mut self, channel: Id<ChannelMarker>, message: Id<MessageMarker>, answer: u8, add: bool) -> bool {
+        let latest = self.latest.get(&channel).filter(|latest| latest.id == message).map(|latest| {
+            let mut latest = (**latest).clone();
+            if let Some(poll) = &mut latest.poll {
+                poll.vote(answer, add);
+            }
+            Rc::new(latest)
+        });
+        if let Some(latest) = latest {
+            self.latest.insert(channel, latest);
+        }
+        let Some(history) = self.channels.get_mut(&channel) else { return false };
+        let Ok(ix) = history.messages.binary_search_by_key(&message, |m| m.id) else { return false };
+        let Some(poll) = &mut history.messages[ix].poll else { return false };
+        poll.vote(answer, add);
+        true
+    }
+
     pub fn handle(&mut self, event: &Event, me: Option<Id<UserMarker>>, cx: &mut Context<Self>) {
         let reaction = |history: &mut History, message: Id<MessageMarker>, change: &dyn Fn(&mut Vec<Reaction>)| -> bool {
             match history.message_mut(message) {
@@ -744,6 +801,18 @@ impl MessageStore {
                 }
                 delete.channel_id
             }
+            Event::MessagePollVoteAdd(vote) => {
+                if !self.poll_vote(vote.channel_id, vote.message_id, vote.answer_id, true) {
+                    return;
+                }
+                vote.channel_id
+            }
+            Event::MessagePollVoteRemove(vote) => {
+                if !self.poll_vote(vote.channel_id, vote.message_id, vote.answer_id, false) {
+                    return;
+                }
+                vote.channel_id
+            }
             Event::MessageDeleteBulk(delete) => {
                 let Some(history) = self.channels.get_mut(&delete.channel_id) else { return };
                 let mut removed = false;
@@ -787,6 +856,7 @@ mod tests {
             mentions: Vec::new(),
             thread: None,
             pinned: false,
+            poll: None,
         }
     }
 
