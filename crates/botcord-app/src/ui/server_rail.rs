@@ -61,22 +61,7 @@ impl RenderOnce for ServerRail {
                     .render(selected == Some(id), c.card, c.accent, cx)
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_size(px(15.))
-                    .overflow_hidden()
-                    .child(match server.icon_url {
-                        Some(url) => img(url)
-                            .size_full()
-                            .object_fit(ObjectFit::Cover)
-                            .with_loading({
-                                let initials = guilds::initials(&server.name);
-                                move || div().child(initials.clone()).into_any_element()
-                            })
-                            .with_fallback({
-                                let initials = guilds::initials(&server.name);
-                                move || div().child(initials.clone()).into_any_element()
-                            })
-                            .into_any_element(),
-                        None => guilds::initials(&server.name).into_any_element(),
-                    })
+                    .icon(server.icon_url.map(SharedString::from), guilds::initials(&server.name))
             }));
 
         // Ends above the floating user panel instead of scrolling behind it.
@@ -186,14 +171,24 @@ struct TileContent {
 }
 
 impl TileContent {
-    fn child(self, child: impl IntoElement) -> impl IntoElement {
+    fn child(mut self, child: impl IntoElement) -> impl IntoElement {
+        self.tile = self.tile.child(child);
+        self.build(None::<fn(Pixels) -> AnyElement>)
+    }
+
+    /// `picture` draws a picture covering the tile, given its corner radius
+    /// for this frame.
+    fn build(self, picture: Option<impl Fn(Pixels) -> AnyElement + 'static>) -> impl IntoElement {
         let (idle_bg, active_bg) = (self.idle_bg, self.active_bg);
-        let tile = self.tile.child(child).with_spring(
+        let tile = self.tile.with_spring(
             SharedString::from(format!("{}-shape", self.id)),
             SpringAnimation::new(SHAPE_SPRING).to(self.active),
             move |tile, phase: AnimationPhase| {
                 let t = phase.0.clamp(0., 1.);
-                tile.rounded(px(24. - 8. * t)).bg(mix(idle_bg, active_bg, t))
+                let radius = px(24. - 8. * t);
+                tile.rounded(radius)
+                    .bg(mix(idle_bg, active_bg, t))
+                    .when_some(picture.as_ref(), |tile, picture| tile.child(picture(radius)))
             },
         );
 
@@ -217,9 +212,23 @@ impl TileContent {
         self
     }
 
-    fn overflow_hidden(mut self) -> Self {
-        self.tile = self.tile.overflow_hidden();
-        self
+    /// A server picture, rounded with the tile as it changes shape, or the
+    /// server's initials while it loads or if it has none.
+    fn icon(self, url: Option<SharedString>, initials: String) -> impl IntoElement {
+        let Some(url) = url else { return self.child(initials).into_any_element() };
+        let fallback = move || {
+            div().size_full().flex().items_center().justify_center().child(initials.clone()).into_any_element()
+        };
+        self.build(Some(move |radius: Pixels| {
+            img(url.clone())
+                .size_full()
+                .rounded(radius)
+                .object_fit(ObjectFit::Cover)
+                .with_loading(fallback.clone())
+                .with_fallback(fallback.clone())
+                .into_any_element()
+        }))
+        .into_any_element()
     }
 
     fn text_size(mut self, size: Pixels) -> Self {
