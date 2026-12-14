@@ -802,6 +802,7 @@ name = "botcord-core"
 version = "0.1.0"
 dependencies = [
  "dirs 6.0.0",
+ "jiff 0.2.46",
  "keyring",
  "rustls",
  "serde",

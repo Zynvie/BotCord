@@ -1,13 +1,25 @@
 //! A logged-in bot. Networking runs on a background tokio runtime, so the UI
 //! only ever sees [`SessionEvent`]s arriving on a channel.
 
-use std::sync::{Arc, LazyLock};
+use std::{
+    future::Future,
+    pin::Pin,
+    sync::{Arc, LazyLock},
+};
 
 use tokio::{runtime::Runtime, sync::mpsc, task::JoinHandle};
 use twilight_cache_inmemory::InMemoryCache;
 use twilight_gateway::{Event, EventTypeFlags, Intents, Shard, ShardId, StreamExt as _};
 use twilight_http::{Client, error::ErrorType};
-use twilight_model::{gateway::CloseCode, user::CurrentUser};
+use twilight_model::{
+    channel::Message,
+    gateway::CloseCode,
+    id::{
+        Id,
+        marker::{ChannelMarker, MessageMarker},
+    },
+    user::CurrentUser,
+};
 
 /// Members and message content are privileged: they must be turned on for the
 /// bot in the Discord Developer Portal.
@@ -126,9 +138,62 @@ fn error_chain(error: &dyn std::error::Error) -> String {
 /// Where the UI receives a session's events.
 pub type EventReceiver = mpsc::UnboundedReceiver<SessionEvent>;
 
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum ApiError {
+    #[error("The bot doesn't have permission to read this channel's message history.")]
+    Forbidden,
+    #[error("Couldn't reach Discord: {0}")]
+    Network(String),
+}
+
+pub type ApiFuture<T> = Pin<Box<dyn Future<Output = Result<T, ApiError>> + Send>>;
+
+/// Discord's REST API, as far as BotCord uses it. Run the futures on
+/// [`runtime`].
+pub trait Api: Send + Sync + 'static {
+    /// Up to `limit` messages (at most 100) before `before`, or the latest
+    /// ones, newest first.
+    fn channel_messages(
+        &self,
+        channel: Id<ChannelMarker>,
+        before: Option<Id<MessageMarker>>,
+        limit: u16,
+    ) -> ApiFuture<Vec<Message>>;
+}
+
+struct HttpApi(Arc<Client>);
+
+impl Api for HttpApi {
+    fn channel_messages(
+        &self,
+        channel: Id<ChannelMarker>,
+        before: Option<Id<MessageMarker>>,
+        limit: u16,
+    ) -> ApiFuture<Vec<Message>> {
+        let client = self.0.clone();
+        Box::pin(async move {
+            let request = client.channel_messages(channel).limit(limit);
+            let response = match before {
+                Some(before) => request.before(before).await,
+                None => request.await,
+            }
+            .map_err(api_error)?;
+            response.models().await.map_err(|error| ApiError::Network(error_chain(&error)))
+        })
+    }
+}
+
+fn api_error(error: twilight_http::Error) -> ApiError {
+    match error.kind() {
+        ErrorType::Response { status, .. } if status.get() == 403 => ApiError::Forbidden,
+        _ => ApiError::Network(error_chain(&error)),
+    }
+}
+
 /// A running connection. Dropping it disconnects.
 pub struct Session {
     cache: Arc<Cache>,
+    api: Arc<dyn Api>,
     task: JoinHandle<()>,
 }
 
@@ -137,15 +202,20 @@ impl Session {
     pub fn connect(token: String) -> (Self, EventReceiver) {
         let cache = new_cache();
         let (events, receiver) = mpsc::unbounded_channel();
+        let api = Arc::new(HttpApi(Arc::new(Client::new(token.clone()))));
         let task = runtime().spawn(run_gateway(token, cache.clone(), events));
-        (Self { cache, task }, receiver)
+        (Self { cache, api, task }, receiver)
     }
 
-    /// A session fed by any task instead of the real gateway, for example a
-    /// recorded set of events. The task must apply each event to `cache`
-    /// before sending it.
-    pub fn from_task(cache: Arc<Cache>, task: JoinHandle<()>) -> Self {
-        Self { cache, task }
+    /// A session fed by something other than Discord, for example a
+    /// recorded set of events. `task` sends the events and must apply each
+    /// to `cache` first; `api` answers requests.
+    pub fn from_parts(cache: Arc<Cache>, api: Arc<dyn Api>, task: JoinHandle<()>) -> Self {
+        Self { cache, api, task }
+    }
+
+    pub fn api(&self) -> &Arc<dyn Api> {
+        &self.api
     }
 
     pub fn cache(&self) -> &Arc<Cache> {
