@@ -20,6 +20,8 @@ On Debian or Ubuntu, install the system libraries first:
 sudo apt install libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libvulkan-dev libx11-xcb-dev libfontconfig-dev
 ```
 
+Videos, GIFs and sounds play in the app through libmpv, loaded when BotCord starts. Without it they open in the browser instead. To play them in the app, install libmpv (`libmpv2` on Debian and Ubuntu; on Windows, put `libmpv-2.dll` next to `botcord.exe`). For YouTube and other sites, also install [yt-dlp](https://github.com/yt-dlp/yt-dlp).
+
 Then build and run:
 
 ```bash

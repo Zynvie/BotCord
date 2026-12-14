@@ -1,6 +1,7 @@
 //! The message area in the middle: channel header, messages and composer.
 
 use std::{
+    cell::RefCell,
     collections::{HashMap, HashSet},
     rc::Rc,
     time::Duration,
@@ -32,7 +33,7 @@ use super::{
     DEVELOPER_PORTAL,
     avatar::Avatar,
     channel_sidebar::channel_icon,
-    attachments,
+    attachments::{self, Players},
     delete_modal::DeleteModal,
     image_viewer::ImageViewer,
     profile::{ProfilePopout, Side},
@@ -479,6 +480,8 @@ pub(super) struct MessagesView {
     viewer: Entity<ImageViewer>,
     /// Spoilers clicked open, by message and picture.
     revealed: Rc<HashSet<(Id<MessageMarker>, usize)>>,
+    /// Videos, GIFs and sounds in the list, kept while they're in view.
+    players: Rc<RefCell<Players>>,
     /// The server the channel is in, for opening profiles.
     guild: Option<Id<GuildMarker>>,
     channel: Option<SidebarChannel>,
@@ -510,6 +513,7 @@ impl MessagesView {
             profile,
             viewer,
             revealed: Rc::default(),
+            players: Rc::default(),
             guild: None,
             channel: None,
             content_intent: true,
@@ -818,6 +822,7 @@ impl MessagesView {
             flash: self.flash,
             viewer: self.viewer.clone(),
             revealed: self.revealed.clone(),
+            players: self.players.clone(),
         };
         let c = cx.colors();
 
@@ -838,6 +843,7 @@ impl MessagesView {
                         Row::Intro => intro(&channel_name, cx).into_any_element(),
                         Row::Day(day) => day_divider(*day, cx).into_any_element(),
                         Row::Message { message, group_start, state } => {
+                            attachments::prepare(message, &context, cx);
                             message_row(message, *group_start, state, &context, cx).into_any_element()
                         }
                     }
@@ -876,6 +882,7 @@ impl MessagesView {
 
 impl Render for MessagesView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.players.borrow_mut().forget_unseen(cx);
         let channel = self.channel.clone();
         div().size_full().flex().flex_col().child(self.render_body(channel.as_ref(), cx))
     }
@@ -1058,6 +1065,7 @@ pub(super) struct RowContext {
     flash: Option<Id<MessageMarker>>,
     pub(super) viewer: Entity<ImageViewer>,
     pub(super) revealed: Rc<HashSet<(Id<MessageMarker>, usize)>>,
+    pub(super) players: Rc<RefCell<Players>>,
 }
 
 fn message_row(

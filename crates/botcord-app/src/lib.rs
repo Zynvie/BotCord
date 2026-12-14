@@ -7,6 +7,7 @@ mod session;
 mod settings;
 mod theme;
 mod ui;
+mod video;
 
 pub use session::SessionSource;
 

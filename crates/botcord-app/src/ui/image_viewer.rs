@@ -1,8 +1,12 @@
-//! A picture opened from chat, as big as the window allows, like Discord's
-//! image viewer. Escape or a click outside the picture closes it.
+//! A picture or video opened from chat, as big as the window allows, like
+//! Discord's viewer. Escape or a click outside it closes it.
 
+use std::rc::Rc;
+
+use gpui_kit::assets::IconName;
 use gpui_kit::*;
 
+use super::video_player::{Action, VideoPlayer};
 use crate::theme::ActiveColors;
 
 /// A picture to show: where it is, and its size if known.
@@ -15,48 +19,125 @@ pub struct Picture {
     pub height: Option<u32>,
 }
 
+enum Shown {
+    Picture(Picture),
+    /// Keeps playing where it was, just bigger.
+    Video(Entity<VideoPlayer>),
+}
+
 pub struct ImageViewer {
-    picture: Option<Picture>,
+    shown: Option<Shown>,
     focus: FocusHandle,
+    /// Draws the viewer again with each new frame of the video shown.
+    _watching: Option<Subscription>,
 }
 
 impl ImageViewer {
     pub fn new(cx: &mut Context<Self>) -> Self {
-        Self { picture: None, focus: cx.focus_handle() }
+        Self { shown: None, focus: cx.focus_handle(), _watching: None }
     }
 
     pub fn show(&mut self, picture: Picture, window: &mut Window, cx: &mut Context<Self>) {
-        self.picture = Some(picture);
+        self.close(cx);
+        self.shown = Some(Shown::Picture(picture));
+        window.focus(&self.focus, cx);
+        cx.notify();
+    }
+
+    pub fn show_video(&mut self, player: Entity<VideoPlayer>, window: &mut Window, cx: &mut Context<Self>) {
+        self.close(cx);
+        player.update(cx, |player, cx| {
+            player.fullscreen = true;
+            cx.notify();
+        });
+        self._watching = Some(cx.observe(&player, |_, _, cx| cx.notify()));
+        self.shown = Some(Shown::Video(player));
         window.focus(&self.focus, cx);
         cx.notify();
     }
 
     fn close(&mut self, cx: &mut Context<Self>) {
-        if self.picture.take().is_some() {
-            cx.notify();
+        self._watching = None;
+        match self.shown.take() {
+            Some(Shown::Video(player)) => player.update(cx, |player, cx| {
+                player.fullscreen = false;
+                cx.notify();
+            }),
+            Some(Shown::Picture(_)) => {}
+            None => return,
         }
+        cx.notify();
+    }
+}
+
+/// `width` × `height` shrunk to fit in `max`, and never grown.
+fn fit(width: Option<u32>, height: Option<u32>, max: Size<Pixels>, grow: bool) -> Size<Pixels> {
+    match (width, height) {
+        (Some(width), Some(height)) if width > 0 && height > 0 => {
+            let (width, height) = (width as f32, height as f32);
+            let scale = (f32::from(max.width) / width).min(f32::from(max.height) / height);
+            let scale = if grow { scale } else { scale.min(1.) };
+            size(px(width * scale), px(height * scale))
+        }
+        _ => max,
     }
 }
 
 impl Render for ImageViewer {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let Some(picture) = self.picture.clone() else {
+        let Some(shown) = &self.shown else {
             return div().into_any_element();
         };
         let c = cx.colors();
         // Fits in 90% of the window across and 80% down, leaving room for
-        // the link under it, and never bigger than the picture itself.
+        // the link under it.
         let window_size = window.viewport_size();
-        let (max_w, max_h) = (f32::from(window_size.width) * 0.9, f32::from(window_size.height) * 0.8);
-        let size = match (picture.width, picture.height) {
-            (Some(width), Some(height)) if width > 0 && height > 0 => {
-                let (width, height) = (width as f32, height as f32);
-                let scale = (max_w / width).min(max_h / height).min(1.);
-                size(px(width * scale), px(height * scale))
+        let max = size(window_size.width * 0.9, window_size.height * 0.8);
+
+        let content = match shown {
+            Shown::Picture(picture) => {
+                let size = fit(picture.width, picture.height, max, false);
+                let original = picture.original.clone();
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(
+                        div()
+                            .id("image-viewer-picture")
+                            .w(size.width)
+                            .h(size.height)
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .child(img(picture.url.clone()).w(size.width).h(size.height).object_fit(ObjectFit::Contain)),
+                    )
+                    .child(
+                        div()
+                            .id("image-viewer-open")
+                            .w(size.width)
+                            .text_size(px(14.))
+                            .text_color(c.text_muted)
+                            .cursor_pointer()
+                            .hover(|style| style.text_color(gpui_kit::white()).underline())
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_click(move |_, _, cx| cx.open_url(&original))
+                            .child("Open in Browser"),
+                    )
+                    .into_any_element()
             }
-            _ => size(px(max_w), px(max_h)),
+            Shown::Video(player) => {
+                let media = player.read(cx).media().clone();
+                // Videos fill the space, even small ones.
+                let max = size(window_size.width * 0.9, window_size.height * 0.9);
+                let size = fit(media.width, media.height, max, true);
+                let viewer = cx.entity();
+                let back: Action =
+                    Rc::new(move |_, cx| viewer.update(cx, |viewer, cx| viewer.close(cx)));
+                div()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(player.read(cx).view(player.clone(), size, Some((IconName::Minimize, back)), window, cx))
+                    .into_any_element()
+            }
         };
-        let original = picture.original.clone();
 
         div()
             .id("image-viewer")
@@ -73,30 +154,9 @@ impl Render for ImageViewer {
             .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| this.close(cx)))
             .bg(hsla(0., 0., 0., 0.85))
             .flex()
-            .flex_col()
             .items_center()
             .justify_center()
-            .gap_2()
-            .child(
-                div()
-                    .id("image-viewer-picture")
-                    .w(size.width)
-                    .h(size.height)
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .child(img(picture.url).w(size.width).h(size.height).object_fit(ObjectFit::Contain)),
-            )
-            .child(
-                div()
-                    .id("image-viewer-open")
-                    .w(size.width)
-                    .text_size(px(14.))
-                    .text_color(c.text_muted)
-                    .cursor_pointer()
-                    .hover(|style| style.text_color(gpui_kit::white()).underline())
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .on_click(move |_, _, cx| cx.open_url(&original))
-                    .child("Open in Browser"),
-            )
+            .child(content)
             .into_any_element()
     }
 }

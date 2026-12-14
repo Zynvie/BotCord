@@ -812,9 +812,12 @@ name = "botcord-app"
 version = "0.1.0"
 dependencies = [
  "botcord-core",
+ "futures",
  "gpui-kit",
  "gpui-pre-reqwest-client",
+ "image",
  "jiff 0.2.46",
+ "libloading",
  "memory-stats",
  "serde",
  "serde_json",

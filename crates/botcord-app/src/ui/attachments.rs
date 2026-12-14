@@ -1,6 +1,8 @@
 //! Attachments and embeds under a message: pictures, file cards and the
 //! boxes bots post, drawn like Discord's.
 
+use std::{collections::HashMap, rc::Rc, time::Duration, time::Instant};
+
 use botcord_core::{
     embeds::{self, Attachment, Embed, EmbedField, EmbedKind, FileKind, Media},
     messages::{self, ChatMessage},
@@ -14,6 +16,7 @@ use super::{
     chat::{RowContext, rich_text},
     image_viewer::Picture,
     rich_text::RichText,
+    video_player::{self, MediaKind, VideoPlayer},
 };
 use crate::theme::ActiveColors;
 
@@ -25,6 +28,137 @@ const EMBED_MAX_WIDTH: Pixels = px(516.);
 const THUMBNAIL_MAX: f32 = 80.;
 /// The colour of an embed's bar when it doesn't pick one.
 const EMBED_BAR: u32 = 0x4e5058;
+
+/// How long a player scrolled out of sight is kept before it's dropped.
+const FORGET_AFTER: Duration = Duration::from_secs(10);
+
+/// The players for videos, GIFs and sounds in chat, by message and place,
+/// so that one keeps playing while the list is drawn again.
+#[derive(Default)]
+pub struct Players(HashMap<String, (Entity<VideoPlayer>, Instant)>);
+
+impl Players {
+    /// Drops players that haven't been drawn for a while, unless one is
+    /// open full screen.
+    pub fn forget_unseen(&mut self, cx: &App) {
+        self.0.retain(|_, (player, seen)| seen.elapsed() < FORGET_AFTER || player.read(cx).fullscreen);
+    }
+
+    fn get(&mut self, key: &str) -> Option<Entity<VideoPlayer>> {
+        self.0.get_mut(key).map(|(player, seen)| {
+            *seen = Instant::now();
+            player.clone()
+        })
+    }
+}
+
+fn player(context: &RowContext, key: &str) -> Option<Entity<VideoPlayer>> {
+    context.players.borrow_mut().get(key)
+}
+
+fn attachment_key(message: &ChatMessage, ix: usize) -> String {
+    format!("{}-a{ix}", message.id)
+}
+
+fn embed_key(message: &ChatMessage, ix: usize) -> String {
+    format!("{}-e{ix}", message.id)
+}
+
+/// Whether a link is to a video file rather than a page with one on it.
+fn is_video_file(url: &str) -> bool {
+    let path = url.split(['?', '#']).next().unwrap_or_default();
+    let name = path.rsplit('/').next().unwrap_or_default();
+    embeds::file_kind(None, name) == FileKind::Video
+}
+
+/// Everything in a message that plays, with where it's kept and the size
+/// it's drawn at.
+fn media_items(message: &ChatMessage) -> Vec<(String, video_player::Media, Size<Pixels>)> {
+    let video_size = |width: Option<u32>, height: Option<u32>| match (width, height) {
+        (Some(width), Some(height)) if width > 0 && height > 0 => fit(Some(width), Some(height), PICTURE_MAX),
+        _ => size(px(400.), px(225.)),
+    };
+    let mut items = Vec::new();
+    for (ix, attachment) in message.attachments.iter().enumerate() {
+        let kind = match attachment.kind {
+            FileKind::Video => MediaKind::Video,
+            FileKind::Audio => MediaKind::Audio,
+            _ => continue,
+        };
+        // Discord's proxy gives a video's first frame as a picture.
+        let poster = (kind == MediaKind::Video && attachment.proxy_url.contains("media.discordapp.net")).then(|| {
+            let join = if attachment.proxy_url.contains('?') { '&' } else { '?' };
+            format!("{}{join}format=jpeg", attachment.proxy_url)
+        });
+        let media = video_player::Media {
+            kind,
+            url: attachment.url.clone(),
+            page: attachment.url.clone(),
+            poster,
+            width: attachment.width,
+            height: attachment.height,
+            needs_ytdl: false,
+            name: attachment.name.clone(),
+            size: Some(attachment.size),
+        };
+        items.push((attachment_key(message, ix), media, video_size(attachment.width, attachment.height)));
+    }
+    for (ix, embed) in message.embeds.iter().enumerate() {
+        let Some(video) = &embed.video else { continue };
+        let direct = is_video_file(&video.url);
+        let (kind, url, needs_ytdl) = match embed.kind {
+            EmbedKind::Gifv => (MediaKind::Gif, video.url.clone(), false),
+            EmbedKind::Video if direct => (MediaKind::Video, video.url.clone(), false),
+            // A page like YouTube's: its video is in a frame on the site, so
+            // yt-dlp finds it from the page.
+            EmbedKind::Video => match &embed.url {
+                Some(page) => (MediaKind::Video, page.clone(), true),
+                None => continue,
+            },
+            EmbedKind::Rich | EmbedKind::Link if direct => (MediaKind::Video, video.url.clone(), false),
+            _ => continue,
+        };
+        let shape = embed.thumbnail.as_ref().filter(|thumbnail| thumbnail.width.is_some()).unwrap_or(video);
+        let drawn = video_size(shape.width, shape.height);
+        let media = video_player::Media {
+            kind,
+            url,
+            page: embed.url.clone().unwrap_or_else(|| video.url.clone()),
+            poster: embed.thumbnail.as_ref().map(|thumbnail| scaled(&thumbnail.url, thumbnail.proxy_url.as_deref(), drawn)),
+            width: shape.width,
+            height: shape.height,
+            needs_ytdl,
+            name: embed.title.clone().unwrap_or_default(),
+            size: None,
+        };
+        items.push((embed_key(message, ix), media, drawn));
+    }
+    items
+}
+
+/// Makes the players a message needs before it's drawn, replacing any
+/// whose video changed with an edit.
+pub fn prepare(message: &ChatMessage, context: &RowContext, cx: &mut App) {
+    let items = media_items(message);
+    if items.is_empty() {
+        return;
+    }
+    let mut players = context.players.borrow_mut();
+    for (key, media, drawn) in items {
+        if let Some((player, seen)) = players.0.get_mut(&key)
+            && *player.read(cx).media() == media
+        {
+            *seen = Instant::now();
+            continue;
+        }
+        let viewer = context.viewer.clone();
+        let expand: video_player::Expand =
+            Rc::new(move |player, window, cx| viewer.update(cx, |viewer, cx| viewer.show_video(player, window, cx)));
+        let expand = (media.kind == MediaKind::Video).then_some(expand);
+        let player = cx.new(|cx| VideoPlayer::new(media, drawn, expand, cx));
+        players.0.insert(key, (player, Instant::now()));
+    }
+}
 
 /// Pictures first, all together, then a card for each other file.
 pub fn attachments(message: &ChatMessage, context: &RowContext, cx: &App) -> Vec<AnyElement> {
@@ -40,7 +174,10 @@ pub fn attachments(message: &ChatMessage, context: &RowContext, cx: &App) -> Vec
             .iter()
             .enumerate()
             .filter(|(_, attachment)| !attachment.is_picture())
-            .map(|(ix, attachment)| file_card(message, ix, attachment, cx).into_any_element()),
+            .map(|(ix, attachment)| match player(context, &attachment_key(message, ix)) {
+                Some(player) => player.into_any_element(),
+                None => file_card(message, ix, attachment, cx).into_any_element(),
+            }),
     );
     out
 }
@@ -228,7 +365,11 @@ fn file_card(message: &ChatMessage, ix: usize, attachment: &Attachment, cx: &App
 /// One embed: a bare picture for links to pictures, else a card.
 pub fn embed(message: &ChatMessage, ix: usize, embed: &Embed, context: &RowContext, cx: &App) -> AnyElement {
     let key = format!("embed-{}-{ix}", message.id);
+    let playing = player(context, &embed_key(message, ix));
     if embed.is_bare_picture() {
+        if let Some(player) = playing {
+            return player.into_any_element();
+        }
         let media = embed.thumbnail.as_ref().expect("bare pictures have one");
         let size = fit(media.width, media.height, PICTURE_MAX);
         let gifv = embed.kind == EmbedKind::Gifv;
@@ -243,7 +384,7 @@ pub fn embed(message: &ChatMessage, ix: usize, embed: &Embed, context: &RowConte
         }
         return element.into_any_element();
     }
-    card(&key, message, embed, context, cx).into_any_element()
+    card(&key, message, embed, playing, context, cx).into_any_element()
 }
 
 fn media_picture(media: &Media) -> Picture {
@@ -270,7 +411,14 @@ fn gif_badge() -> impl IntoElement {
 }
 
 /// An embed as a card with a coloured bar, like Discord's.
-fn card(key: &str, message: &ChatMessage, embed: &Embed, context: &RowContext, cx: &App) -> impl IntoElement {
+fn card(
+    key: &str,
+    message: &ChatMessage,
+    embed: &Embed,
+    playing: Option<Entity<VideoPlayer>>,
+    context: &RowContext,
+    cx: &App,
+) -> impl IntoElement {
     let c = cx.colors();
     let bar: Hsla = rgb(embed.color.filter(|color| *color != 0).unwrap_or(EMBED_BAR)).into();
     let small = |text: String| div().text_size(px(12.)).text_color(c.text_muted).child(text);
@@ -280,7 +428,9 @@ fn card(key: &str, message: &ChatMessage, embed: &Embed, context: &RowContext, c
         .thumbnail
         .as_ref()
         .filter(|thumbnail| embed.kind == EmbedKind::Video || (embed.kind == EmbedKind::Link && thumbnail.width.unwrap_or(0) >= 400));
-    let side_thumbnail = embed.thumbnail.as_ref().filter(|_| big_thumbnail.is_none());
+    // A video that plays here takes the big picture's place.
+    let big_thumbnail = big_thumbnail.filter(|_| playing.is_none());
+    let side_thumbnail = embed.thumbnail.as_ref().filter(|_| big_thumbnail.is_none() && playing.is_none());
 
     let author = embed.author.as_ref().map(|author| {
         let name = match &author.url {
@@ -397,6 +547,7 @@ fn card(key: &str, message: &ChatMessage, embed: &Embed, context: &RowContext, c
         }
         div().mt_4().child(picture)
     });
+    let big = big.or_else(|| playing.map(|player| div().mt_4().child(player)));
     let footer = (embed.footer.is_some() || embed.timestamp.is_some()).then(|| {
         let mut parts = Vec::new();
         if let Some(footer) = &embed.footer {
