@@ -114,7 +114,7 @@ fn panel_menu(session: &Entity<SessionModel>, user: u64, cx: &App) -> Vec<MenuIt
         })
         .collect();
     accounts.push(MenuItem::Separator);
-    accounts.push(MenuItem::action("Add an Account", super::add_account::open).icon(IconName::Plus));
+    accounts.push(MenuItem::action("Manage Accounts", super::manage_accounts::open).icon(IconName::Settings));
     let mut items = vec![MenuItem::submenu(current.status.label(), statuses), MenuItem::submenu("Switch Accounts", accounts)];
     if current.activity.is_some() {
         let session = session.clone();

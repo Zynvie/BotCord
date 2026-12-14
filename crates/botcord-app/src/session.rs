@@ -335,6 +335,18 @@ impl SessionModel {
         })
     }
 
+    /// Forgets a saved bot and its token. Removing the one in use logs out
+    /// of it.
+    pub fn remove_account(&mut self, id: u64, cx: &mut Context<Self>) {
+        if self.viewer().is_some_and(|viewer| viewer.get() == id) {
+            self.log_out(cx);
+            return;
+        }
+        self.accounts.retain(|account| account.id != id);
+        drop(forget_account(id));
+        cx.notify();
+    }
+
     pub fn log_out(&mut self, cx: &mut Context<Self>) {
         let id = match &self.status {
             Status::Ready(user) => Some(user.id),

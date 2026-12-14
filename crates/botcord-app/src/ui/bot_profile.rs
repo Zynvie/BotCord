@@ -18,7 +18,7 @@ use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-use super::{LEFT_COLUMN_BOTTOM_SPACE, add_account, avatar::Avatar, member_list::app_tag};
+use super::{LEFT_COLUMN_BOTTOM_SPACE, avatar::Avatar, manage_accounts, member_list::app_tag};
 use crate::{
     session::{SessionModel, Status},
     theme::ActiveColors,
@@ -366,7 +366,7 @@ impl Render for BotProfile {
                 .child(div().mx_2().my_1().h(px(1.)).bg(c.border))
                 .child(
                     div()
-                        .id("bot-add-account")
+                        .id("bot-manage-accounts")
                         .px_2()
                         .py(px(6.))
                         .flex()
@@ -375,11 +375,11 @@ impl Render for BotProfile {
                         .rounded(px(6.))
                         .cursor_pointer()
                         .hover(|style| style.bg(c.hover))
-                        .child(div().size(px(24.)).flex().items_center().justify_center().child(Icon::new(IconName::Plus).size(px(16.)).text_color(c.text_muted)))
-                        .child(div().font_weight(FontWeight::MEDIUM).child("Add an Account"))
+                        .child(div().size(px(24.)).flex().items_center().justify_center().child(Icon::new(IconName::Settings).size(px(16.)).text_color(c.text_muted)))
+                        .child(div().font_weight(FontWeight::MEDIUM).child("Manage Accounts"))
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.close(cx);
-                            add_account::open(window, cx);
+                            manage_accounts::open(window, cx);
                         })),
                 );
             flyout(px(250.), list.into_any_element())

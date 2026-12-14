@@ -15,6 +15,7 @@ mod uploads;
 mod video_player;
 pub mod devtools;
 mod login;
+mod manage_accounts;
 mod member_list;
 mod menus;
 mod moderation_modal;
@@ -69,6 +70,7 @@ pub struct AppShell {
     links: Entity<link_modal::LinkModal>,
     new_dm: Entity<new_dm::NewDmModal>,
     add_account: Entity<add_account::AddAccountModal>,
+    manage_accounts: Entity<manage_accounts::ManageAccountsModal>,
     /// A column edge being dragged.
     resize: Option<Resize>,
     /// The last press on a column edge, to tell a double click.
@@ -99,6 +101,7 @@ impl AppShell {
         let links = cx.new(link_modal::LinkModal::new);
         let new_dm = cx.new(|cx| new_dm::NewDmModal::new(session.clone(), window, cx));
         let add_account = cx.new(|cx| add_account::AddAccountModal::new(session.clone(), window, cx));
+        let manage_accounts = cx.new(|cx| manage_accounts::ManageAccountsModal::new(session.clone(), cx));
         let moderation = cx.new(|cx| moderation_modal::ModerationModal::new(session.clone(), window, cx));
         let chat = cx.new(|cx| chat::ChatView::new(chat::Pane::Main, session.clone(), profile.clone(), delete.clone(), viewer.clone(), window, cx));
         let thread = cx.new(|cx| chat::ChatView::new(chat::Pane::Side, session.clone(), profile.clone(), delete.clone(), viewer.clone(), window, cx));
@@ -112,7 +115,7 @@ impl AppShell {
             this.chat.update(cx, |chat, cx| chat.insert_mention(*user, window, cx));
         })
         .detach();
-        Self { session, login, chat, thread, members, dm_profile, profile, bot_profile, menu, settings, delete, moderation, viewer, links, new_dm, add_account, resize: None, last_press: None }
+        Self { session, login, chat, thread, members, dm_profile, profile, bot_profile, menu, settings, delete, moderation, viewer, links, new_dm, add_account, manage_accounts, resize: None, last_press: None }
     }
 }
 
@@ -176,6 +179,7 @@ impl Render for AppShell {
                         .child(self.links.clone())
                         .child(self.new_dm.clone())
                         .child(self.moderation.clone())
+                        .child(self.manage_accounts.clone())
                         .child(self.add_account.clone())
                         .when(self.resize.is_some(), |this| this.child(self.resize_overlay(cx))),
                 )
