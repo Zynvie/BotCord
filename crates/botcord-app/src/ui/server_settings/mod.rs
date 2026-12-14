@@ -874,8 +874,8 @@ fn error_banner(error: SharedString, cx: &App) -> impl IntoElement {
         .gap(px(10.))
         .text_size(px(14.))
         .text_color(c.danger)
-        .child(Icon::new(IconName::CircleX).size(px(16.)))
-        .child(error)
+        .child(Icon::new(IconName::CircleX).flex_none().size(px(16.)))
+        .child(div().flex_1().min_w_0().child(error))
 }
 
 /// A filled button, like Save Changes.

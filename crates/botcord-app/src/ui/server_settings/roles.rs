@@ -293,7 +293,7 @@ impl ServerSettings {
         let moved = order.remove(from);
         order.insert(to, moved);
         let Some(positions) = server_settings::new_positions(&roles, &order, (!powers.owner).then_some(powers.top.0)) else {
-            self.error = Some("The roles in this server share positions, so there's no room to move them under the bot's highest role. Moving any role once in Discord fixes the positions.".into());
+            self.error = Some("Too many roles here share the same position, so they can't be put in order under the bot's highest role. Have the owner drag any role once in Discord, which renumbers them all, then try again.".into());
             cx.notify();
             return;
         };
