@@ -32,7 +32,7 @@ use twilight_model::{
     },
     id::{
         Id,
-        marker::{ChannelMarker, GuildMarker, MessageMarker, RoleMarker, UserMarker},
+        marker::{ChannelMarker, GuildMarker, MessageMarker, RoleMarker, StickerMarker, UserMarker},
     },
     oauth::ApplicationFlags,
     user::{CurrentUser, User},
@@ -40,7 +40,8 @@ use twilight_model::{
 };
 
 /// What every bot can ask for.
-const BASE_INTENTS: Intents = Intents::GUILDS.union(Intents::GUILD_MESSAGES);
+/// Server emoji and sticker changes come with `GUILD_EMOJIS_AND_STICKERS`.
+const BASE_INTENTS: Intents = Intents::GUILDS.union(Intents::GUILD_MESSAGES).union(Intents::GUILD_EMOJIS_AND_STICKERS);
 
 /// The intents Discord only gives a bot once they're turned on for it in the
 /// Developer Portal. BotCord asks for those it has and works without the rest.
@@ -296,7 +297,8 @@ pub trait Api: Send + Sync + 'static {
         limit: u16,
     ) -> ApiFuture<Vec<Message>>;
 
-    /// Posts a message, tagged with `nonce` so it can be told apart.
+    /// Posts a message, tagged with `nonce` so it can be told apart, with up
+    /// to three of the server's stickers.
     fn create_message(
         &self,
         channel: Id<ChannelMarker>,
@@ -304,6 +306,7 @@ pub trait Api: Send + Sync + 'static {
         nonce: u64,
         reply: Option<ReplyTo>,
         uploads: Vec<Upload>,
+        stickers: Vec<Id<StickerMarker>>,
     ) -> ApiFuture<Message>;
 
     /// Changes what one of the bot's messages says.
@@ -446,6 +449,7 @@ impl Api for HttpApi {
         nonce: u64,
         reply: Option<ReplyTo>,
         uploads: Vec<Upload>,
+        stickers: Vec<Id<StickerMarker>>,
     ) -> ApiFuture<Message> {
         let client = self.0.clone();
         Box::pin(async move {
@@ -461,6 +465,9 @@ impl Api for HttpApi {
             }
             if !files.is_empty() {
                 request = request.attachments(&files);
+            }
+            if !stickers.is_empty() {
+                request = request.sticker_ids(&stickers);
             }
             if let Some(reply) = reply {
                 // A reply to a message deleted meanwhile is sent as a plain one.
@@ -621,6 +628,7 @@ impl Api for RecordingApi {
         nonce: u64,
         reply: Option<ReplyTo>,
         uploads: Vec<Upload>,
+        stickers: Vec<Id<StickerMarker>>,
     ) -> ApiFuture<Message> {
         let mut body = serde_json::json!({ "content": content, "nonce": nonce.to_string() });
         if let Some(reply) = reply {
@@ -635,7 +643,10 @@ impl Api for RecordingApi {
                 .map(|(ix, upload)| serde_json::json!({ "id": ix, "filename": upload.sent_name(), "size": upload.bytes.len() }))
                 .collect();
         }
-        let call = self.0.create_message(channel, content, nonce, reply, uploads);
+        if !stickers.is_empty() {
+            body["sticker_ids"] = stickers.iter().map(ToString::to_string).collect();
+        }
+        let call = self.0.create_message(channel, content, nonce, reply, uploads, stickers);
         record(ApiSource::App, "POST", format!("channels/{channel}/messages"), Some(&body.to_string()), call, json_answer)
     }
 

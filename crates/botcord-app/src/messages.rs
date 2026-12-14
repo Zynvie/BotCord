@@ -5,7 +5,7 @@
 use std::{collections::HashMap, sync::Arc};
 
 use botcord_core::{
-    messages::{self, Author, Body, ChatMessage, ReplyPreview},
+    messages::{self, Author, Body, ChatMessage, ReplyPreview, Sticker},
     embeds::{self, Attachment},
     session::{self, Api, ApiError, ReplyTo, Upload},
 };
@@ -31,6 +31,14 @@ pub enum LoadStatus {
 
 /// A message the person sent that Discord hasn't confirmed yet.
 #[derive(Clone)]
+/// A message about to be sent.
+pub struct Outgoing {
+    pub content: String,
+    pub reply: Option<(ReplyTo, ReplyPreview)>,
+    pub uploads: Vec<Upload>,
+    pub stickers: Vec<Sticker>,
+}
+
 pub struct Pending {
     /// Shown like any other message; its id is the nonce, made from the
     /// time it was sent, so it sorts after everything already there.
@@ -38,6 +46,7 @@ pub struct Pending {
     pub content: String,
     pub reply: Option<ReplyTo>,
     pub uploads: Vec<Upload>,
+    pub stickers: Vec<Sticker>,
     /// Why sending failed, if it did.
     pub error: Option<SharedString>,
 }
@@ -150,15 +159,8 @@ impl MessageStore {
     }
 
     /// Sends a message, showing it right away while Discord confirms it.
-    pub fn send(
-        &mut self,
-        channel: Id<ChannelMarker>,
-        content: String,
-        author: Author,
-        reply: Option<(ReplyTo, ReplyPreview)>,
-        uploads: Vec<Upload>,
-        cx: &mut Context<Self>,
-    ) {
+    pub fn send(&mut self, channel: Id<ChannelMarker>, author: Author, outgoing: Outgoing, cx: &mut Context<Self>) {
+        let Outgoing { content, reply, uploads, stickers } = outgoing;
         let Some(history) = self.channels.get_mut(&channel) else { return };
         let now = messages::now_micros();
         // A snowflake for now, as Discord makes them, so it sorts like one.
@@ -192,11 +194,11 @@ impl MessageStore {
                 })
                 .collect(),
             embeds: Vec::new(),
-            stickers: Vec::new(),
+            stickers: stickers.clone(),
             mentions: Vec::new(),
         };
         let reply = reply.map(|(reply, _)| reply);
-        history.pending.push(Pending { message, content, reply, uploads, error: None });
+        history.pending.push(Pending { message, content, reply, uploads, stickers, error: None });
         cx.emit(HistoryChanged(channel));
         self.post(channel, nonce, cx);
     }
@@ -227,13 +229,16 @@ impl MessageStore {
             .channels
             .get(&channel)
             .and_then(|history| history.pending.iter().find(|p| p.message.id.get() == nonce))
-            .map(|pending| (pending.content.clone(), pending.reply, pending.uploads.clone()))
+            .map(|pending| {
+                let stickers = pending.stickers.iter().map(|sticker| Id::new(sticker.id)).collect();
+                (pending.content.clone(), pending.reply, pending.uploads.clone(), stickers)
+            })
         else {
             return;
         };
-        let (content, reply, uploads) = content;
+        let (content, reply, uploads, stickers) = content;
         let generation = self.generation;
-        let request = session::runtime().spawn(api.create_message(channel, content, nonce, reply, uploads));
+        let request = session::runtime().spawn(api.create_message(channel, content, nonce, reply, uploads, stickers));
         cx.spawn(async move |this, cx| {
             let result = match request.await {
                 Ok(result) => result,

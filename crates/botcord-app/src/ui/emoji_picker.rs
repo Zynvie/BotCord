@@ -7,7 +7,7 @@ use std::{cell::Cell, collections::HashMap, rc::Rc};
 use botcord_core::{
     emoji::{self, Category},
     guilds::{self, GuildSummary, ServerEmoji, ServerEmojis},
-    messages,
+    messages::{self, Sticker},
 };
 use gpui_kit::assets::IconName;
 use gpui_kit::component::Icon;
@@ -22,6 +22,7 @@ use crate::{
     session::{SessionModel, Status},
     settings::AppSettings,
     theme::ActiveColors,
+    ui::stickers::StickerView,
     ui::tooltip::{Side, Tooltip, TooltipExt as _},
 };
 
@@ -39,8 +40,21 @@ pub enum PickerEvent {
     /// Put `text` in the message box. `close` is false while Shift is held,
     /// for picking several.
     Picked { text: SharedString, close: bool },
+    /// Send this sticker now, with what's in the message box.
+    Sticker(Sticker),
     Closed,
 }
+
+/// The picker's tabs, in Discord's order.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Tab {
+    Stickers,
+    Emoji,
+}
+
+const STICKER_COLUMNS: usize = 4;
+const STICKER_CELL: f32 = 108.;
+const STICKER_PICTURE: f32 = 96.;
 
 /// One emoji in the grid.
 #[derive(Clone)]
@@ -94,8 +108,15 @@ pub struct EmojiPicker {
     hovered: Option<Item>,
     choosing_tone: bool,
     list_hovered: bool,
-    /// Where the button that opens it is, to hang above it.
+    /// Where the emoji button is, to hang above it.
     button: Rc<Cell<Option<Bounds<Pixels>>>>,
+    sticker_button: Rc<Cell<Option<Bounds<Pixels>>>>,
+    tab: Tab,
+    /// The open server and its stickers, or `None` outside servers.
+    stickers: Option<(GuildSummary, Vec<Sticker>)>,
+    /// Views for the stickers shown, dropped when it closes so they stop.
+    sticker_views: HashMap<u64, Entity<StickerView>>,
+    hovered_sticker: Option<Sticker>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -106,6 +127,11 @@ impl EmojiPicker {
         let search = cx.new(|cx| InputState::new(window, cx).placeholder("Find the perfect emoji"));
         let subscriptions = vec![cx.subscribe_in(&search, window, |this, _, event: &InputEvent, window, cx| match event {
             InputEvent::Change => this.show_search(cx),
+            InputEvent::PressEnter { .. } if this.tab == Tab::Stickers => {
+                if let Some(sticker) = this.shown_stickers(cx).into_iter().next() {
+                    this.send_sticker(sticker, cx);
+                }
+            }
             InputEvent::PressEnter { .. } => {
                 let first = this.shown.iter().flat_map(|section| &section.items).find(|item| item.usable).cloned();
                 if let Some(item) = first {
@@ -128,29 +154,42 @@ impl EmojiPicker {
             choosing_tone: false,
             list_hovered: false,
             button: Rc::default(),
+            sticker_button: Rc::default(),
+            tab: Tab::Emoji,
+            stickers: None,
+            sticker_views: HashMap::new(),
+            hovered_sticker: None,
             _subscriptions: subscriptions,
         }
     }
 
-    pub fn is_open(&self) -> bool {
-        self.open
+    /// The tab showing, if it's open.
+    pub fn open_tab(&self) -> Option<Tab> {
+        self.open.then_some(self.tab)
     }
 
-    /// Records where the button is, from the message box's layout.
-    pub fn button_bounds(&self) -> Rc<Cell<Option<Bounds<Pixels>>>> {
-        self.button.clone()
+    /// Records where the emoji and sticker buttons are, from the message
+    /// box's layout.
+    pub fn button_bounds(&self, tab: Tab) -> Rc<Cell<Option<Bounds<Pixels>>>> {
+        match tab {
+            Tab::Emoji => self.button.clone(),
+            Tab::Stickers => self.sticker_button.clone(),
+        }
     }
 
-    pub fn toggle(&mut self, channel: Option<Id<ChannelMarker>>, window: &mut Window, cx: &mut Context<Self>) {
-        if self.open {
+    /// Opens it on `tab`, switches to `tab`, or closes it if `tab` is open.
+    pub fn toggle(&mut self, channel: Option<Id<ChannelMarker>>, tab: Tab, window: &mut Window, cx: &mut Context<Self>) {
+        if self.open && self.tab == tab {
             self.close(cx);
             return;
         }
+        self.tab = tab;
         self.open = true;
         self.channel = channel;
         self.choosing_tone = false;
         self.search.update(cx, |search, cx| {
             search.set_value("", window, cx);
+            search.set_placeholder(placeholder(tab), window, cx);
             search.focus(window, cx);
         });
         self.build(cx);
@@ -162,6 +201,8 @@ impl EmojiPicker {
         if self.open {
             self.open = false;
             self.hovered = None;
+            self.hovered_sticker = None;
+            self.sticker_views.clear();
             cx.emit(PickerEvent::Closed);
             cx.notify();
         }
@@ -207,7 +248,35 @@ impl EmojiPicker {
             sections.push(Section { label: category.label().into(), icon: SectionIcon::Icon(category_icon(category)), items });
         }
         self.sections = Rc::new(sections);
+        self.stickers = self.channel.and_then(|channel| {
+            let model = self.session.read(cx);
+            guilds::server_stickers(model.cache()?, channel)
+        });
         self.show_search(cx);
+    }
+
+    /// The open server's stickers whose names match the search.
+    fn shown_stickers(&self, cx: &App) -> Vec<Sticker> {
+        let query = self.search.read(cx).value().trim().to_lowercase();
+        let Some((_, stickers)) = &self.stickers else { return Vec::new() };
+        stickers.iter().filter(|sticker| sticker.name.to_lowercase().contains(&query)).cloned().collect()
+    }
+
+    fn send_sticker(&mut self, sticker: Sticker, cx: &mut Context<Self>) {
+        cx.emit(PickerEvent::Sticker(sticker));
+        self.close(cx);
+    }
+
+    fn set_tab(&mut self, tab: Tab, window: &mut Window, cx: &mut Context<Self>) {
+        if self.tab != tab {
+            self.tab = tab;
+            self.search.update(cx, |search, cx| search.set_placeholder(placeholder(tab), window, cx));
+            self.choosing_tone = false;
+            self.search.update(cx, |search, cx| search.set_value("", window, cx));
+            self.show_search(cx);
+            self.list.scroll_to(ListOffset::default());
+        }
+        self.search.update(cx, |search, cx| search.focus(window, cx));
     }
 
     fn servers(&self, cx: &App) -> Vec<ServerEmojis> {
@@ -303,7 +372,7 @@ impl Render for EmojiPicker {
         }
         let c = cx.colors();
         let button = self.button.get().unwrap_or_default();
-        let on_button = self.button.clone();
+        let buttons = [self.button.clone(), self.sticker_button.clone()];
 
         let panel = div()
             .id("emoji-picker")
@@ -320,8 +389,8 @@ impl Render for EmojiPicker {
             .border_color(c.border)
             .shadow_lg()
             .on_mouse_down_out(cx.listener(move |this, event: &MouseDownEvent, _, cx| {
-                // The button closes it itself.
-                if !on_button.get().is_some_and(|bounds| bounds.contains(&event.position)) {
+                // The buttons close it themselves.
+                if !buttons.iter().any(|button| button.get().is_some_and(|bounds| bounds.contains(&event.position))) {
                     this.close(cx);
                 }
             }))
@@ -337,10 +406,14 @@ impl Render for EmojiPicker {
                 }
             }))
             .relative()
+            .child(self.render_tabs(cx))
             .child(self.render_top(cx))
-            .child(div().flex_1().min_h_0().flex().child(self.render_rail(cx)).child(self.render_grid(cx)))
-            .child(self.render_preview(cx))
-            .children(self.render_tones(cx));
+            .when(self.tab == Tab::Emoji, |this| {
+                this.child(div().flex_1().min_h_0().flex().child(self.render_rail(cx)).child(self.render_grid(cx)))
+                    .child(self.render_preview(cx))
+                    .children(self.render_tones(cx))
+            })
+            .when(self.tab == Tab::Stickers, |this| this.child(self.render_stickers(cx)).child(self.render_sticker_preview(cx)));
 
         // Above the button, its right edge level with the message box's.
         deferred(
@@ -357,6 +430,141 @@ impl Render for EmojiPicker {
 }
 
 impl EmojiPicker {
+    fn render_tabs(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let c = cx.colors();
+        let tab = |id: Tab, label: &'static str| {
+            let on = self.tab == id;
+            div()
+                .id(label)
+                .px_2()
+                .py(px(2.))
+                .rounded(px(4.))
+                .cursor_pointer()
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(if on { c.text } else { c.text_muted })
+                .when(on, |this| this.bg(c.selected))
+                .when(!on, |this| this.hover(|style| style.text_color(c.text).bg(c.hover)))
+                .on_click(cx.listener(move |this, _, window, cx| this.set_tab(id, window, cx)))
+                .child(label)
+        };
+        div()
+            .flex_none()
+            .px_4()
+            .pt_3()
+            .flex()
+            .gap_2()
+            .child(tab(Tab::Stickers, "Stickers"))
+            .child(tab(Tab::Emoji, "Emoji"))
+    }
+
+    fn render_stickers(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let c = cx.colors();
+        let notice = |text: &'static str| {
+            div()
+                .flex_1()
+                .min_h_0()
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .gap_2()
+                .text_color(c.text_muted)
+                .child(Icon::new(IconName::Sticker).size(px(40.)))
+                .child(text)
+                .into_any_element()
+        };
+        let Some((guild, _)) = self.stickers.clone() else { return notice("Stickers can only be sent in servers.") };
+        let shown = self.shown_stickers(cx);
+        if shown.is_empty() {
+            let searching = !self.search.read(cx).value().trim().is_empty();
+            return notice(if searching { "No stickers match that search." } else { "This server has no stickers yet." });
+        }
+        let cells: Vec<AnyElement> = shown
+            .into_iter()
+            .map(|sticker| {
+                let view = self
+                    .sticker_views
+                    .entry(sticker.id)
+                    .or_insert_with(|| cx.new(|cx| StickerView::new(sticker.clone(), px(STICKER_PICTURE), cx)))
+                    .clone();
+                let (hover, click) = (sticker.clone(), sticker.clone());
+                div()
+                    .id(("sticker-pick", sticker.id as usize))
+                    .flex_none()
+                    .size(px(STICKER_CELL))
+                    .p(px(6.))
+                    .child(
+                        div()
+                            .size_full()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded(px(8.))
+                            .cursor_pointer()
+                            .hover(|style| style.bg(c.hover))
+                            .child(view),
+                    )
+                    .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                        if *hovered {
+                            this.hovered_sticker = Some(hover.clone());
+                            cx.notify();
+                        }
+                    }))
+                    .on_click(cx.listener(move |this, _, _, cx| this.send_sticker(click.clone(), cx)))
+                    .into_any_element()
+            })
+            .collect();
+        div()
+            .flex_1()
+            .min_h_0()
+            .flex()
+            .child(
+                div().flex_none().w(px(48.)).h_full().py_2().flex().flex_col().items_center().bg(c.base).child(
+                    div().size(px(32.)).rounded(px(4.)).bg(c.selected).flex().items_center().justify_center().child(server_icon(&guild, cx)),
+                ),
+            )
+            .child(
+                div()
+                    .id("sticker-grid")
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .overflow_y_scroll()
+                    .pl_2()
+                    .pb_2()
+                    .child(
+                        div()
+                            .h(px(HEADER))
+                            .px_1()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .text_size(px(12.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(c.text_muted)
+                            .child(div().size(px(16.)).child(server_icon(&guild, cx)))
+                            .child(guild.name.to_uppercase()),
+                    )
+                    .child(div().w(px(STICKER_CELL * STICKER_COLUMNS as f32)).flex().flex_wrap().children(cells)),
+            )
+            .into_any_element()
+    }
+
+    fn render_sticker_preview(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let c = cx.colors();
+        let from = self.stickers.as_ref().map(|(guild, _)| guild.name.clone()).unwrap_or_default();
+        div().flex_none().h(px(48.)).px_4().flex().items_center().bg(c.base).when_some(self.hovered_sticker.clone(), |this, sticker| {
+            this.child(
+                div()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .child(div().truncate().font_weight(FontWeight::SEMIBOLD).child(sticker.name))
+                    .child(div().truncate().text_size(px(12.)).text_color(c.text_muted).child(format!("from {from}"))),
+            )
+        })
+    }
+
     /// The skin tones to pick from, hanging over the grid from the button.
     fn render_tones(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
         let c = cx.colors();
@@ -365,7 +573,7 @@ impl EmojiPicker {
             div()
                 .id("skin-tones")
                 .absolute()
-                .top(px(8.))
+                .top(px(44.))
                 .right(px(8.))
                 .p_1()
                 .flex()
@@ -400,7 +608,7 @@ impl EmojiPicker {
         div()
             .relative()
             .flex_none()
-            .h(px(56.))
+            .h(px(52.))
             .px_4()
             .flex()
             .items_center()
@@ -408,7 +616,7 @@ impl EmojiPicker {
             .border_b_1()
             .border_color(c.border)
             .child(div().flex_1().min_w_0().child(Input::new(&self.search).cleanable(true).prefix(Icon::new(IconName::Search).size(px(16.)).text_color(c.text_muted))))
-            .child(
+            .when(self.tab == Tab::Emoji, |this| this.child(
                 div()
                     .id("skin-tone-button")
                     .size(px(32.))
@@ -425,7 +633,7 @@ impl EmojiPicker {
                     }))
                     .child(picture(current.picture, current.text, px(24.), false))
                     .with_tooltip("skin-tone-tip", Tooltip::text("Default Skin Tone").side(Side::Top)),
-            )
+            ))
     }
 
     fn render_rail(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -697,6 +905,13 @@ fn hand(tone: u8) -> Item {
             from: None,
             usable: true,
         },
+    }
+}
+
+fn placeholder(tab: Tab) -> &'static str {
+    match tab {
+        Tab::Stickers => "Find stickers",
+        Tab::Emoji => "Find the perfect emoji",
     }
 }
 

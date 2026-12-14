@@ -303,3 +303,22 @@ pub fn server_emojis(cache: &Cache, channel: Option<Id<ChannelMarker>>, viewer: 
         })
         .collect()
 }
+
+/// The stickers a bot can send in `channel`: its own server's, if they're
+/// available. Bots can't send other servers' stickers.
+pub fn server_stickers(cache: &Cache, channel: Id<ChannelMarker>) -> Option<(GuildSummary, Vec<crate::messages::Sticker>)> {
+    let guild = cache.channel(channel)?.guild_id?;
+    let ids = cache.guild_stickers(guild)?;
+    let mut stickers: Vec<_> = ids
+        .iter()
+        .filter_map(|id| cache.sticker(*id))
+        .filter(|sticker| sticker.available())
+        .map(|sticker| crate::messages::Sticker {
+            id: sticker.id().get(),
+            name: sticker.name().to_owned(),
+            format: crate::messages::sticker_format(sticker.format_type()),
+        })
+        .collect();
+    stickers.sort_by_key(|sticker| sticker.id);
+    Some((self::guild(cache, guild)?, stickers))
+}

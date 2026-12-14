@@ -13,7 +13,7 @@ use botcord_core::{
     guilds::{self, SidebarChannel},
     members,
     embeds, emoji,
-    messages::{self, Author, Body, ChatMessage, ReplyPreview, Segment},
+    messages::{self, Author, Body, ChatMessage, ReplyPreview, Segment, Sticker},
     session::{self, Cache, MAX_UPLOADS, ReplyTo},
 };
 use gpui_kit::assets::IconName;
@@ -38,7 +38,7 @@ use super::{
     attachments::{self, Players},
     stickers::{self, Stickers},
     delete_modal::DeleteModal,
-    emoji_picker::{self, EmojiPicker, PickerEvent},
+    emoji_picker::{self, EmojiPicker, PickerEvent, Tab},
     image_viewer::ImageViewer,
     profile::{ProfilePopout, Side},
     markdown,
@@ -48,7 +48,7 @@ use super::{
 };
 use crate::{
     assets,
-    messages::{History, HistoryChanged, LoadStatus, MessageStore},
+    messages::{History, HistoryChanged, LoadStatus, MessageStore, Outgoing},
     session::{SessionModel, Status},
     settings::AppSettings,
     theme::ActiveColors,
@@ -203,6 +203,10 @@ impl ChatView {
                     });
                     cx.notify();
                 }
+                PickerEvent::Sticker(sticker) => {
+                    this.send(vec![sticker.clone()], window, cx);
+                    this.composer.update(cx, |composer, cx| composer.focus(window, cx));
+                }
                 PickerEvent::Closed => this.composer.update(cx, |composer, cx| composer.focus(window, cx)),
             }),
             cx.subscribe_in(&composer, window, |this, _, event: &InputEvent, window, cx| match event {
@@ -319,10 +323,16 @@ impl ChatView {
     }
 
     fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.send(Vec::new(), window, cx);
+    }
+
+    /// Sends what's in the message box, with `stickers` if any were picked:
+    /// Discord sends a sticker straight away, with whatever was typed.
+    fn send(&mut self, stickers: Vec<Sticker>, window: &mut Window, cx: &mut Context<Self>) {
         let Some(channel) = self.channel else { return };
         let text = self.composer.read(cx).value();
         let content = text.trim();
-        let has_files = self.attached.get(&channel).is_some_and(|files| !files.is_empty());
+        let has_files = self.attached.get(&channel).is_some_and(|files| !files.is_empty()) || !stickers.is_empty();
         if (content.is_empty() && !has_files) || content.chars().count() > messages::MAX_LENGTH || !self.can_send(cx) {
             return;
         }
@@ -345,7 +355,7 @@ impl ChatView {
         self.messages.update(cx, |messages, cx| messages.set_replying(None, cx));
         let uploads = self.attached.remove(&channel).unwrap_or_default().into_iter().map(|file| file.upload).collect();
         self.upload_error = None;
-        self.store.update(cx, |store, cx| store.send(channel, content, author, reply, uploads, cx));
+        self.store.update(cx, |store, cx| store.send(channel, author, Outgoing { content, reply, uploads, stickers }, cx));
         self.composer.update(cx, |composer, cx| composer.clean(window, cx));
         self.messages.update(cx, |messages, cx| messages.scroll_to_end(channel, cx));
     }
@@ -832,29 +842,32 @@ impl ChatView {
                     })
                     .child(Icon::new(IconName::CirclePlus).size(px(22.))),
             );
+        let picker_button = |tab: Tab, icon: IconName, tip: &'static str, cx: &mut Context<Self>| {
+            let open = self.emoji_picker.read(cx).open_tab() == Some(tab);
+            let bounds = self.emoji_picker.read(cx).button_bounds(tab);
+            div()
+                .id(tip)
+                .relative()
+                .cursor_pointer()
+                .text_color(if open { c.text } else { c.text_muted })
+                .hover(|style| style.text_color(c.text))
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    let channel = this.channel;
+                    this.emoji_picker.update(cx, |picker, cx| picker.toggle(channel, tab, window, cx));
+                }))
+                .child(Icon::new(icon).size(px(22.)))
+                .child(canvas(move |area, _, _| bounds.set(Some(area)), |_, _, _, _| {}).absolute().inset_0())
+                .with_tooltip(SharedString::from(format!("{tip}-tip")), Tooltip::text(tip))
+        };
         let emoji_button = can_send.then(|| {
-            let open = self.emoji_picker.read(cx).is_open();
-            let bounds = self.emoji_picker.read(cx).button_bounds();
             div()
                 .h(COMPOSER_HEIGHT - px(2.))
                 .flex_none()
                 .flex()
                 .items_center()
-                .child(
-                    div()
-                        .id("emoji-button")
-                        .relative()
-                        .cursor_pointer()
-                        .text_color(if open { c.text } else { c.text_muted })
-                        .hover(|style| style.text_color(c.text))
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            let channel = this.channel;
-                            this.emoji_picker.update(cx, |picker, cx| picker.toggle(channel, window, cx));
-                        }))
-                        .child(Icon::new(IconName::FaceSlightlySmiling).size(px(22.)))
-                        .child(canvas(move |area, _, _| bounds.set(Some(area)), |_, _, _, _| {}).absolute().inset_0())
-                        .with_tooltip("emoji-button-tip", Tooltip::text("Select emoji")),
-                )
+                .gap_4()
+                .child(picker_button(Tab::Stickers, IconName::Sticker, "Open sticker picker", cx))
+                .child(picker_button(Tab::Emoji, IconName::FaceSlightlySmiling, "Select emoji", cx))
         });
         let suggestions = if can_send { self.render_suggestions(cx) } else { None };
         // Bottom edge and height line up with the user panel on the left.

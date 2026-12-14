@@ -60,7 +60,7 @@ pub fn prepare(message: &ChatMessage, context: &RowContext, cx: &mut App) {
         let key = key(message, ix);
         let mut stickers = context.stickers.borrow_mut();
         if stickers.get(&key).is_none() {
-            let view = cx.new(|cx| StickerView::new(sticker.clone(), cx));
+            let view = cx.new(|cx| StickerView::new(sticker.clone(), STICKER_SIZE, cx));
             stickers.0.insert(key, (view, Instant::now()));
         }
     }
@@ -74,27 +74,28 @@ pub fn stickers(message: &ChatMessage, context: &RowContext, cx: &App) -> Option
     let items = message.stickers.iter().enumerate().map(|(ix, sticker)| {
         let picture = match context.stickers.borrow_mut().get(&key(message, ix)) {
             Some(view) => view.into_any_element(),
-            None => missing(sticker, cx),
+            None => missing(sticker, STICKER_SIZE, cx),
         };
         div().flex_none().child(picture).with_tooltip(SharedString::from(format!("sticker-{}-{ix}", message.id)), Tooltip::text(sticker.name.clone()))
     });
     Some(div().flex().flex_wrap().gap(px(4.)).children(items.map(IntoElement::into_any_element)).into_any_element())
 }
 
-fn picture(element: impl Styled + IntoElement) -> AnyElement {
-    element.size(STICKER_SIZE).into_any_element()
+fn picture(element: impl Styled + IntoElement, size: Pixels) -> AnyElement {
+    element.size(size).into_any_element()
 }
 
 /// Shown when a sticker can't be drawn: its name, like Discord shows one it
 /// doesn't know.
-fn missing(sticker: &Sticker, cx: &App) -> AnyElement {
+fn missing(sticker: &Sticker, size: Pixels, cx: &App) -> AnyElement {
     let c = cx.colors();
-    name_box(sticker.name.clone().into(), c.sidebar, c.text_muted)
+    name_box(sticker.name.clone().into(), size, c.sidebar, c.text_muted)
 }
 
-fn name_box(name: SharedString, background: Hsla, color: Hsla) -> AnyElement {
+fn name_box(name: SharedString, size: Pixels, background: Hsla, color: Hsla) -> AnyElement {
     div()
-        .size(STICKER_SIZE)
+        .size(size)
+        .p_1()
         .flex()
         .items_center()
         .justify_center()
@@ -112,6 +113,7 @@ fn name_box(name: SharedString, background: Hsla, color: Hsla) -> AnyElement {
 /// can't be shown shows its name.
 pub struct StickerView {
     sticker: Sticker,
+    size: Pixels,
     shown: Shown,
     _task: Option<Task<()>>,
 }
@@ -126,7 +128,7 @@ enum Shown {
 }
 
 impl StickerView {
-    fn new(sticker: Sticker, cx: &mut Context<Self>) -> Self {
+    pub fn new(sticker: Sticker, size: Pixels, cx: &mut Context<Self>) -> Self {
         // Frames left on the GPU are freed with the view.
         cx.on_release(|this, cx| {
             match std::mem::replace(&mut this.shown, Shown::Failed) {
@@ -179,7 +181,7 @@ impl StickerView {
             }))
         };
         let shown = if task.is_some() { Shown::Loading } else { Shown::Failed };
-        Self { sticker, shown, _task: task }
+        Self { sticker, size, shown, _task: task }
     }
 
     fn fail(&mut self, cx: &mut Context<Self>) {
@@ -218,10 +220,10 @@ impl StickerView {
 impl Render for StickerView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         match &self.shown {
-            Shown::Loading => div().size(STICKER_SIZE).into_any_element(),
-            Shown::Failed => missing(&self.sticker, cx),
-            Shown::Frames(frames) => picture(img(ImageSource::Render(frames.clone())).id("sticker")),
-            Shown::Playing { frame, .. } => picture(img(ImageSource::Render(frame.clone()))),
+            Shown::Loading => div().size(self.size).into_any_element(),
+            Shown::Failed => missing(&self.sticker, self.size, cx),
+            Shown::Frames(frames) => picture(img(ImageSource::Render(frames.clone())).id("sticker"), self.size),
+            Shown::Playing { frame, .. } => picture(img(ImageSource::Render(frame.clone())), self.size),
         }
     }
 }
