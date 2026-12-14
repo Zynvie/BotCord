@@ -10,7 +10,12 @@ use twilight_model::id::{
     marker::{ChannelMarker, GuildMarker},
 };
 
-use super::{DEVELOPER_PORTAL, avatar::Avatar, rich_text::RichText};
+use super::{
+    DEVELOPER_PORTAL,
+    avatar::Avatar,
+    profile::{self, ProfilePopout},
+    rich_text::RichText,
+};
 use crate::{
     session::{MembersChanged, SessionModel},
     theme::ActiveColors,
@@ -34,6 +39,7 @@ struct Shown {
 /// Who can see the open channel, grouped by hoisted role like Discord.
 pub struct MemberList {
     session: Entity<SessionModel>,
+    profile: Entity<ProfilePopout>,
     /// What `rows` were built for.
     shown: Option<Shown>,
     rows: Rc<[MemberRow]>,
@@ -44,7 +50,7 @@ pub struct MemberList {
 }
 
 impl MemberList {
-    pub fn new(session: Entity<SessionModel>, cx: &mut Context<Self>) -> Self {
+    pub fn new(session: Entity<SessionModel>, profile: Entity<ProfilePopout>, cx: &mut Context<Self>) -> Self {
         let subscriptions = [
             cx.observe(&session, |this, _, cx| this.follow_selection(cx)),
             cx.subscribe(&session, |this, _, MembersChanged(guild), cx| {
@@ -55,6 +61,7 @@ impl MemberList {
         ];
         let mut this = Self {
             session,
+            profile,
             shown: None,
             rows: Rc::from([]),
             refresh: None,
@@ -118,10 +125,12 @@ impl Render for MemberList {
         let radii = window_corner_radii(window, cx);
         let members_intent = self.shown.is_none_or(|shown| shown.members_intent);
         let rows = self.rows.clone();
+        let profile = self.profile.clone();
+        let guild = self.shown.map(|shown| shown.guild);
         let mode = if self.hovered { ScrollbarMode::Always } else { ScrollbarMode::Scrolling };
 
         let list = uniform_list("members", rows.len(), move |range, _, cx| {
-            range.map(|index| member_list_row(&rows[index], index, cx)).collect()
+            range.map(|index| member_list_row(&rows[index], index, guild, &profile, cx)).collect()
         })
         .size_full()
         .pb_2()
@@ -163,10 +172,16 @@ impl Render for MemberList {
     }
 }
 
-fn member_list_row(row: &MemberRow, index: usize, cx: &App) -> AnyElement {
+fn member_list_row(
+    row: &MemberRow,
+    index: usize,
+    guild: Option<Id<GuildMarker>>,
+    profile: &Entity<ProfilePopout>,
+    cx: &App,
+) -> AnyElement {
     match row {
         MemberRow::Section { name, count } => section_row(name, *count, cx).into_any_element(),
-        MemberRow::Member(member) => member_row(member, index, cx).into_any_element(),
+        MemberRow::Member(member) => member_row(member, index, guild, profile.clone(), cx).into_any_element(),
     }
 }
 
@@ -184,8 +199,15 @@ fn section_row(name: &str, count: usize, cx: &App) -> impl IntoElement {
         .child(div().truncate().child(format!("{name} — {count}")))
 }
 
-fn member_row(member: &MemberEntry, index: usize, cx: &App) -> impl IntoElement {
+fn member_row(
+    member: &MemberEntry,
+    index: usize,
+    guild: Option<Id<GuildMarker>>,
+    profile: Entity<ProfilePopout>,
+    cx: &App,
+) -> impl IntoElement {
     let c = cx.colors();
+    let user = member.id;
     let offline = member.presence == Some(Presence::Offline);
     let name_color = member.color.map_or(c.text_muted, |color| rgb(color).into());
 
@@ -205,6 +227,15 @@ fn member_row(member: &MemberEntry, index: usize, cx: &App) -> impl IntoElement 
                 .cursor_pointer()
                 .when(offline, |this| this.opacity(0.35))
                 .hover(|style| style.bg(c.hover).opacity(1.))
+                .when_some(guild, |this, guild| {
+                    this.on_click(move |event, window, cx| {
+                        // Opens to the left of the list, level with the row.
+                        let at = point(window.viewport_size().width - px(252.), event.position().y - px(20.));
+                        profile.update(cx, |profile, cx| {
+                            profile.open(guild, user, at, profile::Side::Left, window, cx)
+                        });
+                    })
+                })
                 .child(avatar_with_status(member, cx))
                 .child(
                     div()
@@ -230,13 +261,7 @@ fn member_row(member: &MemberEntry, index: usize, cx: &App) -> impl IntoElement 
 /// Their picture with a status dot cut into its bottom-right corner.
 fn avatar_with_status(member: &MemberEntry, cx: &App) -> impl IntoElement {
     let c = cx.colors();
-    let status = member.presence.and_then(|presence| match presence {
-        Presence::Online => Some(rgb(0x43a25a)),
-        Presence::Idle => Some(rgb(0xf0b232)),
-        Presence::DoNotDisturb => Some(rgb(0xf23f43)),
-        // Discord shows no dot on offline members, only fades them.
-        Presence::Offline => None,
-    });
+    let status = member.presence.and_then(profile::status_color);
     div()
         .relative()
         .flex_none()
@@ -260,7 +285,7 @@ fn avatar_with_status(member: &MemberEntry, cx: &App) -> impl IntoElement {
 }
 
 /// The small "APP" badge Discord puts after bots' names.
-fn app_tag() -> impl IntoElement {
+pub fn app_tag() -> impl IntoElement {
     div()
         .flex_none()
         .px(px(4.))

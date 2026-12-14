@@ -17,11 +17,17 @@ use twilight_model::{
     channel::ChannelType,
     id::{
         Id,
-        marker::{ChannelMarker, MessageMarker},
+        marker::{ChannelMarker, GuildMarker, MessageMarker, UserMarker},
     },
 };
 
-use super::{DEVELOPER_PORTAL, avatar::Avatar, channel_sidebar::channel_icon, rich_text::RichText};
+use super::{
+    DEVELOPER_PORTAL,
+    avatar::Avatar,
+    channel_sidebar::channel_icon,
+    profile::{ProfilePopout, Side},
+    rich_text::RichText,
+};
 use crate::{
     messages::{History, HistoryChanged, LoadStatus, MessageStore},
     session::{SessionModel, Status},
@@ -92,9 +98,14 @@ pub struct ChatView {
 }
 
 impl ChatView {
-    pub fn new(session: Entity<SessionModel>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(
+        session: Entity<SessionModel>,
+        profile: Entity<ProfilePopout>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let store = session.read(cx).messages.clone();
-        let messages = cx.new(|cx| MessagesView::new(store.clone(), cx));
+        let messages = cx.new(|cx| MessagesView::new(store.clone(), profile, cx));
         let composer = cx.new(|cx| {
             TextareaState::new(window, cx).auto_grow(1, 12).submit_on_enter(true).placeholder("Message")
         });
@@ -133,8 +144,9 @@ impl ChatView {
         }
         let open = open_channel(model);
         let content_intent = model.intents.message_content;
+        let guild = model.selected_guild;
         self.messages.update(cx, |messages, cx| {
-            messages.set_content_intent(content_intent, cx);
+            messages.set_context(content_intent, guild, cx);
             messages.show(open.clone(), cx);
         });
         let open = open.filter(SidebarChannel::can_open);
@@ -177,6 +189,19 @@ impl ChatView {
     }
 
     /// Sends what's in the message box.
+    /// Adds an @mention of `user` to the end of the message box.
+    pub fn insert_mention(&mut self, user: Id<UserMarker>, window: &mut Window, cx: &mut Context<Self>) {
+        if self.channel.is_none() {
+            return;
+        }
+        self.composer.update(cx, |composer, cx| {
+            let value = composer.value();
+            let space = if value.is_empty() || value.ends_with(char::is_whitespace) { "" } else { " " };
+            composer.set_value(format!("{value}{space}<@{user}> "), window, cx);
+            composer.focus(window, cx);
+        });
+    }
+
     fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(channel) = self.channel else { return };
         let text = self.composer.read(cx).value();
@@ -260,6 +285,9 @@ impl ChatView {
 /// message box then doesn't lay every message out again.
 struct MessagesView {
     store: Entity<MessageStore>,
+    profile: Entity<ProfilePopout>,
+    /// The server the channel is in, for opening profiles.
+    guild: Option<Id<GuildMarker>>,
     channel: Option<SidebarChannel>,
     content_intent: bool,
     lists: HashMap<Id<ChannelMarker>, ChannelList>,
@@ -268,10 +296,12 @@ struct MessagesView {
 }
 
 impl MessagesView {
-    fn new(store: Entity<MessageStore>, cx: &mut Context<Self>) -> Self {
+    fn new(store: Entity<MessageStore>, profile: Entity<ProfilePopout>, cx: &mut Context<Self>) -> Self {
         let subscription = cx.subscribe(&store, |this, _, HistoryChanged(channel), cx| this.sync(*channel, cx));
         Self {
             store,
+            profile,
+            guild: None,
             channel: None,
             content_intent: true,
             lists: HashMap::new(),
@@ -303,9 +333,10 @@ impl MessagesView {
         cx.notify();
     }
 
-    fn set_content_intent(&mut self, content_intent: bool, cx: &mut Context<Self>) {
-        if self.content_intent != content_intent {
+    fn set_context(&mut self, content_intent: bool, guild: Option<Id<GuildMarker>>, cx: &mut Context<Self>) {
+        if self.content_intent != content_intent || self.guild != guild {
             self.content_intent = content_intent;
+            self.guild = guild;
             cx.notify();
         }
     }
@@ -421,6 +452,7 @@ impl MessagesView {
             now: messages::now_micros(),
             tz: self.tz.clone(),
             content_intent: self.content_intent,
+            profile: self.guild.map(|guild| (self.profile.clone(), guild)),
         };
         let c = cx.colors();
 
@@ -632,6 +664,8 @@ struct RowContext {
     tz: TimeZone,
     /// Whether the bot can read what messages say.
     content_intent: bool,
+    /// Where clicking an author opens their profile.
+    profile: Option<(Entity<ProfilePopout>, Id<GuildMarker>)>,
 }
 
 fn message_row(
@@ -641,7 +675,7 @@ fn message_row(
     context: &RowContext,
     cx: &App,
 ) -> impl IntoElement {
-    let RowContext { store, now, tz, content_intent } = context;
+    let RowContext { store, now, tz, content_intent, profile } = context;
     let (now, content_intent) = (*now, *content_intent);
     let c = cx.colors();
     let id = message.id.get();
@@ -751,20 +785,25 @@ fn message_row(
     }
 
     let author = &message.author;
+    // Clicking someone's picture or name opens their profile beside it.
+    let open_profile = |element: Stateful<Div>| {
+        let Some((popout, guild)) = profile.clone() else { return element };
+        let user = author.id;
+        element.cursor_pointer().on_click(move |event, window, cx| {
+            let at = point(event.position().x + px(16.), event.position().y - px(20.));
+            popout.update(cx, |popout, cx| popout.open(guild, user, at, Side::Right, window, cx));
+        })
+    };
     div().pt_4().child(
-        row.child(
-            div().absolute().left_4().top(px(4.)).child(Avatar::new(
-                author.avatar_url.clone(),
-                author.name.clone(),
-                author.id.get(),
-            )),
-        )
+        row.child(open_profile(div().id(("author-avatar", id)).absolute().left_4().top(px(4.))).child(
+            Avatar::new(author.avatar_url.clone(), author.name.clone(), author.id.get()),
+        ))
         .child(
             div()
                 .flex()
                 .items_center()
                 .gap_2()
-                .child(div().font_weight(FontWeight::MEDIUM).child(author.name.clone()))
+                .child(open_profile(div().id(("author-name", id))).font_weight(FontWeight::MEDIUM).child(author.name.clone()))
                 .when(author.bot, |this| this.child(app_badge(cx)))
                 .child(timestamp(messages::format_timestamp(message.timestamp, now, tz), cx)),
         )

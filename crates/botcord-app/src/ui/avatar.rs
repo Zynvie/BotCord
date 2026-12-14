@@ -6,6 +6,11 @@ use gpui_kit::*;
 /// Discord's colours for accounts without a picture of their own.
 const COLORS: [u32; 6] = [0x5865f2, 0x757e8a, 0x3ba55c, 0xfaa61a, 0xed4245, 0xeb459f];
 
+/// The colour someone without a picture gets, the same every time.
+pub fn fallback_color(seed: u64) -> Hsla {
+    rgb(COLORS[((seed >> 22) % 6) as usize]).into()
+}
+
 #[derive(IntoElement)]
 pub struct Avatar {
     url: SharedString,
@@ -30,7 +35,7 @@ impl RenderOnce for Avatar {
     fn render(self, _window: &mut Window, _cx: &mut App) -> impl IntoElement {
         let size = self.size;
         let initial: SharedString = self.name.chars().next().map(|c| c.to_uppercase().collect::<String>()).unwrap_or_default().into();
-        let color: Hsla = rgb(COLORS[((self.seed >> 22) % 6) as usize]).into();
+        let color = fallback_color(self.seed);
         let fallback = move || {
             div()
                 .size(size)

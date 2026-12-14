@@ -3,6 +3,7 @@ mod channel_sidebar;
 mod chat;
 mod login;
 mod member_list;
+pub mod profile;
 pub mod rich_text;
 pub mod scroll_list;
 pub mod tooltip;
@@ -33,16 +34,22 @@ pub struct AppShell {
     login: Entity<login::LoginView>,
     chat: Entity<chat::ChatView>,
     members: Entity<member_list::MemberList>,
+    profile: Entity<profile::ProfilePopout>,
 }
 
 impl AppShell {
     pub fn new(source: Option<SessionSource>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let session = cx.new(|cx| SessionModel::new(source, cx));
         let login = cx.new(|cx| login::LoginView::new(session.clone(), window, cx));
-        let chat = cx.new(|cx| chat::ChatView::new(session.clone(), window, cx));
-        let members = cx.new(|cx| member_list::MemberList::new(session.clone(), cx));
+        let profile = cx.new(|cx| profile::ProfilePopout::new(session.clone(), window, cx));
+        let chat = cx.new(|cx| chat::ChatView::new(session.clone(), profile.clone(), window, cx));
+        let members = cx.new(|cx| member_list::MemberList::new(session.clone(), profile.clone(), cx));
         cx.observe(&session, |_, _, cx| cx.notify()).detach();
-        Self { session, login, chat, members }
+        cx.subscribe_in(&profile, window, |this, _, profile::Mention(user), window, cx| {
+            this.chat.update(cx, |chat, cx| chat.insert_mention(*user, window, cx));
+        })
+        .detach();
+        Self { session, login, chat, members, profile }
     }
 }
 
@@ -73,7 +80,8 @@ impl Render for AppShell {
                 .text_color(c.text)
                 .text_size(px(14.))
                 .child(title_bar::TitleBar)
-                .child(div().flex_1().min_h_0().child(body)),
+                .child(div().flex_1().min_h_0().child(body))
+                .child(self.profile.clone()),
         )
     }
 }

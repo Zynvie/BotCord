@@ -170,6 +170,17 @@ pub fn format_day(day: Date) -> String {
     day.strftime("%B %-d, %Y").to_string()
 }
 
+/// A short date, like "Mar 3, 2019".
+pub fn format_date(timestamp: i64, tz: &TimeZone) -> String {
+    local_day(timestamp, tz).strftime("%b %-d, %Y").to_string()
+}
+
+/// When a Discord ID was made, in microseconds since the Unix epoch.
+pub fn snowflake_micros(id: u64) -> i64 {
+    const DISCORD_EPOCH_MS: i64 = 1_420_070_400_000;
+    ((id >> 22) as i64 + DISCORD_EPOCH_MS) * 1000
+}
+
 pub fn now_micros() -> i64 {
     Timestamp::now().as_microsecond()
 }
@@ -186,6 +197,11 @@ pub fn avatar_url(user: Id<UserMarker>, avatar: Option<ImageHash>, size: u16) ->
 
 pub(crate) fn member_avatar_url(guild: Id<GuildMarker>, user: Id<UserMarker>, avatar: ImageHash, size: u16) -> String {
     format!("{CDN}/guilds/{guild}/users/{user}/avatars/{avatar}.png?size={size}")
+}
+
+/// A profile banner. Animated ones (hash starting `a_`) get their still frame.
+pub fn banner_url(user: Id<UserMarker>, banner: ImageHash, size: u16) -> String {
+    format!("{CDN}/banners/{user}/{banner}.png?size={size}")
 }
 
 pub fn guild_icon_url(guild: Id<GuildMarker>, icon: ImageHash, size: u16) -> String {

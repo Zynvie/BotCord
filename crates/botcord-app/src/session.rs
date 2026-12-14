@@ -9,7 +9,7 @@ use std::{
 use botcord_core::{
     accounts::{self, Accounts, SavedAccount},
     guilds,
-    session::{self, BotUser, Cache, EventReceiver, LoginError, PrivilegedIntents, Session, SessionEvent},
+    session::{self, Api, BotUser, Cache, EventReceiver, LoginError, PrivilegedIntents, Session, SessionEvent},
 };
 use gpui_kit::*;
 
@@ -18,7 +18,7 @@ use twilight_model::{
     gateway::event::Event,
     id::{
         Id,
-        marker::{ChannelMarker, GuildMarker},
+        marker::{ChannelMarker, GuildMarker, UserMarker},
     },
 };
 
@@ -108,6 +108,19 @@ impl SessionModel {
 
     pub fn is_busy(&self) -> bool {
         matches!(self.status, Status::Connecting)
+    }
+
+    /// Discord's REST API, while logged in.
+    pub fn api(&self) -> Option<Arc<dyn Api>> {
+        self.session.as_ref().map(|session| session.api().clone())
+    }
+
+    /// The bot's own user ID, once connected.
+    pub fn viewer(&self) -> Option<Id<UserMarker>> {
+        match &self.status {
+            Status::Ready(user) => Some(Id::new(user.id)),
+            _ => None,
+        }
     }
 
     /// The cache of the running session, if any.

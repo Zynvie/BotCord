@@ -13,16 +13,17 @@ use twilight_gateway::{Event, EventTypeFlags, Intents, MessageSender, Shard, Sha
 use twilight_http::{Client, error::ErrorType};
 use twilight_model::{
     channel::Message,
+    guild::Member,
     gateway::{
         CloseCode,
         payload::{incoming::PresenceUpdate, outgoing::RequestGuildMembers},
     },
     id::{
         Id,
-        marker::{ChannelMarker, GuildMarker, MessageMarker},
+        marker::{ChannelMarker, GuildMarker, MessageMarker, RoleMarker, UserMarker},
     },
     oauth::ApplicationFlags,
-    user::CurrentUser,
+    user::{CurrentUser, User},
     util::ImageHash,
 };
 
@@ -232,7 +233,22 @@ pub trait Api: Send + Sync + 'static {
 
     /// Posts a message, tagged with `nonce` so it can be told apart.
     fn create_message(&self, channel: Id<ChannelMarker>, content: String, nonce: u64) -> ApiFuture<Message>;
+
+    /// Someone's account, with what the gateway leaves out: their banner
+    /// and colour.
+    fn user(&self, user: Id<UserMarker>) -> ApiFuture<User>;
+
+    /// Someone's membership of a server, or `None` if they aren't in it.
+    fn member(&self, guild: Id<GuildMarker>, user: Id<UserMarker>) -> ApiFuture<Option<Member>>;
+
+    /// Sends someone a direct message from the bot.
+    fn send_dm(&self, user: Id<UserMarker>, content: String) -> ApiFuture<Message>;
+
+    /// Gives a member a role.
+    fn add_role(&self, guild: Id<GuildMarker>, user: Id<UserMarker>, role: Id<RoleMarker>) -> ApiFuture<()>;
 }
+
+
 
 struct HttpApi(Arc<Client>);
 
@@ -267,6 +283,46 @@ impl Api for HttpApi {
             response.model().await.map_err(|error| ApiError::Network(error_chain(&error)))
         })
     }
+
+    fn user(&self, user: Id<UserMarker>) -> ApiFuture<User> {
+        let client = self.0.clone();
+        Box::pin(async move { client.user(user).await.map_err(api_error)?.model().await.map_err(model_error) })
+    }
+
+    fn member(&self, guild: Id<GuildMarker>, user: Id<UserMarker>) -> ApiFuture<Option<Member>> {
+        let client = self.0.clone();
+        Box::pin(async move {
+            match client.guild_member(guild, user).await {
+                Ok(response) => response.model().await.map(Some).map_err(model_error),
+                Err(error) if matches!(error.kind(), ErrorType::Response { status, .. } if status.get() == 404) => {
+                    Ok(None)
+                }
+                Err(error) => Err(api_error(error)),
+            }
+        })
+    }
+
+    fn send_dm(&self, user: Id<UserMarker>, content: String) -> ApiFuture<Message> {
+        let client = self.0.clone();
+        Box::pin(async move {
+            let channel =
+                client.create_private_channel(user).await.map_err(api_error)?.model().await.map_err(model_error)?;
+            let response = client.create_message(channel.id).content(&content).await.map_err(api_error)?;
+            response.model().await.map_err(model_error)
+        })
+    }
+
+    fn add_role(&self, guild: Id<GuildMarker>, user: Id<UserMarker>, role: Id<RoleMarker>) -> ApiFuture<()> {
+        let client = self.0.clone();
+        Box::pin(async move {
+            client.add_guild_member_role(guild, user, role).await.map_err(api_error)?;
+            Ok(())
+        })
+    }
+}
+
+fn model_error(error: twilight_http::response::DeserializeBodyError) -> ApiError {
+    ApiError::Network(error_chain(&error))
 }
 
 fn api_error(error: twilight_http::Error) -> ApiError {

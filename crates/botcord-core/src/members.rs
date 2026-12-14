@@ -4,8 +4,10 @@
 use std::cmp::Reverse;
 
 use twilight_model::{
-    gateway::presence::Status,
-    guild::Permissions,
+    gateway::presence::{Activity, ActivityType, Status},
+    guild::{Member, Permissions},
+    user::User,
+    util::ImageHash,
     id::{
         Id,
         marker::{ChannelMarker, GuildMarker, RoleMarker, UserMarker},
@@ -13,7 +15,8 @@ use twilight_model::{
 };
 
 use crate::{
-    messages::{avatar_url, member_avatar_url},
+    guilds::{self, GuildSummary},
+    messages::{avatar_url, banner_url, member_avatar_url, snowflake_micros},
     session::Cache,
 };
 
@@ -186,6 +189,184 @@ pub fn group_members(members: Vec<ListMember>, roles: &[ListRole]) -> Vec<Member
     rows
 }
 
+/// A role on someone's profile.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RoleChip {
+    pub id: Id<RoleMarker>,
+    pub name: String,
+    pub color: Option<u32>,
+}
+
+/// What the profile popout shows about someone in a server.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Profile {
+    pub id: Id<UserMarker>,
+    /// Nickname, display name or username, as in the member list.
+    pub name: String,
+    pub username: String,
+    pub avatar_url: String,
+    pub bot: bool,
+    /// `None` without the Presence intent.
+    pub presence: Option<Presence>,
+    /// Their custom status, or for others what they're doing, like
+    /// "Playing /help".
+    pub activity: Option<String>,
+    /// Highest first. @everyone isn't listed.
+    pub roles: Vec<RoleChip>,
+    /// Roles the bot could give them: below its own highest role, and only
+    /// if it has Manage Roles.
+    pub assignable: Vec<RoleChip>,
+    /// When they made their account and joined the server, in microseconds.
+    pub created: i64,
+    pub joined: Option<i64>,
+    pub guild: GuildSummary,
+    pub banner_url: Option<String>,
+    /// The colour shown when there's no banner, as 0xRRGGBB.
+    pub accent_color: Option<u32>,
+}
+
+/// What the REST API said about someone, for what the cache doesn't have.
+#[derive(Debug, Clone)]
+pub struct Fetched {
+    pub user: User,
+    /// `None` if they aren't in the server (any more).
+    pub member: Option<Member>,
+}
+
+/// The parts of a membership the profile uses, from the cache or the API.
+struct MemberInfo {
+    nick: Option<String>,
+    avatar: Option<ImageHash>,
+    roles: Vec<Id<RoleMarker>>,
+    joined: Option<i64>,
+}
+
+/// `user`'s profile in `guild`, from the cache, else from what was fetched.
+/// `viewer` is the bot, to work out which roles it could hand out.
+pub fn profile(
+    cache: &Cache,
+    guild: Id<GuildMarker>,
+    user: Id<UserMarker>,
+    viewer: Id<UserMarker>,
+    presences: bool,
+    fetched: Option<&Fetched>,
+) -> Option<Profile> {
+    let member = match cache.member(guild, user) {
+        Some(member) => Some(MemberInfo {
+            nick: member.nick().map(str::to_owned),
+            avatar: member.avatar(),
+            roles: member.roles().to_vec(),
+            joined: member.joined_at().map(|joined| joined.as_micros()),
+        }),
+        None => fetched.and_then(|fetched| fetched.member.as_ref()).map(|member| MemberInfo {
+            nick: member.nick.clone(),
+            avatar: member.avatar,
+            roles: member.roles.clone(),
+            joined: member.joined_at.map(|joined| joined.as_micros()),
+        }),
+    };
+    let cached_user = cache.user(user).map(|user| user.clone());
+    let account = cached_user.as_ref().or(fetched.map(|fetched| &fetched.user))?;
+    let summary = guilds::guild(cache, guild)?;
+    let member_roles = member.as_ref().map_or(&[][..], |member| &member.roles[..]);
+    let name = member
+        .as_ref()
+        .and_then(|member| member.nick.as_deref())
+        .or(account.global_name.as_deref())
+        .unwrap_or(&account.name)
+        .to_owned();
+    let username = if account.discriminator == 0 {
+        account.name.clone()
+    } else {
+        format!("{}#{:04}", account.name, account.discriminator)
+    };
+    let avatar_url = match member.as_ref().and_then(|member| member.avatar) {
+        Some(hash) => member_avatar_url(guild, user, hash, 256),
+        None => avatar_url(user, account.avatar, 256),
+    };
+
+    let (presence, activity) = if presences {
+        match cache.presence(guild, user) {
+            Some(presence) => (Some(Presence::from_status(presence.status())), activity_text(presence.activities())),
+            None => (Some(Presence::Offline), None),
+        }
+    } else {
+        (None, None)
+    };
+
+    let mut all_roles: Vec<_> = cache
+        .guild_roles(guild)
+        .map(|ids| ids.iter().filter_map(|id| cache.role(*id)).map(|role| role.resource().clone()).collect())
+        .unwrap_or_default();
+    all_roles.sort_by_key(|role| (Reverse(role.position), role.id));
+    let chip = |role: &twilight_model::guild::Role| RoleChip {
+        id: role.id,
+        name: role.name.clone(),
+        color: (role.colors.primary_color != 0).then_some(role.colors.primary_color),
+    };
+    let roles = all_roles.iter().filter(|role| member_roles.contains(&role.id)).map(chip).collect();
+
+    let owner = cache.guild(guild).is_some_and(|guild| guild.owner_id() == viewer);
+    let can_manage = cache
+        .permissions()
+        .root(viewer, guild)
+        .is_ok_and(|permissions| permissions.contains(Permissions::MANAGE_ROLES));
+    // Roles only go to people in the server.
+    let assignable = if can_manage && member.is_some() {
+        // Bots can only hand out roles below their own highest one.
+        let highest = cache.member(guild, viewer).map_or(0, |me| {
+            all_roles.iter().filter(|role| me.roles().contains(&role.id)).map(|role| role.position).max().unwrap_or(0)
+        });
+        all_roles
+            .iter()
+            .filter(|role| role.id.cast() != guild && !role.managed && !member_roles.contains(&role.id))
+            .filter(|role| owner || role.position < highest)
+            .map(chip)
+            .collect()
+    } else {
+        Vec::new()
+    };
+
+    Some(Profile {
+        id: user,
+        name,
+        username,
+        avatar_url,
+        bot: account.bot,
+        presence,
+        activity,
+        roles,
+        assignable,
+        created: snowflake_micros(user.get()),
+        joined: member.as_ref().and_then(|member| member.joined),
+        guild: summary,
+        // The gateway never sends these; only a fetched account has them.
+        banner_url: fetched.and_then(|fetched| fetched.user.banner).map(|hash| banner_url(user, hash, 600)),
+        accent_color: fetched.and_then(|fetched| fetched.user.accent_color),
+    })
+}
+
+/// A custom status, else the first other activity, the way Discord words it.
+fn activity_text(activities: &[Activity]) -> Option<String> {
+    if let Some(custom) = activities.iter().find(|activity| activity.kind == ActivityType::Custom) {
+        let emoji = custom.emoji.as_ref().filter(|emoji| emoji.id.is_none()).map(|emoji| emoji.name.as_str());
+        let text = [emoji, custom.state.as_deref()].into_iter().flatten().collect::<Vec<_>>().join(" ");
+        if !text.is_empty() {
+            return Some(text);
+        }
+    }
+    let activity = activities.iter().find(|activity| activity.kind != ActivityType::Custom)?;
+    let verb = match activity.kind {
+        ActivityType::Playing => "Playing",
+        ActivityType::Streaming => "Streaming",
+        ActivityType::Listening => "Listening to",
+        ActivityType::Watching => "Watching",
+        ActivityType::Competing => "Competing in",
+        _ => return Some(activity.name.clone()),
+    };
+    Some(format!("{verb} {}", activity.name))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -246,6 +427,26 @@ mod tests {
                 "  dan Some(16711680)",
             ]
         );
+    }
+
+    #[test]
+    fn words_activities_like_discord() {
+        let activity = |kind, name: &str, state: Option<&str>| {
+            serde_json::from_value::<Activity>(serde_json::json!({
+                "type": u8::from(kind), "name": name, "state": state,
+            }))
+            .unwrap()
+        };
+        assert_eq!(activity_text(&[activity(ActivityType::Playing, "/help", None)]).as_deref(), Some("Playing /help"));
+        assert_eq!(
+            activity_text(&[
+                activity(ActivityType::Listening, "Spotify", None),
+                activity(ActivityType::Custom, "Custom Status", Some("exams")),
+            ])
+            .as_deref(),
+            Some("exams")
+        );
+        assert_eq!(activity_text(&[]), None);
     }
 
     #[test]
