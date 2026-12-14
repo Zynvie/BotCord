@@ -11,12 +11,13 @@ use gpui_kit::assets::IconName;
 use gpui_kit::component::Icon;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
+use crate::zoom::px;
 
 use super::tooltip::{Tooltip, TooltipExt as _};
 use crate::theme::ActiveColors;
 
 /// How big a card is.
-const CARD: Pixels = px(200.);
+const CARD: f32 = 200.;
 
 /// A file in the message box.
 pub struct Attached {
@@ -157,8 +158,8 @@ pub fn tray(files: &[Attached], spoiler: OnFile, remove: OnFile, cx: &App) -> im
             div()
                 .flex_none()
                 .relative()
-                .w(CARD)
-                .h(CARD)
+                .w(px(CARD))
+                .h(px(CARD))
                 .p_2()
                 .flex()
                 .flex_col()

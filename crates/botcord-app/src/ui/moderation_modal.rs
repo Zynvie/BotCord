@@ -5,6 +5,7 @@ use botcord_core::{members, messages::avatar_url, session};
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
+use crate::zoom::px;
 use twilight_model::id::{
     Id,
     marker::{GuildMarker, UserMarker},

@@ -9,6 +9,7 @@ use gpui_kit::assets::IconName;
 use gpui_kit::component::Icon;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
+use crate::zoom::px;
 
 use super::rich_text::RichText;
 use super::link_modal::open_link;

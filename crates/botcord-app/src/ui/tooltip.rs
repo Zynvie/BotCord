@@ -14,6 +14,7 @@ use gpui_kit::assets::IconName;
 use gpui_kit::component::Icon;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
+use crate::zoom::px;
 
 use crate::{
     assets::{ARROW_DOWN, ARROW_LEFT, ARROW_RIGHT, ARROW_UP},

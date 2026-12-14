@@ -24,6 +24,7 @@ use gpui_kit::component::input::{Enter, Escape, IndentInline, Input, InputEvent,
 use gpui_kit::component::message_scroller::{MessageScroller, MessageScrollerState};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
+use crate::zoom::px;
 use jiff::{civil::Date, tz::TimeZone};
 use twilight_model::{
     channel::ChannelType,
@@ -61,18 +62,18 @@ use crate::{
 /// The most emoji suggested for a `:name` being typed.
 const SUGGESTIONS: usize = 10;
 /// Space between the left edge and the message text, which the avatar sits in.
-const GUTTER: Pixels = px(72.);
+const GUTTER: f32 = 72.;
 /// The message box's height with one line in it: the user panel's.
-const COMPOSER_HEIGHT: Pixels = px(56.);
+const COMPOSER_HEIGHT: f32 = 56.;
 /// Puts one line of text in the middle of the box, on top of the
 /// textarea's own padding.
-const COMPOSER_TEXT_PADDING: Pixels = px(9.);
+const COMPOSER_TEXT_PADDING: f32 = 9.;
 /// How close to the top the list has to be before older messages load.
 const LOAD_OLDER_WITHIN_ROWS: usize = 5;
 /// The line above a reply that shows what it answers.
-const REPLY_HEIGHT: Pixels = px(22.);
+const REPLY_HEIGHT: f32 = 22.;
 /// Where the middle of an author's picture is, from the row's left edge.
-const AVATAR_CENTER: Pixels = px(36.);
+const AVATAR_CENTER: f32 = 36.;
 
 /// What a message's buttons ask of the chat around the list.
 enum MessageAction {
@@ -1015,7 +1016,7 @@ impl ChatView {
             div()
                 .flex_1()
                 .min_w_0()
-                .py(COMPOSER_TEXT_PADDING)
+                .py(px(COMPOSER_TEXT_PADDING))
                 .capture_key_down(cx.listener(Self::composer_key))
                 .capture_action(cx.listener(Self::composer_up))
                 .capture_action(cx.listener(Self::suggestion_down))
@@ -1033,7 +1034,7 @@ impl ChatView {
             div()
                 .flex_1()
                 .min_w_0()
-                .h(COMPOSER_HEIGHT - px(2.))
+                .h(px(COMPOSER_HEIGHT) - px(2.))
                 .flex()
                 .items_center()
                 .text_color(c.text_muted)
@@ -1060,7 +1061,7 @@ impl ChatView {
             div().px_1().pb_1().text_size(px(13.)).text_color(c.danger).child(error)
         });
         let plus = div()
-            .h(COMPOSER_HEIGHT - px(2.))
+            .h(px(COMPOSER_HEIGHT) - px(2.))
             .w(px(52.))
             .flex_none()
             .flex()
@@ -1096,7 +1097,7 @@ impl ChatView {
         };
         let emoji_button = can_send.then(|| {
             div()
-                .h(COMPOSER_HEIGHT - px(2.))
+                .h(px(COMPOSER_HEIGHT) - px(2.))
                 .flex_none()
                 .flex()
                 .items_center()
@@ -1129,7 +1130,7 @@ impl ChatView {
             div()
                 .relative()
                 .children(suggestions)
-                .min_h(COMPOSER_HEIGHT)
+                .min_h(px(COMPOSER_HEIGHT))
                 .flex()
                 .flex_col()
                 .rounded_b(px(10.))
@@ -1171,6 +1172,9 @@ pub(super) struct MessagesView {
     channel: Option<SidebarChannel>,
     content_intent: bool,
     lists: HashMap<Id<ChannelMarker>, ChannelList>,
+    /// The zoom the rows were measured at, to measure them again after it
+    /// changes.
+    zoom: u32,
     tz: TimeZone,
     editing: Option<Editing>,
     /// The message being answered, marked in the list.
@@ -1213,6 +1217,7 @@ impl MessagesView {
             channel: None,
             content_intent: true,
             lists: HashMap::new(),
+            zoom: crate::zoom::percent(),
             tz: TimeZone::system(),
             editing: None,
             replying: None,
@@ -1666,6 +1671,12 @@ impl Render for MessagesView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.players.borrow_mut().forget_unseen(cx);
         self.stickers.borrow_mut().forget_unseen();
+        if self.zoom != crate::zoom::percent() {
+            self.zoom = crate::zoom::percent();
+            for list in self.lists.values() {
+                list.scroller.update(cx, |scroller, cx| scroller.remeasure(cx));
+            }
+        }
         let channel = self.channel.clone();
         div().size_full().flex().flex_col().child(self.render_body(channel.as_ref(), cx))
     }
@@ -2245,7 +2256,7 @@ fn message_row(
         .id(("message", id))
         .group("message")
         .relative()
-        .pl(GUTTER)
+        .pl(px(GUTTER))
         .pr_12()
         .py(px(2.))
         .map(|this| if marked || editing.is_some() {
@@ -2267,7 +2278,7 @@ fn message_row(
     let tools = if *state == SendState::Sent && editing.is_none() { toolbar(message, context, cx) } else { None };
 
     if let (Body::System(_), Some(link)) = (&message.body, &message.thread) {
-        let icon = div().absolute().left_0().top(px(4.)).w(GUTTER).flex().justify_center().child(Icon::new(IconName::MessageSquareText).size(px(16.)).text_color(c.text_muted));
+        let icon = div().absolute().left_0().top(px(4.)).w(px(GUTTER)).flex().justify_center().child(Icon::new(IconName::MessageSquareText).size(px(16.)).text_color(c.text_muted));
         return div().pt_2().child(row.child(icon).child(thread_started(message, link, context, cx)).children(tools));
     }
     if let Body::System(text) = &message.body {
@@ -2279,7 +2290,7 @@ fn message_row(
                     div()
                         .absolute()
                         .left_0()
-                        .w(GUTTER)
+                        .w(px(GUTTER))
                         .flex()
                         .justify_center()
                         .child(Icon::new(IconName::ArrowRight).size(px(16.)).text_color(c.success)),
@@ -2338,7 +2349,7 @@ fn message_row(
                     .absolute()
                     .left_0()
                     .top(px(4.))
-                    .w(GUTTER)
+                    .w(px(GUTTER))
                     .flex()
                     .justify_center()
                     .text_size(px(11.))
@@ -2358,7 +2369,7 @@ fn message_row(
     let author_look = look(author, context.guild, &context.session, cx);
     let open_profile = |element: Stateful<Div>| profile_link(element, author.id, context);
     let reply = message.reply.as_deref().map(|reply| reply_line(reply, message, context, cx));
-    let avatar_top = if reply.is_some() { px(4.) + REPLY_HEIGHT } else { px(4.) };
+    let avatar_top = if reply.is_some() { px(4.) + px(REPLY_HEIGHT) } else { px(4.) };
     div().pt_4().child(
         row.child(open_profile(div().id(("author-avatar", id)).absolute().left_4().top(avatar_top)).child(
             Avatar::new(author_look.avatar_url.clone(), author_look.name.clone(), author.id.get()),
@@ -2971,9 +2982,9 @@ fn reply_line(reply: &ReplyPreview, message: &ChatMessage, context: &RowContext,
     // The curve from above the author's picture to the line.
     let spine = div()
         .absolute()
-        .left(AVATAR_CENTER - GUTTER)
+        .left(px(AVATAR_CENTER) - px(GUTTER))
         .top(px(11.))
-        .w(GUTTER - AVATAR_CENTER - px(4.))
+        .w(px(GUTTER) - px(AVATAR_CENTER) - px(4.))
         .h(px(9.))
         .border_l_2()
         .border_t_2()
@@ -2982,7 +2993,7 @@ fn reply_line(reply: &ReplyPreview, message: &ChatMessage, context: &RowContext,
     let line = div()
         .id(("reply-line", message.id.get()))
         .relative()
-        .h(REPLY_HEIGHT)
+        .h(px(REPLY_HEIGHT))
         .flex()
         .items_center()
         .gap_1()

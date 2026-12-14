@@ -2,6 +2,7 @@
 //! has downloaded, or if it can't be.
 
 use gpui_kit::*;
+use crate::zoom::px;
 
 /// Discord's colors for accounts without a picture of their own.
 const COLORS: [u32; 6] = [0x5865f2, 0x757e8a, 0x3ba55c, 0xfaa61a, 0xed4245, 0xeb459f];

@@ -11,6 +11,7 @@ use gpui_kit::assets::IconName;
 use gpui_kit::component::Icon;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
+use crate::zoom::px;
 
 use super::{
     chat::RowContext,
@@ -25,7 +26,7 @@ use crate::theme::ActiveColors;
 /// The biggest a lone picture is drawn.
 const PICTURE_MAX: (f32, f32) = (400., 300.);
 /// The widest an embed gets.
-const EMBED_MAX_WIDTH: Pixels = px(516.);
+const EMBED_MAX_WIDTH: f32 = 516.;
 /// The small picture in an embed's top right corner.
 const THUMBNAIL_MAX: f32 = 80.;
 /// The color of an embed's bar when it doesn't pick one.
@@ -578,7 +579,7 @@ fn card(
     });
 
     div()
-        .max_w(EMBED_MAX_WIDTH)
+        .max_w(px(EMBED_MAX_WIDTH))
         .flex()
         .rounded(px(4.))
         .overflow_hidden()

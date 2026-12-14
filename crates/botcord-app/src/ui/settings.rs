@@ -11,6 +11,7 @@ use gpui_kit::component::switch::Switch;
 use gpui_kit::component::{Disableable as _, Icon, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
+use crate::zoom::px;
 use twilight_model::user::User;
 
 use super::DEVELOPER_PORTAL;
@@ -22,7 +23,7 @@ use crate::{
     theme::ActiveColors,
 };
 
-const RADIUS: Pixels = px(12.);
+const RADIUS: f32 = 12.;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Section {
@@ -178,7 +179,7 @@ impl Render for SettingsModal {
             .max_w(px(1080.))
             .max_h(px(680.))
             .flex()
-            .rounded(RADIUS)
+            .rounded(px(RADIUS))
             .border_1()
             .border_color(c.border)
             .shadow_2xl()
@@ -263,7 +264,7 @@ impl SettingsModal {
             .p(px(12.))
             .pt(px(16.))
             .bg(c.sidebar)
-            .rounded_l(RADIUS - px(1.))
+            .rounded_l(px(RADIUS) - px(1.))
             .overflow_y_scroll()
             .child(
                 Input::new(&self.search)
@@ -330,7 +331,7 @@ impl SettingsModal {
             .min_w_0()
             .h_full()
             .bg(c.chat)
-            .rounded_r(RADIUS - px(1.))
+            .rounded_r(px(RADIUS) - px(1.))
             .child(
                 div()
                     .id("settings-page")

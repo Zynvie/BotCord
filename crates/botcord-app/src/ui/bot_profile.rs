@@ -17,6 +17,7 @@ use gpui_kit::component::Icon;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
+use crate::zoom::px;
 
 use super::{LEFT_COLUMN_BOTTOM_SPACE, avatar::Avatar, manage_accounts, member_list::app_tag};
 use crate::{
@@ -24,7 +25,7 @@ use crate::{
     theme::ActiveColors,
 };
 
-const WIDTH: Pixels = px(300.);
+const WIDTH: f32 = 300.;
 
 /// A part of the profile opened out below its row.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -446,7 +447,7 @@ impl Render for BotProfile {
 
         let popout = div()
             .id("bot-profile")
-            .w(WIDTH)
+            .w(px(WIDTH))
             .rounded(px(10.))
             .bg(c.card)
             .border_1()
@@ -469,7 +470,7 @@ impl Render for BotProfile {
             .child(header)
             .child(names)
             .child(card);
-        let at = point(px(8.), window.viewport_size().height - LEFT_COLUMN_BOTTOM_SPACE);
+        let at = point(px(8.), window.viewport_size().height - px(LEFT_COLUMN_BOTTOM_SPACE));
         deferred(anchored().anchor(Anchor::BottomLeft).position(at).snap_to_window_with_margin(px(8.)).child(popout)).with_priority(5).into_any_element()
     }
 }

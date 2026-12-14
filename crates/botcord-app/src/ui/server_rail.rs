@@ -1,6 +1,7 @@
 use botcord_core::guilds;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
+use crate::zoom::px;
 
 use super::{
     LEFT_COLUMN_BOTTOM_SPACE,
@@ -96,7 +97,7 @@ impl RenderOnce for ServerRail {
             .flex_none()
             .flex()
             .flex_col()
-            .child(div().flex_1().min_h_0().mb(LEFT_COLUMN_BOTTOM_SPACE).child(ScrollList::new("server-rail", list)))
+            .child(div().flex_1().min_h_0().mb(px(LEFT_COLUMN_BOTTOM_SPACE)).child(ScrollList::new("server-rail", list)))
     }
 }
 

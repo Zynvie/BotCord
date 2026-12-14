@@ -7,6 +7,7 @@ use gpui_kit::assets::IconName;
 use gpui_kit::component::Icon;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
+use crate::zoom::px;
 
 use crate::theme::ActiveColors;
 
@@ -77,8 +78,8 @@ fn tidy(items: Vec<MenuItem>) -> Vec<MenuItem> {
     out
 }
 
-const WIDTH: Pixels = px(220.);
-const ITEM_HEIGHT: Pixels = px(32.);
+const WIDTH: f32 = 220.;
+const ITEM_HEIGHT: f32 = 32.;
 
 struct Opened {
     items: Rc<Vec<MenuItem>>,
@@ -128,7 +129,7 @@ impl Render for ContextMenu {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let Some(opened) = &self.opened else { return div().into_any_element() };
         // Submenus open to the left when there's no room on the right.
-        let flip = opened.at.x + WIDTH * 2. + px(16.) > window.viewport_size().width;
+        let flip = opened.at.x + px(WIDTH) * 2. + px(16.) > window.viewport_size().width;
         let list = self.list(opened.items.clone(), opened.submenu, flip, true, cx);
         let menu = div()
             .id("context-menu")
@@ -181,8 +182,8 @@ impl ContextMenu {
                         div()
                             .absolute()
                             .top(px(-6.))
-                            .when(!flip, |this| this.left(WIDTH - px(4.)))
-                            .when(flip, |this| this.right(WIDTH - px(4.)))
+                            .when(!flip, |this| this.left(px(WIDTH) - px(4.)))
+                            .when(flip, |this| this.right(px(WIDTH) - px(4.)))
                             .child(list)
                     });
                     // Its own icon is left out: the arrow goes there.
@@ -202,7 +203,7 @@ impl ContextMenu {
             })
             .collect();
         div()
-            .w(WIDTH)
+            .w(px(WIDTH))
             .p(px(6.))
             .flex()
             .flex_col()
@@ -237,7 +238,7 @@ fn row(id: impl Into<ElementId>, label: SharedString, icon: Option<IconName>, da
     let c = cx.colors();
     div()
         .id(id)
-        .h(ITEM_HEIGHT)
+        .h(px(ITEM_HEIGHT))
         .px_2()
         .flex()
         .items_center()

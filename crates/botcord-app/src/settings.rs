@@ -1,7 +1,9 @@
 //! The app's settings while it runs. Changes are saved straight away.
 
 use botcord_core::{session, settings::Settings};
-use gpui_kit::{App, Global, Pixels, px};
+use gpui_kit::{App, Global, Pixels};
+
+use crate::zoom::{self, px};
 
 /// Development builds always record for DevTools.
 pub const DEV_BUILD: bool = cfg!(debug_assertions);
@@ -58,7 +60,19 @@ impl AppSettings {
         let saved = Settings::load()
             .inspect_err(|error| tracing::warn!(%error, "could not load settings"))
             .unwrap_or_default();
+        zoom::set(saved.zoom.unwrap_or(zoom::DEFAULT));
         cx.set_global(Self { saved });
+    }
+
+    /// Zooms the app to `percent`, snapped to the nearest of Discord's steps.
+    pub fn set_zoom(percent: u32, cx: &mut App) {
+        let level = zoom::set(percent);
+        let saved = (level != zoom::DEFAULT).then_some(level);
+        if cx.global::<Self>().saved.zoom != saved {
+            cx.global_mut::<Self>().saved.zoom = saved;
+            Self::save(cx);
+        }
+        cx.refresh_windows();
     }
 
     pub fn developer_mode(cx: &App) -> bool {
@@ -136,10 +150,11 @@ impl AppSettings {
         }
     }
 
-    /// Resizes a column, or puts it back to its default with `None`; `save`
-    /// once a drag ends rather than on every move.
+    /// Resizes a column to `width` on screen, or puts it back to its default
+    /// with `None`; `save` once a drag ends rather than on every move. It's
+    /// kept at 100% zoom, so it zooms with the rest.
     pub fn set_width(column: Column, width: Option<f32>, save: bool, cx: &mut App) {
-        let width = width.map(|width| column.range().clamp(width).round() as u32);
+        let width = width.map(|width| column.range().clamp(width / zoom::factor()).round() as u32);
         let saved = &mut cx.global_mut::<Self>().saved;
         let slot = match column {
             Column::Sidebar => &mut saved.sidebar_width,

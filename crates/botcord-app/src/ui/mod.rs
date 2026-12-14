@@ -35,6 +35,7 @@ mod user_panel;
 use botcord_core::session::BotUser;
 use gpui_kit::component::{ActiveTheme as _, window_border, window_corner_radii};
 use gpui_kit::*;
+use crate::zoom::px;
 use gpui_kit::prelude::FluentBuilder as _;
 
 use crate::{
@@ -48,7 +49,7 @@ use crate::{
 /// Where bot tokens and intents are managed.
 pub const DEVELOPER_PORTAL: &str = "https://discord.com/developers/applications";
 
-pub const LEFT_COLUMN_BOTTOM_SPACE: Pixels = px(72.);
+pub const LEFT_COLUMN_BOTTOM_SPACE: f32 = 72.;
 
 /// The main window: title bar on top, then either the login screen or
 /// servers, channels, chat and members.
@@ -124,7 +125,7 @@ impl Render for AppShell {
         let c = cx.colors();
         let radii = window_corner_radii(window, cx);
         // Normally done by GPUI Kit's Root, which this window doesn't use.
-        window.set_rem_size(cx.theme().font_size);
+        window.set_rem_size(cx.theme().font_size * crate::zoom::factor());
         let side_handles = [Column::SidePanel, Column::Members, Column::DmProfile].map(|column| self.resize_handle(column, cx).left(px(-4.)));
         let [thread_handle, members_handle, profile_handle] = side_handles;
         let sidebar_handle = self.resize_handle(Column::Sidebar, cx).right(px(-4.)).into_any_element();
@@ -166,6 +167,13 @@ impl Render for AppShell {
                 .font_family(crate::assets::UI_FONT)
                 .text_color(c.text)
                 .text_size(px(14.))
+                // Ctrl +/-/0 zoom from anywhere, before a text box gets them.
+                .capture_key_down(|event: &KeyDownEvent, _, cx| {
+                    if let Some(level) = crate::zoom::from_keystroke(&event.keystroke) {
+                        AppSettings::set_zoom(level, cx);
+                        cx.stop_propagation();
+                    }
+                })
                 .child(title_bar::TitleBar::new(botcord_core::APP_NAME))
                 .child(
                     div()
@@ -283,7 +291,7 @@ impl AppShell {
             .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, window, cx| {
                 let Some(resize) = this.resize else { return };
                 let moved = f32::from(event.position.x - resize.start_x);
-                let room = f32::from(window.viewport_size().width) - MIN_CHAT_WIDTH - 72.;
+                let room = f32::from(window.viewport_size().width - px(MIN_CHAT_WIDTH) - px(72.));
                 // Dragged right makes the list wider; the panels on the right
                 // grow when dragged left.
                 let width = if resize.column.on_right() {

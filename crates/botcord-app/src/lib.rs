@@ -9,12 +9,14 @@ mod settings;
 mod theme;
 mod ui;
 mod video;
+mod zoom;
 
 pub use session::SessionSource;
 
 use botcord_core::{APP_ID, APP_NAME};
 use gpui_kit::component::{Theme, ThemeMode, TitleBar};
 use gpui_kit::*;
+use crate::zoom::px;
 
 #[derive(Default)]
 pub struct RunOptions {

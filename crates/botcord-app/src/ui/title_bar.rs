@@ -1,5 +1,6 @@
 use gpui_kit::component::TitleBar as KitTitleBar;
 use gpui_kit::*;
+use crate::zoom::px;
 
 use crate::{assets::LOGO, theme::ActiveColors};
 

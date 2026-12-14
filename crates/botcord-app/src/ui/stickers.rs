@@ -13,6 +13,7 @@ use botcord_core::messages::{ChatMessage, Sticker, StickerFormat};
 use futures::AsyncReadExt as _;
 use gpui_kit::http_client::AsyncBody;
 use gpui_kit::*;
+use crate::zoom::px;
 use image::{
     AnimationDecoder as _,
     codecs::{gif::GifDecoder, png::PngDecoder},
@@ -24,7 +25,7 @@ use crate::lottie;
 use crate::theme::ActiveColors;
 
 /// How big a sticker is drawn.
-pub const STICKER_SIZE: Pixels = px(160.);
+pub const STICKER_SIZE: f32 = 160.;
 /// Lottie stickers are drawn at twice their size, to stay sharp on screens
 /// that scale.
 const LOTTIE_PIXELS: u32 = 320;
@@ -60,7 +61,7 @@ pub fn prepare(message: &ChatMessage, context: &RowContext, cx: &mut App) {
         let key = key(message, ix);
         let mut stickers = context.stickers.borrow_mut();
         if stickers.get(&key).is_none() {
-            let view = cx.new(|cx| StickerView::new(sticker.clone(), STICKER_SIZE, cx));
+            let view = cx.new(|cx| StickerView::new(sticker.clone(), px(STICKER_SIZE), cx));
             stickers.0.insert(key, (view, Instant::now()));
         }
     }
@@ -74,7 +75,7 @@ pub fn stickers(message: &ChatMessage, context: &RowContext, cx: &App) -> Option
     let items = message.stickers.iter().enumerate().map(|(ix, sticker)| {
         let picture = match context.stickers.borrow_mut().get(&key(message, ix)) {
             Some(view) => view.into_any_element(),
-            None => missing(sticker, STICKER_SIZE, cx),
+            None => missing(sticker, px(STICKER_SIZE), cx),
         };
         div().flex_none().child(picture).with_tooltip(SharedString::from(format!("sticker-{}-{ix}", message.id)), Tooltip::text(sticker.name.clone()))
     });

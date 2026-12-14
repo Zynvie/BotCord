@@ -9,6 +9,7 @@ use std::{collections::HashSet, ops::Range, rc::Rc};
 use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
+use crate::zoom::px;
 
 use super::link_modal::open_link;
 use crate::assets::{EMOJI_GAP, EMOJI_GAP_FONT};
@@ -345,9 +346,9 @@ impl RenderOnce for RichText {
 }
 
 /// How far a mention's box stays from the top and bottom of its line.
-const BOX_INSET: Pixels = px(1.5);
+const BOX_INSET: f32 = 1.5;
 /// How far it reaches past the text on either side.
-const BOX_PAD: Pixels = px(2.);
+const BOX_PAD: f32 = 2.;
 
 /// The boxes behind a range of left-aligned text, one per row it's on.
 fn range_bounds(layout: &TextLayout, range: Range<usize>) -> Vec<Bounds<Pixels>> {
@@ -355,8 +356,8 @@ fn range_bounds(layout: &TextLayout, range: Range<usize>) -> Vec<Bounds<Pixels>>
         .into_iter()
         .map(|bounds| {
             Bounds::from_corners(
-                point(bounds.left() - BOX_PAD, bounds.top() + BOX_INSET),
-                point(bounds.right() + BOX_PAD, bounds.bottom() - BOX_INSET),
+                point(bounds.left() - px(BOX_PAD), bounds.top() + px(BOX_INSET)),
+                point(bounds.right() + px(BOX_PAD), bounds.bottom() - px(BOX_INSET)),
             )
         })
         .collect()

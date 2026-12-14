@@ -7,6 +7,7 @@ use gpui_kit::component::Icon;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
+use crate::zoom::px;
 
 use super::{DEVELOPER_PORTAL, rich_text::RichText};
 use crate::{session::SessionModel, theme::ActiveColors};

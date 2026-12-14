@@ -4,6 +4,7 @@ use botcord_core::session::BotUser;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::Icon;
 use gpui_kit::*;
+use crate::zoom::px;
 
 use botcord_core::presence::{BotPresence, PresenceStatus};
 

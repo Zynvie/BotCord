@@ -6,6 +6,7 @@ use std::rc::Rc;
 use botcord_core::messages::{self, Body, ChatMessage};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
+use crate::zoom::px;
 use jiff::tz::TimeZone;
 
 use super::{avatar::Avatar, chat::Look};

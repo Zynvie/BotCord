@@ -14,7 +14,7 @@ use jiff::tz::TimeZone;
 use super::{clock, first_lines, mono, pretty_json, small_button, sync_list};
 use crate::theme::ActiveColors;
 
-const ROW_HEIGHT: Pixels = px(26.);
+const ROW_HEIGHT: f32 = 26.;
 /// Lines of a payload shown before it's cut short.
 const MAX_LINES: usize = 3000;
 
@@ -30,7 +30,7 @@ struct Picker {
 
 impl Picker {
     fn new(placeholder: &'static str, window: &mut Window, cx: &mut App) -> Self {
-        let list = ListState::new(0, ListAlignment::Bottom, px(400.)).with_uniform_item_height(ROW_HEIGHT);
+        let list = ListState::new(0, ListAlignment::Bottom, px(400.)).with_uniform_item_height(px(ROW_HEIGHT));
         list.set_follow_mode(FollowMode::Tail);
         Self {
             list,
@@ -290,7 +290,7 @@ fn gateway_row(entry: &GatewayEntry, selected: bool, tz: &TimeZone, font: Shared
     div()
         .id(SharedString::from(format!("gateway-{}", entry.id)))
         .w_full()
-        .h(ROW_HEIGHT)
+        .h(px(ROW_HEIGHT))
         .px(px(10.))
         .flex()
         .items_center()
@@ -499,7 +499,7 @@ fn api_row(entry: &ApiEntry, selected: bool, tz: &TimeZone, font: SharedString, 
     div()
         .id(SharedString::from(format!("api-{}", entry.id)))
         .w_full()
-        .h(ROW_HEIGHT)
+        .h(px(ROW_HEIGHT))
         .px(px(10.))
         .flex()
         .items_center()

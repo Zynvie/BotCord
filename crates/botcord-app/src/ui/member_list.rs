@@ -6,6 +6,7 @@ use gpui_kit::assets::IconName;
 use gpui_kit::component::{Icon, window_corner_radii};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
+use crate::zoom::px;
 use twilight_model::id::{
     Id,
     marker::{ChannelMarker, GuildMarker},
@@ -27,7 +28,7 @@ use crate::{
 };
 
 /// Every row is this tall, so only the visible ones need laying out.
-const ROW_HEIGHT: Pixels = px(44.);
+const ROW_HEIGHT: f32 = 44.;
 /// How long to gather member and presence updates before redrawing, so a
 /// busy server doesn't rebuild the list for each one.
 const REFRESH_DELAY: Duration = Duration::from_millis(250);
@@ -195,7 +196,7 @@ fn member_list_row(
 /// "Moderators — 3", sitting at the bottom of its row like Discord's.
 fn section_row(name: &str, count: usize, cx: &App) -> impl IntoElement {
     div()
-        .h(ROW_HEIGHT)
+        .h(px(ROW_HEIGHT))
         .flex()
         .items_end()
         .px_2()
@@ -221,7 +222,7 @@ fn member_row(
 
     div()
         .id(("member", index))
-        .h(ROW_HEIGHT)
+        .h(px(ROW_HEIGHT))
         .py(px(1.))
         .child(
             div()

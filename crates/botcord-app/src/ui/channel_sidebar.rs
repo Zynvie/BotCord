@@ -4,6 +4,7 @@ use gpui_kit::assets::IconName;
 use gpui_kit::component::Icon;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
+use crate::zoom::px;
 use twilight_model::{channel::ChannelType, id::Id};
 
 use botcord_core::{dms::DmChannel, members::{self, Presence}};
@@ -125,7 +126,7 @@ impl RenderOnce for ChannelSidebar {
             )
             .child(
                 // Ends above the floating user panel instead of scrolling behind it.
-                div().flex_1().min_h_0().mb(LEFT_COLUMN_BOTTOM_SPACE).child(ScrollList::new(
+                div().flex_1().min_h_0().mb(px(LEFT_COLUMN_BOTTOM_SPACE)).child(ScrollList::new(
                     "channels",
                     div().px_2().pt_3().pb_2().flex().flex_col().gap(px(2.)).children(rows),
                 )),
@@ -186,7 +187,7 @@ fn dm_sidebar(session: Entity<SessionModel>, cx: &App) -> impl IntoElement + use
             ),
         )
         .child(
-            div().flex_1().min_h_0().mb(LEFT_COLUMN_BOTTOM_SPACE).child(ScrollList::new(
+            div().flex_1().min_h_0().mb(px(LEFT_COLUMN_BOTTOM_SPACE)).child(ScrollList::new(
                 "dms",
                 div()
                     .px_2()

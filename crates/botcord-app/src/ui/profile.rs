@@ -16,6 +16,7 @@ use gpui_kit::component::Icon;
 use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
+use crate::zoom::px;
 use jiff::tz::TimeZone;
 use twilight_model::id::{
     Id,
@@ -34,14 +35,14 @@ use crate::{
     theme::ActiveColors,
 };
 
-const WIDTH: Pixels = px(340.);
-const CARD_RADIUS: Pixels = px(10.);
-const BANNER_HEIGHT: Pixels = px(120.);
-const AVATAR_SIZE: Pixels = px(84.);
+const WIDTH: f32 = 340.;
+const CARD_RADIUS: f32 = 10.;
+const BANNER_HEIGHT: f32 = 120.;
+const AVATAR_SIZE: f32 = 84.;
 /// How many lines of a bio show before "View Full Bio".
 const BIO_LINES: usize = 3;
 /// The ring of card color around the avatar.
-const AVATAR_RING: Pixels = px(6.);
+const AVATAR_RING: f32 = 6.;
 
 /// Which way the card opens from the point it was asked for.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -420,8 +421,8 @@ impl Render for ProfilePopout {
             Side::Right => Anchor::TopLeft,
         };
         let card = div()
-            .w(WIDTH)
-            .rounded(CARD_RADIUS)
+            .w(px(WIDTH))
+            .rounded(px(CARD_RADIUS))
             .bg(c.card)
             .border_1()
             .border_color(c.border)
@@ -498,11 +499,11 @@ impl ProfilePopout {
             }
         };
         // Rounded itself: the card's corners don't clip what's inside them.
-        let radius = CARD_RADIUS - px(1.);
+        let radius = px(CARD_RADIUS) - px(1.);
 
         div()
             .relative()
-            .h(BANNER_HEIGHT)
+            .h(px(BANNER_HEIGHT))
             .rounded_tl(radius)
             .rounded_tr(radius)
             .bg(color)
@@ -546,14 +547,14 @@ impl ProfilePopout {
         });
         let avatar = div()
             .relative()
-            .mt(-(AVATAR_SIZE / 2. + AVATAR_RING))
-            .size(AVATAR_SIZE + AVATAR_RING * 2.)
+            .mt(-(px(AVATAR_SIZE) / 2. + px(AVATAR_RING)))
+            .size(px(AVATAR_SIZE) + px(AVATAR_RING) * 2.)
             .rounded_full()
             .bg(c.card)
             .flex()
             .items_center()
             .justify_center()
-            .child(Avatar::new(profile.avatar_url.clone(), profile.name.clone(), profile.id.get()).size(AVATAR_SIZE))
+            .child(Avatar::new(profile.avatar_url.clone(), profile.name.clone(), profile.id.get()).size(px(AVATAR_SIZE)))
             .when_some(status, |this, dot| {
                 this.child(
                     div()

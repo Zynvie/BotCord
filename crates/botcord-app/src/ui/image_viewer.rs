@@ -5,6 +5,7 @@ use std::rc::Rc;
 
 use gpui_kit::assets::IconName;
 use gpui_kit::*;
+use crate::zoom::px;
 
 use super::video_player::{Action, VideoPlayer};
 use super::link_modal::open_link;

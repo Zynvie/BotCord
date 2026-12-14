@@ -14,6 +14,7 @@ use botcord_core::{
 use gpui_kit::component::window_corner_radii;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
+use crate::zoom::px;
 use jiff::tz::TimeZone;
 use twilight_model::{
     id::{Id, marker::UserMarker},
@@ -32,8 +33,8 @@ use crate::{
     theme::ActiveColors,
 };
 
-const BANNER_HEIGHT: Pixels = px(120.);
-const AVATAR_SIZE: Pixels = px(80.);
+const BANNER_HEIGHT: f32 = 120.;
+const AVATAR_SIZE: f32 = 80.;
 
 enum Fetch {
     Loading,
@@ -161,7 +162,7 @@ fn banner(dm: &DmChannel, account: Option<&User>, loading: bool, cx: &App) -> im
     let url = account.and_then(|account| account.banner.map(|hash| banner_url(account.id, hash, 600)));
     div()
         .relative()
-        .h(BANNER_HEIGHT)
+        .h(px(BANNER_HEIGHT))
         .bg(color)
         .when_some(url, |this, url| this.child(img(url).absolute().inset_0().size_full().object_fit(ObjectFit::Cover)))
 }
@@ -172,20 +173,20 @@ fn header(dm: &DmChannel, presence: Option<Presence>, cx: &App) -> impl IntoElem
     div()
         .relative()
         .px_4()
-        .pt(AVATAR_SIZE / 2. + px(12.))
+        .pt(px(AVATAR_SIZE) / 2. + px(12.))
         .child(
             div()
                 .absolute()
                 .left(px(12.))
-                .top(-AVATAR_SIZE / 2. - px(4.))
+                .top(-px(AVATAR_SIZE) / 2. - px(4.))
                 .p(px(4.))
                 .rounded_full()
                 .bg(c.sidebar)
                 .child(
                     div()
                         .relative()
-                        .size(AVATAR_SIZE)
-                        .child(Avatar::new(dm.avatar_url(160), dm.name.clone(), dm.user).size(AVATAR_SIZE))
+                        .size(px(AVATAR_SIZE))
+                        .child(Avatar::new(dm.avatar_url(160), dm.name.clone(), dm.user).size(px(AVATAR_SIZE)))
                         .when_some(status, |this, color| {
                             this.child(
                                 div()

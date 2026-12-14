@@ -7,6 +7,7 @@ use botcord_core::messages::{self, Segment};
 use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
+use crate::zoom::px;
 use twilight_model::id::{Id, marker::UserMarker};
 
 use super::{
@@ -39,7 +40,7 @@ pub(super) fn markdown(
             .flex_wrap()
             .items_end()
             .gap_x(px(4.))
-            .child(div().text_size(JUMBO_TEXT).line_height(px(54.)).child(draw.paragraph(id, spans, None, cx)))
+            .child(div().text_size(px(JUMBO_TEXT)).line_height(px(54.)).child(draw.paragraph(id, spans, None, cx)))
             .when_some(edited, |this, style| this.child(RichText::new("edited").span("(edited)", style).into_any_element()))
             .into_any_element(),
         [Block::Paragraph(spans)] => draw.paragraph(id, spans, edited, cx).into_any_element(),
@@ -49,7 +50,7 @@ pub(super) fn markdown(
 
 /// Text size that makes emoji 48px, Discord's big size: an emoji is 1.375
 /// times the text size.
-const JUMBO_TEXT: Pixels = px(48. / 1.375);
+const JUMBO_TEXT: f32 = 48. / 1.375;
 /// The most emoji a message can have and still show them big.
 const JUMBO_MAX: usize = 27;
 
