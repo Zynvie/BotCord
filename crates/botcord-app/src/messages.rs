@@ -21,6 +21,10 @@ use twilight_model::{
 
 /// How many messages one request asks for; Discord allows up to 100.
 const PAGE_SIZE: u16 = 50;
+/// Pages asked for while looking for a message to jump to: as big as
+/// Discord allows, and only so many before giving up.
+const SEEK_PAGE_SIZE: u16 = 100;
+const SEEK_PAGES: u32 = 40;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LoadStatus {
@@ -65,6 +69,9 @@ pub struct History {
     pub pending: Vec<Pending>,
     /// Why the last edit or delete didn't go through, until dismissed.
     pub action_error: Option<SharedString>,
+    /// A message being looked for, loading older pages until it's held.
+    pub seeking: Option<Id<MessageMarker>>,
+    seek_pages: u32,
 }
 
 impl History {
@@ -82,6 +89,8 @@ impl History {
             older_error: None,
             pending: Vec::new(),
             action_error: None,
+            seeking: None,
+            seek_pages: 0,
         }
     }
 
@@ -234,7 +243,7 @@ impl MessageStore {
             self.channels.insert(channel, History::new());
         }
         cx.emit(HistoryChanged(channel));
-        self.fetch(channel, None, cx);
+        self.fetch(channel, None, PAGE_SIZE, cx);
     }
 
     /// Sends a message, showing it right away while Discord confirms it.
@@ -507,13 +516,50 @@ impl MessageStore {
         history.loading_older = true;
         history.older_error = None;
         cx.emit(HistoryChanged(channel));
-        self.fetch(channel, Some(oldest), cx);
+        self.fetch(channel, Some(oldest), PAGE_SIZE, cx);
     }
 
-    fn fetch(&mut self, channel: Id<ChannelMarker>, before: Option<Id<MessageMarker>>, cx: &mut Context<Self>) {
+    /// Loads older messages until `target` is held, to jump to it. The
+    /// channel should be open.
+    pub fn seek(&mut self, channel: Id<ChannelMarker>, target: Id<MessageMarker>, cx: &mut Context<Self>) {
+        let Some(history) = self.channels.get_mut(&channel) else { return };
+        history.seeking = Some(target);
+        history.seek_pages = 0;
+        self.continue_seek(channel, cx);
+    }
+
+    fn continue_seek(&mut self, channel: Id<ChannelMarker>, cx: &mut Context<Self>) {
+        let Some(history) = self.channels.get_mut(&channel) else { return };
+        let Some(target) = history.seeking else { return };
+        // Waits for the first page, or the page on its way.
+        if history.status != LoadStatus::Loaded || history.loading_older {
+            return;
+        }
+        let oldest = history.messages.first().map(|message| message.id);
+        if history.reached_start || oldest.is_none_or(|oldest| oldest <= target) {
+            history.seeking = None;
+            if history.message_mut(target).is_none() {
+                history.action_error = Some("That message was deleted, or the bot can't see it.".into());
+            }
+            cx.emit(HistoryChanged(channel));
+            return;
+        }
+        if history.seek_pages >= SEEK_PAGES || history.older_error.is_some() {
+            history.seeking = None;
+            history.action_error = Some("That message is too far back to jump to.".into());
+            cx.emit(HistoryChanged(channel));
+            return;
+        }
+        history.seek_pages += 1;
+        history.loading_older = true;
+        cx.emit(HistoryChanged(channel));
+        self.fetch(channel, oldest, SEEK_PAGE_SIZE, cx);
+    }
+
+    fn fetch(&mut self, channel: Id<ChannelMarker>, before: Option<Id<MessageMarker>>, limit: u16, cx: &mut Context<Self>) {
         let Some(api) = self.api.clone() else { return };
         let generation = self.generation;
-        let request = session::runtime().spawn(api.channel_messages(channel, before, PAGE_SIZE));
+        let request = session::runtime().spawn(api.channel_messages(channel, before, limit));
         cx.spawn(async move |this, cx| {
             let result = match request.await {
                 Ok(result) => result,
@@ -521,7 +567,7 @@ impl MessageStore {
             };
             this.update(cx, |this, cx| {
                 if this.generation == generation {
-                    this.fetched(channel, before.is_some(), result, cx);
+                    this.fetched(channel, before.is_some(), limit, result, cx);
                 }
             })
             .ok();
@@ -533,13 +579,14 @@ impl MessageStore {
         &mut self,
         channel: Id<ChannelMarker>,
         older: bool,
+        limit: u16,
         result: Result<Vec<Message>, ApiError>,
         cx: &mut Context<Self>,
     ) {
         let Some(history) = self.channels.get_mut(&channel) else { return };
         match result {
             Ok(page) => {
-                if page.len() < usize::from(PAGE_SIZE) {
+                if page.len() < usize::from(limit) {
                     history.reached_start = true;
                 }
                 history.merge(page);
@@ -566,6 +613,7 @@ impl MessageStore {
             }
         }
         cx.emit(HistoryChanged(channel));
+        self.continue_seek(channel, cx);
     }
 
     /// Applies a live event to the channels already open. Messages in other

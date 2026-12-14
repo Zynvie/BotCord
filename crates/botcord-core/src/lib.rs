@@ -23,6 +23,7 @@ pub mod messages;
 pub mod mutes;
 pub mod notices;
 pub mod places;
+pub mod polls;
 pub mod presence;
 pub mod session;
 pub mod settings;

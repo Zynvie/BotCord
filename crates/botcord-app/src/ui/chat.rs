@@ -87,6 +87,8 @@ enum MessageAction {
     CreateThread(Rc<ChatMessage>),
     /// Show the channel's threads, from "started a thread".
     ShowThreads,
+    /// The list was scrolled away from the newest messages, or back.
+    ScrolledUp(bool),
 }
 
 /// Where a chat is: the main one, or the thread beside it.
@@ -204,6 +206,9 @@ pub struct ChatView {
     forum: Option<Entity<super::forum::ForumView>>,
     /// The thread list under the header's threads button.
     thread_list: Option<Entity<super::thread_list::ThreadList>>,
+    /// Whether the list is away from the newest messages, for the bar on
+    /// top of the message box.
+    scrolled_up: bool,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -300,6 +305,10 @@ impl ChatView {
                     this.session.update(cx, |session, cx| session.start_new_thread(message.channel_id, Some(message), String::new(), cx));
                 }
                 MessageAction::ShowThreads => this.toggle_thread_list(window, cx),
+                MessageAction::ScrolledUp(up) => {
+                    this.scrolled_up = *up;
+                    cx.notify();
+                }
             }),
         ];
         let mut this = Self {
@@ -328,6 +337,7 @@ impl ChatView {
             create_error: None,
             forum,
             thread_list,
+            scrolled_up: false,
             _subscriptions: subscriptions,
         };
         this.follow_selection(window, cx);
@@ -362,6 +372,13 @@ impl ChatView {
             messages.show(open.clone(), cx);
             messages.set_new_since(new_since, cx);
         });
+        // A notification, pin or link asked to jump to a message here.
+        if let Some((channel, message)) = self.session.read(cx).jump_to
+            && open.as_ref().is_some_and(|open| open.id == channel)
+        {
+            self.session.update(cx, |session, _| session.jump_to = None);
+            self.messages.update(cx, |messages, cx| messages.seek(channel, message, cx));
+        }
         let open = open.filter(SidebarChannel::can_open);
         let channel = open.as_ref().map(|channel| channel.id);
         if channel == self.channel {
@@ -957,7 +974,7 @@ impl ChatView {
                 .flex()
                 .items_center()
                 .justify_between()
-                .rounded_t(px(10.))
+                .when(!self.scrolled_up, |this| this.rounded_t(px(10.)))
                 .bg(c.sidebar)
                 .border_1()
                 .border_b_0()
@@ -1124,9 +1141,14 @@ impl ChatView {
         // Its row is always there, so the list doesn't jump when someone
         // starts typing.
         let typing = div().h(px(18.)).px_2().flex().items_center().text_size(px(13.)).text_color(c.text_muted).children(typing);
+        // Joined to the top of the box, like Discord's.
+        let older = (self.scrolled_up && self.channel.is_some()).then(|| {
+            jump_to_present(replying, cx).on_click(cx.listener(|this, _, _, cx| this.messages.update(cx, |messages, cx| messages.jump_to_present(cx))))
+        });
         let suggestions = if can_send { self.render_suggestions(cx) } else { None };
         // Bottom edge and height line up with the user panel on the left.
-        div().flex_none().px_4().pb(px(8.)).child(typing).children(error).children(reply_bar).child(
+        let joined = replying || older.is_some();
+        div().flex_none().px_4().pb(px(8.)).child(typing).children(error).children(older).children(reply_bar).child(
             div()
                 .relative()
                 .children(suggestions)
@@ -1134,7 +1156,7 @@ impl ChatView {
                 .flex()
                 .flex_col()
                 .rounded_b(px(10.))
-                .when(!replying, |this| this.rounded_t(px(10.)))
+                .when(!joined, |this| this.rounded_t(px(10.)))
                 .bg(c.input)
                 .border_1()
                 .border_color(if remaining < 0 { c.danger } else { c.border })
@@ -1181,6 +1203,10 @@ pub(super) struct MessagesView {
     replying: Option<Id<MessageMarker>>,
     /// A message lit up for a moment after jumping to it.
     flash: Option<Id<MessageMarker>>,
+    /// A message to jump to once older pages bring it in.
+    seeking: Option<(Id<ChannelMarker>, Id<MessageMarker>)>,
+    /// Whether the shown list is away from the newest messages, as last told.
+    scrolled_up: bool,
     /// Where unread messages started in the open channel, as the session says.
     new_since: Option<(Id<ChannelMarker>, u64)>,
     _subscriptions: [Subscription; 2],
@@ -1197,7 +1223,10 @@ impl MessagesView {
         cx: &mut Context<Self>,
     ) -> Self {
         let subscriptions = [
-            cx.subscribe(&store, |this, _, HistoryChanged(channel), cx| this.sync(*channel, cx)),
+            cx.subscribe(&store, |this, _, HistoryChanged(channel), cx| {
+                this.sync(*channel, cx);
+                this.check_seek(*channel, cx);
+            }),
             // Names, colors and timeouts shown in the list come from members.
             cx.subscribe(&session, |this, _, MembersChanged(guild), cx| {
                 if this.guild == Some(*guild) {
@@ -1222,6 +1251,8 @@ impl MessagesView {
             editing: None,
             replying: None,
             flash: None,
+            seeking: None,
+            scrolled_up: false,
             new_since: None,
             _subscriptions: subscriptions,
         }
@@ -1255,6 +1286,7 @@ impl MessagesView {
             self.store.update(cx, |store, cx| store.open(id, cx));
             self.sync(id, cx);
         }
+        self.tell_scrolled_up(cx);
         cx.notify();
     }
 
@@ -1401,6 +1433,46 @@ impl MessagesView {
         self.end_edit(cx);
     }
 
+    /// Says when the shown list leaves the newest messages or comes back.
+    fn tell_scrolled_up(&mut self, cx: &mut Context<Self>) {
+        let shown = self.channel.as_ref().map(|channel| channel.id);
+        let up = shown.and_then(|channel| self.lists.get(&channel)).is_some_and(|list| list.scroller.read(cx).is_scrolled_up());
+        if up != self.scrolled_up {
+            self.scrolled_up = up;
+            cx.emit(MessageAction::ScrolledUp(up));
+        }
+    }
+
+    /// Back to the newest messages.
+    pub(super) fn jump_to_present(&mut self, cx: &mut Context<Self>) {
+        if let Some(channel) = self.channel.as_ref().map(|channel| channel.id) {
+            self.scroll_to_end(channel, cx);
+        }
+    }
+
+    /// Jumps to a message, loading older ones first if it isn't held yet.
+    pub(super) fn seek(&mut self, channel: Id<ChannelMarker>, id: Id<MessageMarker>, cx: &mut Context<Self>) {
+        if self.row_index(channel, id).is_some() {
+            self.seeking = None;
+            self.jump_to(channel, id, cx);
+            return;
+        }
+        self.seeking = Some((channel, id));
+        self.store.update(cx, |store, cx| store.seek(channel, id, cx));
+    }
+
+    /// Jumps once a message looked for has come in, or stops looking once
+    /// the store has.
+    fn check_seek(&mut self, channel: Id<ChannelMarker>, cx: &mut Context<Self>) {
+        let Some((seeking, id)) = self.seeking.filter(|(seeking, _)| *seeking == channel) else { return };
+        if self.row_index(seeking, id).is_some() {
+            self.seeking = None;
+            self.jump_to(seeking, id, cx);
+        } else if self.store.read(cx).history(channel).is_some_and(|history| history.status == LoadStatus::Loaded && history.seeking.is_none()) {
+            self.seeking = None;
+        }
+    }
+
     /// Scrolls to a message and lights it up for a moment.
     fn jump_to(&mut self, channel: Id<ChannelMarker>, id: Id<MessageMarker>, cx: &mut Context<Self>) {
         let Some(ix) = self.row_index(channel, id) else { return };
@@ -1444,7 +1516,11 @@ impl MessagesView {
         let Some(list) = self.lists.get_mut(&channel) else {
             let count = rows.len();
             let scroller = cx.new(|cx| MessageScrollerState::new(count, cx).with_alignment(ListAlignment::Bottom));
-            cx.observe(&scroller, |_, _, cx| cx.notify()).detach();
+            cx.observe(&scroller, |this, _, cx| {
+                this.tell_scrolled_up(cx);
+                cx.notify();
+            })
+            .detach();
             self.lists.insert(channel, ChannelList { rows, scroller });
             cx.notify();
             return;
@@ -1643,12 +1719,6 @@ impl MessagesView {
                 .jump_button(false)
                 .with_bottom_fade(c.chat),
             )
-            .when(list.scroller.read(cx).is_scrolled_up(), |this| {
-                let scroller = list.scroller.clone();
-                this.child(jump_to_present(cx).on_click(move |_, _, cx| {
-                    scroller.update(cx, |scroller, cx| scroller.scroll_to_end(cx));
-                }))
-            })
             .when_some(top_notice, |this, notice| {
                 this.child(div().absolute().top_2().left_0().right_0().flex().justify_center().child(notice))
             })
@@ -3022,7 +3092,7 @@ fn reply_line(reply: &ReplyPreview, message: &ChatMessage, context: &RowContext,
                 )
                 .child(div().min_w_0().truncate().hover(|this| this.text_color(c.text)).child(text))
                 .on_click(move |_, _, cx| {
-                    view.update(cx, |view, cx| view.jump_to(channel, original, cx)).ok();
+                    view.update(cx, |view, cx| view.seek(channel, original, cx)).ok();
                 })
         }
         ReplyPreview::Deleted => line
@@ -3264,21 +3334,20 @@ fn placeholder(text: String, cx: &App) -> impl IntoElement {
 }
 
 /// The bar along the bottom while reading older messages.
-fn jump_to_present(cx: &App) -> Stateful<Div> {
+/// "You're viewing older messages", on top of the message box. `above_reply`
+/// when the reply bar comes between them.
+fn jump_to_present(above_reply: bool, cx: &App) -> Stateful<Div> {
     let c = cx.colors();
     div()
         .id("jump-to-present")
-        .absolute()
-        .bottom_0()
-        .left_4()
-        .right_4()
         .h(px(32.))
-        .px_3()
+        .pl_4()
+        .pr_3()
         .flex()
         .items_center()
         .justify_between()
-        .rounded_t(px(8.))
-        .bg(c.card)
+        .rounded_t(px(10.))
+        .bg(if above_reply { c.card } else { c.sidebar })
         .border_1()
         .border_b_0()
         .border_color(c.border)

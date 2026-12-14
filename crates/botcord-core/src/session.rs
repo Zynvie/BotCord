@@ -19,6 +19,7 @@ use twilight_http::{
 };
 
 use crate::devtools::{ApiSource, recorder};
+use crate::polls::PollDraft;
 use crate::presence::BotPresence;
 use twilight_model::util::Timestamp;
 use crate::messages::ReactionEmoji;
@@ -26,7 +27,7 @@ use twilight_model::{
     http::attachment::Attachment,
     channel::{
         Channel, ChannelType, Message,
-        message::{AllowedMentions, MentionType},
+        message::{AllowedMentions, MentionType, PinsListing},
         thread::ThreadsListing,
     },
     guild::Member,
@@ -53,7 +54,9 @@ const BASE_INTENTS: Intents = Intents::GUILDS
     .union(Intents::GUILD_MESSAGE_TYPING)
     .union(Intents::DIRECT_MESSAGES)
     .union(Intents::DIRECT_MESSAGE_REACTIONS)
-    .union(Intents::DIRECT_MESSAGE_TYPING);
+    .union(Intents::DIRECT_MESSAGE_TYPING)
+    .union(Intents::GUILD_MESSAGE_POLLS)
+    .union(Intents::DIRECT_MESSAGE_POLLS);
 
 /// The intents Discord only gives a bot once they're turned on for it in the
 /// Developer Portal. BotCord asks for those it has and works without the rest.
@@ -398,6 +401,26 @@ pub trait Api: Send + Sync + 'static {
     /// Pins a message, or unpins it.
     fn pin(&self, channel: Id<ChannelMarker>, message: Id<MessageMarker>, pin: bool) -> ApiFuture<()>;
 
+    /// Up to 50 pinned messages, newest pin first, pinned before `before`
+    /// (Unix seconds) if given.
+    fn pins(&self, channel: Id<ChannelMarker>, before: Option<i64>) -> ApiFuture<PinsListing>;
+
+    /// Sets someone's nickname in a server, or the bot's own when `user` is
+    /// the bot. `None` goes back to their name.
+    fn set_nickname(&self, guild: Id<GuildMarker>, user: Id<UserMarker>, own: bool, nick: Option<String>) -> ApiFuture<()>;
+
+    /// Deletes 2 to 100 messages at once, none older than two weeks.
+    fn delete_messages(&self, channel: Id<ChannelMarker>, messages: Vec<Id<MessageMarker>>) -> ApiFuture<()>;
+
+    /// Posts a poll.
+    fn create_poll(&self, channel: Id<ChannelMarker>, poll: PollDraft) -> ApiFuture<Message>;
+
+    /// Ends a poll the bot posted, before its time.
+    fn end_poll(&self, channel: Id<ChannelMarker>, message: Id<MessageMarker>) -> ApiFuture<Message>;
+
+    /// The first 100 people who picked an answer.
+    fn poll_voters(&self, channel: Id<ChannelMarker>, message: Id<MessageMarker>, answer: u8) -> ApiFuture<Vec<User>>;
+
     /// Any request, for the DevTools console. The token is added without
     /// ever being shown; an error status is an answer, not an [`ApiError`].
     fn raw(&self, method: RawMethod, path: String, body: Option<String>) -> ApiFuture<RawResponse> {
@@ -703,6 +726,61 @@ impl Api for HttpApi {
         })
     }
 
+    fn pins(&self, channel: Id<ChannelMarker>, before: Option<i64>) -> ApiFuture<PinsListing> {
+        let client = self.0.clone();
+        Box::pin(async move {
+            let mut request = client.pins(channel).limit(50);
+            if let Some(before) = before {
+                request = request.before(Timestamp::from_secs(before).map_err(|error| ApiError::Rejected(error.to_string()))?);
+            }
+            request.await.map_err(api_error)?.model().await.map_err(model_error)
+        })
+    }
+
+    fn set_nickname(&self, guild: Id<GuildMarker>, user: Id<UserMarker>, own: bool, nick: Option<String>) -> ApiFuture<()> {
+        let client = self.0.clone();
+        Box::pin(async move {
+            if own {
+                client.update_current_member(guild).nick(nick.as_deref()).await.map_err(api_error)?;
+            } else {
+                client.update_guild_member(guild, user).nick(nick.as_deref()).await.map_err(api_error)?;
+            }
+            Ok(())
+        })
+    }
+
+    fn delete_messages(&self, channel: Id<ChannelMarker>, messages: Vec<Id<MessageMarker>>) -> ApiFuture<()> {
+        let client = self.0.clone();
+        Box::pin(async move {
+            client.delete_messages(channel, &messages).await.map_err(api_error)?;
+            Ok(())
+        })
+    }
+
+    fn create_poll(&self, channel: Id<ChannelMarker>, poll: PollDraft) -> ApiFuture<Message> {
+        let client = self.0.clone();
+        Box::pin(async move {
+            let request = RequestBuilder::raw(twilight_http::request::Method::Post, format!("channels/{channel}/messages"))
+                .body(poll.body().into_bytes())
+                .build()
+                .map_err(|error| ApiError::Rejected(error_chain(&error)))?;
+            client.request::<Message>(request).await.map_err(api_error)?.model().await.map_err(model_error)
+        })
+    }
+
+    fn end_poll(&self, channel: Id<ChannelMarker>, message: Id<MessageMarker>) -> ApiFuture<Message> {
+        let client = self.0.clone();
+        Box::pin(async move { client.end_poll(channel, message).await.map_err(api_error)?.model().await.map_err(model_error) })
+    }
+
+    fn poll_voters(&self, channel: Id<ChannelMarker>, message: Id<MessageMarker>, answer: u8) -> ApiFuture<Vec<User>> {
+        let client = self.0.clone();
+        Box::pin(async move {
+            let response = client.get_answer_voters(channel, message, answer).limit(100).await.map_err(api_error)?;
+            Ok(response.model().await.map_err(model_error)?.users)
+        })
+    }
+
     fn remove_role(&self, guild: Id<GuildMarker>, user: Id<UserMarker>, role: Id<RoleMarker>) -> ApiFuture<()> {
         let client = self.0.clone();
         Box::pin(async move {
@@ -929,6 +1007,41 @@ impl Api for RecordingApi {
     fn pin(&self, channel: Id<ChannelMarker>, message: Id<MessageMarker>, pin: bool) -> ApiFuture<()> {
         let call = self.0.pin(channel, message, pin);
         record(ApiSource::App, if pin { "PUT" } else { "DELETE" }, format!("channels/{channel}/pins/{message}"), None, call, |()| (Some(204), None))
+    }
+
+    fn pins(&self, channel: Id<ChannelMarker>, before: Option<i64>) -> ApiFuture<PinsListing> {
+        let call = self.0.pins(channel, before);
+        let query = before.map(|before| format!("&before={before}")).unwrap_or_default();
+        record(ApiSource::App, "GET", format!("channels/{channel}/messages/pins?limit=50{query}"), None, call, json_answer)
+    }
+
+    fn set_nickname(&self, guild: Id<GuildMarker>, user: Id<UserMarker>, own: bool, nick: Option<String>) -> ApiFuture<()> {
+        let body = serde_json::json!({ "nick": nick }).to_string();
+        let path = if own { format!("guilds/{guild}/members/@me") } else { format!("guilds/{guild}/members/{user}") };
+        let call = self.0.set_nickname(guild, user, own, nick);
+        record(ApiSource::App, "PATCH", path, Some(&body), call, |()| (Some(200), None))
+    }
+
+    fn delete_messages(&self, channel: Id<ChannelMarker>, messages: Vec<Id<MessageMarker>>) -> ApiFuture<()> {
+        let body = serde_json::json!({ "messages": messages }).to_string();
+        let call = self.0.delete_messages(channel, messages);
+        record(ApiSource::App, "POST", format!("channels/{channel}/messages/bulk-delete"), Some(&body), call, |()| (Some(204), None))
+    }
+
+    fn create_poll(&self, channel: Id<ChannelMarker>, poll: PollDraft) -> ApiFuture<Message> {
+        let body = poll.body();
+        let call = self.0.create_poll(channel, poll);
+        record(ApiSource::App, "POST", format!("channels/{channel}/messages"), Some(&body), call, json_answer)
+    }
+
+    fn end_poll(&self, channel: Id<ChannelMarker>, message: Id<MessageMarker>) -> ApiFuture<Message> {
+        let call = self.0.end_poll(channel, message);
+        record(ApiSource::App, "POST", format!("channels/{channel}/polls/{message}/expire"), None, call, json_answer)
+    }
+
+    fn poll_voters(&self, channel: Id<ChannelMarker>, message: Id<MessageMarker>, answer: u8) -> ApiFuture<Vec<User>> {
+        let call = self.0.poll_voters(channel, message, answer);
+        record(ApiSource::App, "GET", format!("channels/{channel}/polls/{message}/answers/{answer}?limit=100"), None, call, json_answer)
     }
 
     fn bot_bio(&self, bot: Id<UserMarker>) -> ApiFuture<Option<String>> {
