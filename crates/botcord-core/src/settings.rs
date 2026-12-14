@@ -19,6 +19,10 @@ pub struct Settings {
     pub skin_tone: u8,
     /// Hides the profile panel beside DMs; it shows unless turned off.
     pub hide_dm_profile: bool,
+    /// How wide the channel and DM list is, if it was resized.
+    pub sidebar_width: Option<u32>,
+    /// How wide the thread and forum post panel is, if it was resized.
+    pub side_panel_width: Option<u32>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -73,7 +77,8 @@ mod tests {
         let path = dir.join("settings.toml");
         assert_eq!(Settings::load_from(&path).unwrap(), Settings::default());
 
-        let settings = Settings { developer_mode: true, hide_dm_profile: true, trusted_domains: vec!["example.com".into()], recent_emoji: vec!["👍".into()], skin_tone: 2 };
+        let settings = Settings { developer_mode: true, hide_dm_profile: true, trusted_domains: vec!["example.com".into()], recent_emoji: vec!["👍".into()], skin_tone: 2,
+            sidebar_width: Some(300), side_panel_width: Some(520) };
         settings.save_to(&path).unwrap();
         assert_eq!(Settings::load_from(&path).unwrap(), settings);
 

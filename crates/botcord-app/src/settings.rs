@@ -1,13 +1,35 @@
 //! The app's settings while it runs. Changes are saved straight away.
 
 use botcord_core::{session, settings::Settings};
-use gpui_kit::{App, Global};
+use gpui_kit::{App, Global, Pixels, px};
 
 /// Development builds always record for DevTools.
 pub const DEV_BUILD: bool = cfg!(debug_assertions);
 
 /// How many recent emoji are kept.
 const RECENT_EMOJI: usize = 36;
+
+/// The columns that can be resized by dragging their edge.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Column {
+    Sidebar,
+    SidePanel,
+}
+
+struct Range {
+    default: f32,
+    min: f32,
+    max: f32,
+}
+
+impl Range {
+    fn clamp(&self, width: f32) -> f32 {
+        width.clamp(self.min, self.max)
+    }
+}
+
+const SIDEBAR: Range = Range { default: 244., min: 200., max: 420. };
+const SIDE_PANEL: Range = Range { default: 440., min: 340., max: 900. };
 
 pub struct AppSettings {
     saved: Settings,
@@ -80,6 +102,28 @@ impl AppSettings {
         cx.global_mut::<Self>().saved.hide_dm_profile = !show;
         Self::save(cx);
         cx.refresh_windows();
+    }
+
+    /// How wide the channel and DM list is.
+    pub fn sidebar_width(cx: &App) -> Pixels {
+        px(cx.global::<Self>().saved.sidebar_width.map_or(SIDEBAR.default, |width| SIDEBAR.clamp(width as f32)))
+    }
+
+    /// How wide the thread and forum post panel is.
+    pub fn side_panel_width(cx: &App) -> Pixels {
+        px(cx.global::<Self>().saved.side_panel_width.map_or(SIDE_PANEL.default, |width| SIDE_PANEL.clamp(width as f32)))
+    }
+
+    /// Resizes a column; `save` once the drag ends rather than on every move.
+    pub fn set_width(column: Column, width: f32, save: bool, cx: &mut App) {
+        let saved = &mut cx.global_mut::<Self>().saved;
+        match column {
+            Column::Sidebar => saved.sidebar_width = Some(SIDEBAR.clamp(width).round() as u32),
+            Column::SidePanel => saved.side_panel_width = Some(SIDE_PANEL.clamp(width).round() as u32),
+        }
+        if save {
+            Self::save(cx);
+        }
     }
 
     fn save(cx: &App) {

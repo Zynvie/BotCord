@@ -19,6 +19,7 @@ use super::{
 };
 use crate::{
     session::{SessionModel, Status},
+    settings::AppSettings,
     theme::ActiveColors,
 };
 
@@ -75,8 +76,9 @@ impl RenderOnce for ChannelSidebar {
                 if is_collapsed && !is_selected && !unread.0 && unread.1 == 0 {
                     continue;
                 }
-                // Under it, its active threads the bot is in, and the one open, like Discord.
-                let threads: Vec<Thread> = match (channel.has_threads(), model.cache(), model.selected_guild) {
+                // Under it, its active threads or forum posts the bot is in,
+                // and the one open, like Discord.
+                let threads: Vec<Thread> = match (channel.has_threads() || threads::is_forum(channel.kind), model.cache(), model.selected_guild) {
                     (true, Some(cache), Some(guild)) => threads::active_threads(cache, guild, channel.id)
                         .into_iter()
                         .filter(|thread| model.joined_threads.contains(&thread.id) || model.open_thread == Some(thread.id))
@@ -97,7 +99,7 @@ impl RenderOnce for ChannelSidebar {
         }
 
         div()
-            .w(px(244.))
+            .w(AppSettings::sidebar_width(cx))
             .h_full()
             .flex()
             .flex_col()
@@ -154,7 +156,7 @@ fn dm_sidebar(session: Entity<SessionModel>, cx: &App) -> impl IntoElement + use
         div().px_2().pt_1().text_size(px(13.)).text_color(c.text_muted).child("No DMs yet. Start one, or wait for someone to message the bot.")
     });
     div()
-        .w(px(244.))
+        .w(AppSettings::sidebar_width(cx))
         .h_full()
         .flex()
         .flex_col()

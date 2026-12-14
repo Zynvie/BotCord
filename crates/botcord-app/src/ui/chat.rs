@@ -1731,7 +1731,7 @@ impl Render for ChatView {
 
         div()
             .when(self.pane == Pane::Main, |this| this.flex_1())
-            .when(self.pane == Pane::Side, |this| this.w(SIDE_WIDTH).flex_none().border_l_1())
+            .when(self.pane == Pane::Side, |this| this.w(AppSettings::side_panel_width(cx)).flex_none().border_l_1())
             .min_w_0()
             .h_full()
             .relative()
@@ -1947,9 +1947,6 @@ impl ChatView {
             )
     }
 }
-
-/// How wide the thread beside the chat is.
-const SIDE_WIDTH: Pixels = px(440.);
 
 /// An icon button in a chat header, lit while what it shows is open.
 fn header_button(id: &'static str, icon: IconName, active: bool, cx: &App) -> Stateful<Div> {
