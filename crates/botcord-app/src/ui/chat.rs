@@ -1354,7 +1354,7 @@ impl MessagesView {
             now: messages::now_micros(),
             tz: self.tz.clone(),
             content_intent: self.content_intent,
-            profile: self.guild.map(|guild| (self.profile.clone(), guild)),
+            profile: Some((self.profile.clone(), self.guild)),
             session: self.session.clone(),
             guild: self.guild,
             view: cx.weak_entity(),
@@ -1735,7 +1735,8 @@ pub(super) struct RowContext {
     /// Whether the bot can read what messages say.
     content_intent: bool,
     /// Where clicking an author opens their profile.
-    profile: Option<(Entity<ProfilePopout>, Id<GuildMarker>)>,
+    /// With the server it's in, `None` in a DM.
+    profile: Option<(Entity<ProfilePopout>, Option<Id<GuildMarker>>)>,
     /// For names in mentions, and opening mentioned channels.
     session: Entity<SessionModel>,
     guild: Option<Id<GuildMarker>>,

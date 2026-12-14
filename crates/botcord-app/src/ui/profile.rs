@@ -61,7 +61,8 @@ enum DmState {
 }
 
 struct Opened {
-    guild: Id<GuildMarker>,
+    /// `None` when opened from a DM.
+    guild: Option<Id<GuildMarker>>,
     user: Id<UserMarker>,
     at: Point<Pixels>,
     side: Side,
@@ -91,7 +92,7 @@ pub struct ProfilePopout {
     focus: FocusHandle,
     /// Accounts and memberships fetched this session, for banners and for
     /// people the cache doesn't have.
-    fetched: HashMap<(Id<GuildMarker>, Id<UserMarker>), Fetch>,
+    fetched: HashMap<(Option<Id<GuildMarker>>, Id<UserMarker>), Fetch>,
     tz: TimeZone,
     /// Redraws every second while open, for activity timers.
     ticker: Option<Task<()>>,
@@ -121,7 +122,7 @@ impl ProfilePopout {
                 cx.notify();
             }),
             cx.subscribe(&session, |this, _, MembersChanged(guild), cx| {
-                if this.opened.as_ref().is_some_and(|opened| opened.guild == *guild) {
+                if this.opened.as_ref().is_some_and(|opened| opened.guild == Some(*guild)) {
                     cx.notify();
                 }
             }),
@@ -159,7 +160,7 @@ impl ProfilePopout {
     /// Shows `user`'s card next to `at`.
     pub fn open(
         &mut self,
-        guild: Id<GuildMarker>,
+        guild: Option<Id<GuildMarker>>,
         user: Id<UserMarker>,
         at: Point<Pixels>,
         side: Side,
@@ -237,18 +238,19 @@ impl ProfilePopout {
 
     /// Gets their account (the gateway leaves out banners) and, if the
     /// cache doesn't have it, their membership.
-    fn fetch(&mut self, guild: Id<GuildMarker>, user: Id<UserMarker>, window: &mut Window, cx: &mut Context<Self>) {
+    fn fetch(&mut self, guild: Option<Id<GuildMarker>>, user: Id<UserMarker>, window: &mut Window, cx: &mut Context<Self>) {
         let key = (guild, user);
         if matches!(self.fetched.get(&key), Some(Fetch::Loading | Fetch::Done(_))) {
             return;
         }
         let model = self.session.read(cx);
         let Some(api) = model.api() else { return };
-        let cached = model.cache().is_some_and(|cache| cache.member(guild, user).is_some());
+        // Out of a server there's no membership to get.
+        let need_member = guild.filter(|guild| !model.cache().is_some_and(|cache| cache.member(*guild, user).is_some()));
         self.fetched.insert(key, Fetch::Loading);
         let account = session::runtime().spawn(api.user(user));
         let bio_api = api.clone();
-        let member = (!cached).then(|| session::runtime().spawn(api.member(guild, user)));
+        let member = need_member.map(|guild| session::runtime().spawn(api.member(guild, user)));
         cx.spawn_in(window, async move |this, cx| {
             let account = account.await.map_err(|error| ApiError::Network(error.to_string())).and_then(|r| r);
             let member = match member {
@@ -340,7 +342,7 @@ impl ProfilePopout {
         if opened.changing_role.is_some() {
             return;
         }
-        let (guild, user) = (opened.guild, opened.user);
+        let (Some(guild), user) = (opened.guild, opened.user) else { return };
         opened.changing_role = Some(role);
         opened.role_error = None;
         cx.notify();
@@ -604,7 +606,7 @@ impl ProfilePopout {
             // Discord keeps this for the full profile; BotCord has no full
             // profile, so it stays on the card.
             .child(div().mt(px(14.)).child(self.render_dates(profile, cx)))
-            .child(self.render_roles(profile, opened, cx))
+            .children(profile.guild.is_some().then(|| self.render_roles(profile, opened, cx)))
             .child(self.render_dm(opened, window, cx))
     }
 
@@ -701,8 +703,9 @@ impl ProfilePopout {
     fn render_dates(&self, profile: &Profile, cx: &App) -> impl IntoElement {
         let c = cx.colors();
         let created = messages::format_date(profile.created, &self.tz);
-        let joined = profile.joined.map(|joined| messages::format_date(joined, &self.tz));
-        let guild = &profile.guild;
+        // When they joined the server it was opened from; none from a DM.
+        let joined = profile.guild.as_ref().zip(profile.joined).map(|(guild, joined)| (guild, messages::format_date(joined, &self.tz)));
+        let server_icon = |guild: &guilds::GuildSummary| {
         let initials: SharedString = guilds::initials(&guild.name).into();
         let server_icon = match guild.icon_url.clone() {
             Some(url) => img(url)
@@ -716,7 +719,8 @@ impl ProfilePopout {
                 .into_any_element(),
             None => initials_tile(initials).into_any_element(),
         };
-        let server_icon = div().size(px(18.)).flex_none().child(server_icon);
+        div().size(px(18.)).flex_none().child(server_icon)
+        };
 
         let date = |icon: AnyElement, text: String| {
             div().flex().items_center().gap(px(6.)).child(icon).child(text)
@@ -732,9 +736,9 @@ impl ProfilePopout {
                     .gap(px(10.))
                     .text_size(px(13.))
                     .child(date(svg().path(LOGO).size(px(18.)).text_color(c.text).into_any_element(), created))
-                    .when_some(joined, |this, joined| {
+                    .when_some(joined, |this, (guild, joined)| {
                         this.child(div().size(px(4.)).rounded_full().bg(c.text_muted.opacity(0.6)))
-                            .child(date(server_icon.into_any_element(), joined))
+                            .child(date(server_icon(guild).into_any_element(), joined))
                     }),
             )
     }

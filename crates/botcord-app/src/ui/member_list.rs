@@ -232,7 +232,7 @@ fn member_row(
                         // Opens to the left of the list, level with the row.
                         let at = point(window.viewport_size().width - px(252.), event.position().y - px(20.));
                         profile.update(cx, |profile, cx| {
-                            profile.open(guild, user, at, profile::Side::Left, window, cx)
+                            profile.open(Some(guild), user, at, profile::Side::Left, window, cx)
                         });
                     })
                 })

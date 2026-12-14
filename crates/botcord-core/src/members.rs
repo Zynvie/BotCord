@@ -349,7 +349,8 @@ pub struct Profile {
     /// When they made their account and joined the server, in microseconds.
     pub created: i64,
     pub joined: Option<i64>,
-    pub guild: GuildSummary,
+    /// The server it was opened from; `None` from a DM.
+    pub guild: Option<GuildSummary>,
     pub banner_url: Option<String>,
     /// The color shown when there's no banner, as 0xRRGGBB.
     pub accent_color: Option<u32>,
@@ -382,13 +383,13 @@ struct MemberInfo {
 /// `viewer` is the bot, to work out which roles it could hand out.
 pub fn profile(
     cache: &Cache,
-    guild: Id<GuildMarker>,
+    guild: Option<Id<GuildMarker>>,
     user: Id<UserMarker>,
     viewer: Id<UserMarker>,
     presences: bool,
     fetched: Option<&Fetched>,
 ) -> Option<Profile> {
-    let member = match cache.member(guild, user) {
+    let member = match guild.and_then(|guild| cache.member(guild, user)) {
         Some(member) => Some(MemberInfo {
             nick: member.nick().map(str::to_owned),
             avatar: member.avatar(),
@@ -404,7 +405,10 @@ pub fn profile(
     };
     let cached_user = cache.user(user).map(|user| user.clone());
     let account = cached_user.as_ref().or(fetched.map(|fetched| &fetched.user))?;
-    let summary = guilds::guild(cache, guild)?;
+    let summary = match guild {
+        Some(guild) => Some(guilds::guild(cache, guild)?),
+        None => None,
+    };
     let member_roles = member.as_ref().map_or(&[][..], |member| &member.roles[..]);
     let name = member
         .as_ref()
@@ -417,13 +421,18 @@ pub fn profile(
     } else {
         format!("{}#{:04}", account.name, account.discriminator)
     };
-    let avatar_url = match member.as_ref().and_then(|member| member.avatar) {
-        Some(hash) => member_avatar_url(guild, user, hash, 256),
+    let avatar_url = match guild.zip(member.as_ref().and_then(|member| member.avatar)) {
+        Some((guild, hash)) => member_avatar_url(guild, user, hash, 256),
         None => avatar_url(user, account.avatar, 256),
     };
 
     let (presence, custom_status, activities) = if presences {
-        match cache.presence(guild, user) {
+        // Out of a server, their status in any server that says.
+        let found = match guild {
+            Some(guild) => cache.presence(guild, user),
+            None => cache.iter().guilds().find_map(|cached| cache.presence(cached.id(), user)),
+        };
+        match found {
             Some(presence) => (
                 Some(Presence::from_status(presence.status())),
                 custom_status(presence.activities()),
@@ -435,23 +444,22 @@ pub fn profile(
         (None, None, Vec::new())
     };
 
-    let mut all_roles: Vec<_> = cache
-        .guild_roles(guild)
+    let mut all_roles: Vec<_> = guild
+        .and_then(|guild| cache.guild_roles(guild))
         .map(|ids| ids.iter().filter_map(|id| cache.role(*id)).map(|role| role.resource().clone()).collect())
         .unwrap_or_default();
     all_roles.sort_by_key(|role| (Reverse(role.position), role.id));
 
-    let owner = cache.guild(guild).is_some_and(|guild| guild.owner_id() == viewer);
-    let can_manage = cache
-        .permissions()
-        .root(viewer, guild)
-        .is_ok_and(|permissions| permissions.contains(Permissions::MANAGE_ROLES));
+    let owner = guild.and_then(|guild| cache.guild(guild)).is_some_and(|guild| guild.owner_id() == viewer);
+    let can_manage = guild.is_some_and(|guild| {
+        cache.permissions().root(viewer, guild).is_ok_and(|permissions| permissions.contains(Permissions::MANAGE_ROLES))
+    });
     // Bots can only hand out and take away roles below their own highest one.
-    let highest = cache.member(guild, viewer).map_or(0, |me| {
+    let highest = guild.and_then(|guild| cache.member(guild, viewer)).map_or(0, |me| {
         all_roles.iter().filter(|role| me.roles().contains(&role.id)).map(|role| role.position).max().unwrap_or(0)
     });
     let manageable = |role: &twilight_model::guild::Role| {
-        can_manage && role.id.cast() != guild && !role.managed && (owner || role.position < highest)
+        can_manage && Some(role.id.cast()) != guild && !role.managed && (owner || role.position < highest)
     };
     let chip = |role: &twilight_model::guild::Role| RoleChip {
         id: role.id,
@@ -465,10 +473,10 @@ pub fn profile(
         .iter()
         .guilds()
         .map(|cached| cached.id())
-        .filter(|id| *id == guild || cache.member(*id, user).is_some())
+        .filter(|id| Some(*id) == guild || cache.member(*id, user).is_some())
         .filter_map(|id| guilds::guild(cache, id))
         .collect();
-    mutual.sort_by_key(|summary| (summary.id != guild, summary.name.to_lowercase()));
+    mutual.sort_by_key(|summary| (Some(summary.id) != guild, summary.name.to_lowercase()));
 
     // Roles only go to people in the server.
     let assignable = if member.is_some() {
