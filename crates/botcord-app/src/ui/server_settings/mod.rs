@@ -5,6 +5,7 @@
 mod audit_log;
 mod bans;
 mod channel;
+mod expressions;
 mod overview;
 mod people;
 mod roles;
@@ -50,6 +51,8 @@ pub enum Section {
     Members,
     Invites,
     Widget,
+    Emoji,
+    Stickers,
 }
 
 impl Section {
@@ -65,6 +68,8 @@ impl Section {
             Self::Members => "Members",
             Self::Invites => "Invites",
             Self::Widget => "Widget",
+            Self::Emoji => "Emoji",
+            Self::Stickers => "Stickers",
         }
     }
 
@@ -80,6 +85,8 @@ impl Section {
             Self::Members => IconName::Users,
             Self::Invites => IconName::Mail,
             Self::Widget => IconName::LayoutDashboard,
+            Self::Emoji => IconName::FaceSlightlySmiling,
+            Self::Stickers => IconName::Sticker,
         }
     }
 
@@ -94,6 +101,7 @@ impl Section {
             Self::ChannelPermissions => Permissions::MANAGE_ROLES,
             Self::Members => Permissions::empty(),
             Self::Invites | Self::Widget => Permissions::MANAGE_GUILD,
+            Self::Emoji | Self::Stickers => Permissions::CREATE_GUILD_EXPRESSIONS,
         }
     }
 
@@ -107,13 +115,14 @@ impl Section {
             Self::ChannelPermissions => "Manage Permissions",
             Self::Members => "",
             Self::Invites | Self::Widget => "Manage Server",
+            Self::Emoji | Self::Stickers => "Create Expressions",
         }
     }
 }
 
 /// The groups of the nav, as Discord groups them.
 const GROUPS: &[(Option<&str>, &[Section])] = &[
-    (None, &[Section::Overview, Section::Roles, Section::Widget]),
+    (None, &[Section::Overview, Section::Roles, Section::Emoji, Section::Stickers, Section::Widget]),
     (Some("Moderation"), &[Section::AuditLog, Section::Bans]),
     (Some("People"), &[Section::Members, Section::Invites]),
 ];
@@ -172,6 +181,7 @@ pub struct ServerSettings {
     bans: bans::BansPage,
     channel_page: channel::ChannelPage,
     people: people::PeoplePage,
+    expressions: expressions::ExpressionsPage,
     /// The server's invites, None until they come in.
     server_invites: Option<Vec<botcord_core::channel_settings::Invite>>,
     /// Where each dropdown was drawn, so its menu opens under it.
@@ -204,6 +214,7 @@ impl ServerSettings {
             bans: bans::BansPage::new(window, cx),
             channel_page: channel::ChannelPage::new(window, cx),
             people: people::PeoplePage::new(window, cx),
+            expressions: expressions::ExpressionsPage::new(window, cx),
             server_invites: None,
             channel: None,
             session,
@@ -281,6 +292,7 @@ impl ServerSettings {
                 }
                 Section::ChannelInvites => self.load_invites(window, cx),
                 Section::Members => {}
+                Section::Emoji | Section::Stickers => self.expressions.clear(),
                 Section::Invites => self.load_server_invites(window, cx),
                 Section::Widget => self.load_widget(window, cx),
             }
@@ -307,7 +319,7 @@ impl ServerSettings {
         match self.section {
             Section::Overview => self.overview.dirty(guild, &self.session, cx),
             Section::Roles => self.roles.dirty(guild, &self.session, cx),
-            Section::AuditLog | Section::Bans | Section::ChannelInvites | Section::Members | Section::Invites => false,
+            Section::AuditLog | Section::Bans | Section::ChannelInvites | Section::Members | Section::Invites | Section::Emoji | Section::Stickers => false,
             Section::Widget => self.people.widget_dirty(),
             Section::ChannelOverview => self.channel.is_some_and(|channel| self.channel_page.overview_dirty(channel, &self.session, cx)),
             Section::ChannelPermissions => self.channel.is_some_and(|channel| self.channel_page.permissions_dirty(channel, &self.session, cx)),
@@ -343,7 +355,7 @@ impl ServerSettings {
                     this.roles.saved(&role);
                 }, window, cx);
             }
-            Section::AuditLog | Section::Bans | Section::ChannelInvites | Section::Members | Section::Invites => {}
+            Section::AuditLog | Section::Bans | Section::ChannelInvites | Section::Members | Section::Invites | Section::Emoji | Section::Stickers => {}
             Section::Widget => self.save_widget(window, cx),
             Section::ChannelOverview | Section::ChannelPermissions => {
                 let Some(channel) = self.channel else { return };
@@ -366,7 +378,7 @@ impl ServerSettings {
         match self.section {
             Section::Overview => self.overview.load(guild, &self.session, window, cx),
             Section::Roles => self.roles.reset(guild, &self.session, window, cx),
-            Section::AuditLog | Section::Bans | Section::ChannelInvites | Section::Members | Section::Invites => {}
+            Section::AuditLog | Section::Bans | Section::ChannelInvites | Section::Members | Section::Invites | Section::Emoji | Section::Stickers => {}
             Section::Widget => self.reset_widget(),
             Section::ChannelOverview | Section::ChannelPermissions => {
                 if let Some(channel) = self.channel {
@@ -478,7 +490,7 @@ impl ServerSettings {
 }
 
 /// An error as the pages show it.
-fn describe(error: &ApiError) -> String {
+pub(super) fn describe(error: &ApiError) -> String {
     match error {
         ApiError::Forbidden => "Discord says the bot doesn't have permission to do that.".into(),
         other => other.to_string(),
@@ -623,6 +635,8 @@ impl ServerSettings {
             Section::Members => self.render_members(guild, cx).into_any_element(),
             Section::Invites => self.render_server_invites(guild, allowed, cx).into_any_element(),
             Section::Widget => self.render_widget(guild, allowed, cx).into_any_element(),
+            Section::Emoji => self.render_emoji(guild, allowed, cx).into_any_element(),
+            Section::Stickers => self.render_stickers(guild, allowed, cx).into_any_element(),
         };
         let notice = (!allowed).then(|| {
             div()

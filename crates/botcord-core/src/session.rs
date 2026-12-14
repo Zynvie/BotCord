@@ -424,6 +424,13 @@ pub trait Api: Send + Sync + 'static {
     /// The first 100 people who picked an answer.
     fn poll_voters(&self, channel: Id<ChannelMarker>, message: Id<MessageMarker>, answer: u8) -> ApiFuture<Vec<User>>;
 
+    /// Uploads a sticker to a server: a PNG, APNG or GIF up to 512 KB.
+    /// Sent as a form, so it can't go through [`Api::request`].
+    fn create_sticker(&self, guild: Id<GuildMarker>, name: String, description: String, tags: String, file: Vec<u8>) -> ApiFuture<()> {
+        let _ = (guild, name, description, tags, file);
+        Box::pin(async { Err(ApiError::Rejected("This session can't upload stickers.".into())) })
+    }
+
     /// A request the app makes itself, for server settings: the JSON body
     /// goes as is, and `reason` shows in the audit log. An error status is
     /// an answer here too; [`crate::server_settings`] reads it.
@@ -821,6 +828,14 @@ impl Api for HttpApi {
         self.request(method, path, body, None)
     }
 
+    fn create_sticker(&self, guild: Id<GuildMarker>, name: String, description: String, tags: String, file: Vec<u8>) -> ApiFuture<()> {
+        let client = self.0.clone();
+        Box::pin(async move {
+            client.create_guild_sticker(guild, &name, &description, &tags, &file).await.map_err(api_error)?;
+            Ok(())
+        })
+    }
+
     fn request(&self, method: RawMethod, path: String, body: Option<String>, reason: Option<String>) -> ApiFuture<RawResponse> {
         let client = self.0.clone();
         Box::pin(async move {
@@ -1063,6 +1078,12 @@ impl Api for RecordingApi {
         let body = serde_json::json!({ "messages": messages }).to_string();
         let call = self.0.delete_messages(channel, messages);
         record(ApiSource::App, "POST", format!("channels/{channel}/messages/bulk-delete"), Some(&body), call, |()| (Some(204), None))
+    }
+
+    fn create_sticker(&self, guild: Id<GuildMarker>, name: String, description: String, tags: String, file: Vec<u8>) -> ApiFuture<()> {
+        let body = serde_json::json!({"name": name, "description": description, "tags": tags, "file": format!("<{} bytes>", file.len())}).to_string();
+        let call = self.0.create_sticker(guild, name, description, tags, file);
+        record(ApiSource::App, "POST", format!("guilds/{guild}/stickers"), Some(&body), call, |()| (Some(201), None))
     }
 
     fn create_poll(&self, channel: Id<ChannelMarker>, poll: PollDraft) -> ApiFuture<Message> {
@@ -1354,6 +1375,21 @@ async fn run_shard(
     result
 }
 
+/// `twilight_gateway::parse`, plus the events it skips because twilight
+/// 0.18 has no name for them (sticker updates).
+pub fn parse_event(json: String) -> Result<Option<Event>, twilight_gateway::error::ReceiveMessageError> {
+    let stickers = json.contains("\"GUILD_STICKERS_UPDATE\"").then(|| json.clone());
+    match twilight_gateway::parse(json, EventTypeFlags::all())? {
+        Some(event) => Ok(Some(event.into())),
+        None => Ok(stickers.and_then(|json| {
+            let value: serde_json::Value = serde_json::from_str(&json).ok()?;
+            (value.get("t")?.as_str()? == "GUILD_STICKERS_UPDATE").then_some(())?;
+            let update = serde_json::from_value(value.get("d")?.clone()).ok()?;
+            Some(Event::GuildStickersUpdate(update))
+        })),
+    }
+}
+
 async fn next_events(
     shard: &mut Shard,
     cache: &Cache,
@@ -1370,8 +1406,8 @@ async fn next_events(
                 if recorder().is_enabled() {
                     recorder().received(&json, shard.latency().recent().first().copied());
                 }
-                match twilight_gateway::parse(json, EventTypeFlags::all()) {
-                    Ok(Some(event)) => event.into(),
+                match parse_event(json) {
+                    Ok(Some(event)) => event,
                     Ok(None) => continue,
                     Err(error) => {
                         tracing::warn!(%error, "could not read a gateway event");
@@ -1415,6 +1451,13 @@ fn fatal_close(code: u16, reason: &str) -> Option<LoginError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reads_sticker_updates() {
+        let json = r#"{"op":0,"s":1,"t":"GUILD_STICKERS_UPDATE","d":{"guild_id":"1","stickers":[{"id":"2","name":"wave","description":"","tags":"wave","type":2,"format_type":1,"available":true,"guild_id":"1"}]}}"#;
+        let Ok(Some(Event::GuildStickersUpdate(update))) = parse_event(json.to_owned()) else { panic!("not parsed") };
+        assert_eq!(update.stickers[0].name, "wave");
+    }
 
     #[test]
     fn names_and_limits_uploads() {
