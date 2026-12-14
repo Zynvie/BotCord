@@ -12,6 +12,8 @@ use botcord_core::{
     session::{self, BotUser, Cache, EventReceiver, LoginError, Session, SessionEvent},
 };
 use gpui_kit::*;
+
+use crate::messages::MessageStore;
 use twilight_model::{
     gateway::event::Event,
     id::{
@@ -40,6 +42,8 @@ pub struct SessionModel {
     /// The last channel opened in each server.
     pub selected_channels: HashMap<Id<GuildMarker>, Id<ChannelMarker>>,
     pub collapsed_categories: HashSet<Id<ChannelMarker>>,
+    /// Messages of the channels opened in this session.
+    pub messages: Entity<MessageStore>,
 }
 
 impl SessionModel {
@@ -54,6 +58,7 @@ impl SessionModel {
             selected_guild: None,
             selected_channels: HashMap::new(),
             collapsed_categories: HashSet::new(),
+            messages: cx.new(|_| MessageStore::default()),
         };
 
         if let Some(source) = source {
@@ -146,7 +151,7 @@ impl SessionModel {
             Status::Ready(user) => Some(user.id),
             _ => None,
         };
-        self.stop();
+        self.stop(cx);
         self.status = Status::LoggedOut { error: None };
         cx.notify();
         if let Some(id) = id {
@@ -196,6 +201,8 @@ impl SessionModel {
     }
 
     fn start(&mut self, session: Session, mut events: EventReceiver, cx: &mut Context<Self>) {
+        let api = session.api().clone();
+        self.messages.update(cx, |messages, _| messages.reset(Some(api)));
         self.session = Some(session);
         self.guild_order.clear();
         self.status = Status::Connecting;
@@ -209,7 +216,8 @@ impl SessionModel {
         cx.notify();
     }
 
-    fn stop(&mut self) {
+    fn stop(&mut self, cx: &mut Context<Self>) {
+        self.messages.update(cx, |messages, _| messages.reset(None));
         self.session = None;
         self.events = None;
         self.guild_order.clear();
@@ -252,6 +260,14 @@ impl SessionModel {
                     self.selected_guild = self.guild_order.first().copied();
                 }
             }
+            Event::MessageCreate(_)
+            | Event::MessageUpdate(_)
+            | Event::MessageDelete(_)
+            | Event::MessageDeleteBulk(_) => {
+                // Only the chat shows messages, and it listens to the store.
+                self.messages.update(cx, |messages, cx| messages.handle(&event, cx));
+                return;
+            }
             Event::GatewayHeartbeat | Event::GatewayHeartbeatAck | Event::GatewayHello(_) => return,
             _ => {}
         }
@@ -259,7 +275,7 @@ impl SessionModel {
     }
 
     fn fail(&mut self, error: LoginError, cx: &mut Context<Self>) {
-        self.stop();
+        self.stop(cx);
         self.status = Status::LoggedOut { error: Some(error.to_string().into()) };
         cx.notify();
     }

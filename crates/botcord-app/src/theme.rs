@@ -14,6 +14,8 @@ pub struct Colors {
     pub tooltip: Hsla,
     pub border: Hsla,
     pub hover: Hsla,
+    /// Behind a message under the mouse.
+    pub message_hover: Hsla,
     pub selected: Hsla,
     pub input: Hsla,
     pub text: Hsla,
@@ -21,6 +23,7 @@ pub struct Colors {
     pub accent: Hsla,
     pub link: Hsla,
     pub danger: Hsla,
+    pub success: Hsla,
 }
 
 impl Global for Colors {}
@@ -35,6 +38,7 @@ impl Colors {
             tooltip: rgb(0x0e0e10).into(),
             border: rgb(0x2a2a31).into(),
             hover: rgb(0x26262c).into(),
+            message_hover: rgb(0x232329).into(),
             selected: rgb(0x2c2c34).into(),
             input: rgb(0x26262c).into(),
             text: rgb(0xececf1).into(),
@@ -42,6 +46,7 @@ impl Colors {
             accent: rgb(0x6d74e8).into(),
             link: rgb(0x8f9bff).into(),
             danger: rgb(0xf2606a).into(),
+            success: rgb(0x43a25a).into(),
         }
     }
 }

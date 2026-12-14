@@ -27,14 +27,16 @@ pub const LEFT_COLUMN_BOTTOM_SPACE: Pixels = px(72.);
 pub struct AppShell {
     session: Entity<SessionModel>,
     login: Entity<login::LoginView>,
+    chat: Entity<chat::ChatView>,
 }
 
 impl AppShell {
     pub fn new(source: Option<SessionSource>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let session = cx.new(|cx| SessionModel::new(source, cx));
         let login = cx.new(|cx| login::LoginView::new(session.clone(), window, cx));
+        let chat = cx.new(|cx| chat::ChatView::new(session.clone(), cx));
         cx.observe(&session, |_, _, cx| cx.notify()).detach();
-        Self { session, login }
+        Self { session, login, chat }
     }
 }
 
@@ -45,7 +47,7 @@ impl Render for AppShell {
         // Normally done by GPUI Kit's Root, which this window doesn't use.
         window.set_rem_size(cx.theme().font_size);
         let body = match &self.session.read(cx).status {
-            Status::Ready(user) => main_layout(user.clone(), self.session.clone()).into_any_element(),
+            Status::Ready(user) => main_layout(user.clone(), self.session.clone(), self.chat.clone()).into_any_element(),
             Status::Connecting if !self.login_was_shown(cx) => login::ConnectingScreen.into_any_element(),
             _ => self.login.clone().into_any_element(),
         };
@@ -78,7 +80,7 @@ impl AppShell {
     }
 }
 
-fn main_layout(user: BotUser, session: Entity<SessionModel>) -> impl IntoElement {
+fn main_layout(user: BotUser, session: Entity<SessionModel>, chat: Entity<chat::ChatView>) -> impl IntoElement {
     div()
         .size_full()
         .flex()
@@ -92,7 +94,7 @@ fn main_layout(user: BotUser, session: Entity<SessionModel>) -> impl IntoElement
                 .child(channel_sidebar::ChannelSidebar { session: session.clone() })
                 .child(user_panel::UserPanel { user, session: session.clone() }),
         )
-        .child(chat::Chat { session })
+        .child(chat)
         .child(member_list::MemberList)
 }
 

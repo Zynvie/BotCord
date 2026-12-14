@@ -1,6 +1,7 @@
 //! The BotCord desktop app. `main.rs` just calls [`run`].
 
 mod assets;
+mod messages;
 mod session;
 mod theme;
 mod ui;

@@ -18,12 +18,13 @@ pub struct RichText {
     id: ElementId,
     text: String,
     links: Vec<(Range<usize>, SharedString)>,
+    spans: Vec<(Range<usize>, HighlightStyle)>,
     align: TextAlign,
 }
 
 impl RichText {
     pub fn new(id: impl Into<ElementId>) -> Self {
-        Self { id: id.into(), text: String::new(), links: Vec::new(), align: TextAlign::Left }
+        Self { id: id.into(), text: String::new(), links: Vec::new(), spans: Vec::new(), align: TextAlign::Left }
     }
 
     pub fn text(mut self, text: &str) -> Self {
@@ -35,6 +36,14 @@ impl RichText {
         let start = self.text.len();
         self.text.push_str(text);
         self.links.push((start..self.text.len(), url.into()));
+        self
+    }
+
+    /// Plain text in its own style, like a muted "(edited)".
+    pub fn span(mut self, text: &str, style: HighlightStyle) -> Self {
+        let start = self.text.len();
+        self.text.push_str(text);
+        self.spans.push((start..self.text.len(), style));
         self
     }
 
@@ -56,7 +65,7 @@ impl RenderOnce for RichText {
             _ => Vec::new(),
         };
 
-        let mut highlights = Vec::new();
+        let mut highlights = self.spans;
         for (ix, (range, _)) in self.links.iter().enumerate() {
             let hovered = hovered_link == Some(ix);
             let style = HighlightStyle {
@@ -86,6 +95,8 @@ impl RenderOnce for RichText {
             }
             highlights.push((start..range.end, piece(n)));
         }
+        // GPUI wants highlights in text order.
+        highlights.sort_by_key(|(range, _)| range.start);
         let text = StyledText::new(self.text).with_highlights(highlights);
         let layout = text.layout().clone();
         state.update(cx, |state, _| state.layout = Some(layout.clone()));

@@ -16,6 +16,7 @@ path = "src/main.rs"
 [dependencies]
 botcord-core.workspace = true
 gpui-kit.workspace = true
+jiff = "0.2"
 tracing.workspace = true
 tracing-subscriber.workspace = true
 twilight-cache-inmemory = { version = "0.18", features = ["permission-calculator"] }

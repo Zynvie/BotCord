@@ -791,6 +791,7 @@ version = "0.1.0"
 dependencies = [
  "botcord-core",
  "gpui-kit",
+ "jiff 0.2.46",
  "tracing",
  "tracing-subscriber",
  "twilight-cache-inmemory",

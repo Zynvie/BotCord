@@ -1,0 +1,272 @@
+//! Message history for the channels the person has opened: fetched from
+//! Discord when a channel opens or is scrolled to its top, and kept current
+//! with live gateway events.
+
+use std::{collections::HashMap, sync::Arc};
+
+use botcord_core::{
+    messages::ChatMessage,
+    session::{self, Api, ApiError},
+};
+use gpui_kit::*;
+use twilight_model::{
+    channel::Message,
+    gateway::event::Event,
+    id::{
+        Id,
+        marker::{ChannelMarker, MessageMarker},
+    },
+};
+
+/// How many messages one request asks for; Discord allows up to 100.
+const PAGE_SIZE: u16 = 50;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LoadStatus {
+    Loading,
+    Loaded,
+    Failed(SharedString),
+}
+
+/// What is known of one channel's messages.
+pub struct History {
+    /// Oldest first. Ids grow with time, so this is also sorted by id.
+    pub messages: Vec<ChatMessage>,
+    pub status: LoadStatus,
+    /// Whether the first message of the channel has been fetched.
+    pub reached_start: bool,
+    pub loading_older: bool,
+    /// Why the last attempt to fetch older messages failed.
+    pub older_error: Option<SharedString>,
+}
+
+impl History {
+    fn new() -> Self {
+        Self {
+            messages: Vec::new(),
+            status: LoadStatus::Loading,
+            reached_start: false,
+            loading_older: false,
+            older_error: None,
+        }
+    }
+
+    /// Adds or replaces a message, keeping the list in order.
+    fn upsert(&mut self, message: ChatMessage) {
+        match self.messages.binary_search_by_key(&message.id, |m| m.id) {
+            Ok(index) => self.messages[index] = message,
+            Err(index) => self.messages.insert(index, message),
+        }
+    }
+
+    fn remove(&mut self, id: Id<MessageMarker>) -> bool {
+        match self.messages.binary_search_by_key(&id, |m| m.id) {
+            Ok(index) => {
+                self.messages.remove(index);
+                true
+            }
+            Err(_) => false,
+        }
+    }
+
+    /// Merges a fetched page, newest first as Discord sends it.
+    fn merge(&mut self, page: Vec<Message>) {
+        for message in page.iter().rev() {
+            self.upsert(ChatMessage::from_message(message));
+        }
+    }
+}
+
+/// Sent with the channel whose messages changed.
+pub struct HistoryChanged(pub Id<ChannelMarker>);
+
+#[derive(Default)]
+pub struct MessageStore {
+    api: Option<Arc<dyn Api>>,
+    /// Bumped whenever the session changes, so answers to requests made for
+    /// an earlier one are dropped.
+    generation: u64,
+    channels: HashMap<Id<ChannelMarker>, History>,
+}
+
+impl EventEmitter<HistoryChanged> for MessageStore {}
+
+impl MessageStore {
+    /// Starts over for a new session, or for none.
+    pub fn reset(&mut self, api: Option<Arc<dyn Api>>) {
+        self.api = api;
+        self.generation += 1;
+        self.channels.clear();
+    }
+
+    pub fn history(&self, channel: Id<ChannelMarker>) -> Option<&History> {
+        self.channels.get(&channel)
+    }
+
+    /// Fetches the latest messages of a channel the first time it opens, or
+    /// again if that failed.
+    pub fn open(&mut self, channel: Id<ChannelMarker>, cx: &mut Context<Self>) {
+        // A history is only ever Loading while its first page is on the way.
+        if let Some(history) = self.channels.get_mut(&channel) {
+            if !matches!(history.status, LoadStatus::Failed(_)) {
+                return;
+            }
+            history.status = LoadStatus::Loading;
+        } else {
+            self.channels.insert(channel, History::new());
+        }
+        cx.emit(HistoryChanged(channel));
+        self.fetch(channel, None, cx);
+    }
+
+    /// Fetches the page before the oldest message held, if there is one.
+    pub fn load_older(&mut self, channel: Id<ChannelMarker>, cx: &mut Context<Self>) {
+        let Some(history) = self.channels.get_mut(&channel) else { return };
+        if history.status != LoadStatus::Loaded || history.reached_start || history.loading_older {
+            return;
+        }
+        let Some(oldest) = history.messages.first().map(|m| m.id) else { return };
+        history.loading_older = true;
+        history.older_error = None;
+        cx.emit(HistoryChanged(channel));
+        self.fetch(channel, Some(oldest), cx);
+    }
+
+    fn fetch(&mut self, channel: Id<ChannelMarker>, before: Option<Id<MessageMarker>>, cx: &mut Context<Self>) {
+        let Some(api) = self.api.clone() else { return };
+        let generation = self.generation;
+        let request = session::runtime().spawn(api.channel_messages(channel, before, PAGE_SIZE));
+        cx.spawn(async move |this, cx| {
+            let result = match request.await {
+                Ok(result) => result,
+                Err(error) => Err(ApiError::Network(error.to_string())),
+            };
+            this.update(cx, |this, cx| {
+                if this.generation == generation {
+                    this.fetched(channel, before.is_some(), result, cx);
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn fetched(
+        &mut self,
+        channel: Id<ChannelMarker>,
+        older: bool,
+        result: Result<Vec<Message>, ApiError>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(history) = self.channels.get_mut(&channel) else { return };
+        match result {
+            Ok(page) => {
+                if page.len() < usize::from(PAGE_SIZE) {
+                    history.reached_start = true;
+                }
+                history.merge(page);
+                if older {
+                    history.loading_older = false;
+                } else {
+                    history.status = LoadStatus::Loaded;
+                }
+            }
+            Err(error) => {
+                tracing::warn!(%error, %channel, "could not fetch messages");
+                if older {
+                    history.loading_older = false;
+                    history.older_error = Some(error.to_string().into());
+                } else {
+                    history.status = LoadStatus::Failed(error.to_string().into());
+                }
+            }
+        }
+        cx.emit(HistoryChanged(channel));
+    }
+
+    /// Applies a live event to the channels already open. Messages in other
+    /// channels are fetched when those open.
+    pub fn handle(&mut self, event: &Event, cx: &mut Context<Self>) {
+        let channel = match event {
+            Event::MessageCreate(create) => {
+                let Some(history) = self.channels.get_mut(&create.message.channel_id) else { return };
+                history.upsert(ChatMessage::from_message(&create.message));
+                create.message.channel_id
+            }
+            Event::MessageUpdate(update) => {
+                let Some(history) = self.channels.get_mut(&update.0.channel_id) else { return };
+                // Only replace what is held: an edit of an older message can
+                // arrive for one that was never fetched.
+                if history.messages.binary_search_by_key(&update.0.id, |m| m.id).is_err() {
+                    return;
+                }
+                history.upsert(ChatMessage::from_message(&update.0));
+                update.0.channel_id
+            }
+            Event::MessageDelete(delete) => {
+                let Some(history) = self.channels.get_mut(&delete.channel_id) else { return };
+                if !history.remove(delete.id) {
+                    return;
+                }
+                delete.channel_id
+            }
+            Event::MessageDeleteBulk(delete) => {
+                let Some(history) = self.channels.get_mut(&delete.channel_id) else { return };
+                let mut removed = false;
+                for id in &delete.ids {
+                    removed |= history.remove(*id);
+                }
+                if !removed {
+                    return;
+                }
+                delete.channel_id
+            }
+            _ => return,
+        };
+        cx.emit(HistoryChanged(channel));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use botcord_core::messages::{Author, Body, ChatMessage};
+    use twilight_model::id::Id;
+
+    use super::History;
+
+    fn message(id: u64, text: &str) -> ChatMessage {
+        ChatMessage {
+            id: Id::new(id),
+            channel_id: Id::new(1),
+            author: Author { id: Id::new(1), name: "someone".into(), avatar_url: String::new(), bot: false },
+            body: Body::Text(text.into()),
+            timestamp: 0,
+            edited: false,
+            is_reply: false,
+            attachments: Vec::new(),
+            embeds: 0,
+            stickers: Vec::new(),
+        }
+    }
+
+    fn ids(history: &History) -> Vec<u64> {
+        history.messages.iter().map(|m| m.id.get()).collect()
+    }
+
+    #[test]
+    fn keeps_messages_in_order_and_replaces_by_id() {
+        let mut history = History::new();
+        for id in [5, 2, 9, 7] {
+            history.upsert(message(id, "hi"));
+        }
+        assert_eq!(ids(&history), [2, 5, 7, 9]);
+
+        history.upsert(message(7, "edited"));
+        assert_eq!(ids(&history), [2, 5, 7, 9]);
+        assert_eq!(history.messages[2].body, Body::Text("edited".into()));
+
+        assert!(history.remove(Id::new(5)));
+        assert!(!history.remove(Id::new(5)));
+        assert_eq!(ids(&history), [2, 7, 9]);
+    }
+}
