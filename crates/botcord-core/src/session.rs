@@ -1,9 +1,10 @@
 //! A logged-in bot. Networking runs on a background tokio runtime, so the UI
 //! only ever sees [`SessionEvent`]s arriving on a channel.
 
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock};
 
 use tokio::{runtime::Runtime, sync::mpsc, task::JoinHandle};
+use twilight_cache_inmemory::InMemoryCache;
 use twilight_gateway::{Event, EventTypeFlags, Intents, Shard, ShardId, StreamExt as _};
 use twilight_http::{Client, error::ErrorType};
 use twilight_model::{gateway::CloseCode, user::CurrentUser};
@@ -65,10 +66,25 @@ pub enum LoginError {
     Closed { code: u16, reason: String },
 }
 
-#[derive(Debug, Clone)]
+/// Everything the UI reads about Discord: servers, channels, roles, members
+/// and recent messages. The session updates it before sending each event on.
+pub type Cache = InMemoryCache;
+
+/// How many messages to keep per channel.
+const MESSAGES_PER_CHANNEL: usize = 200;
+
+pub fn new_cache() -> Arc<Cache> {
+    Arc::new(
+        InMemoryCache::builder()
+            .message_cache_size(MESSAGES_PER_CHANNEL)
+            .build(),
+    )
+}
+
+#[derive(Debug)]
 pub enum SessionEvent {
-    /// The gateway is connected and the bot is ready.
-    Ready(BotUser),
+    /// A gateway event, already applied to the session's cache.
+    Gateway(Box<Event>),
     /// The connection ended for good; the user has to log in again.
     Failed(LoginError),
 }
@@ -107,16 +123,33 @@ fn error_chain(error: &dyn std::error::Error) -> String {
     text
 }
 
-/// A running gateway connection. Dropping it disconnects.
+/// Where the UI receives a session's events.
+pub type EventReceiver = mpsc::UnboundedReceiver<SessionEvent>;
+
+/// A running connection. Dropping it disconnects.
 pub struct Session {
+    cache: Arc<Cache>,
     task: JoinHandle<()>,
 }
 
 impl Session {
-    pub fn connect(token: String) -> (Self, mpsc::UnboundedReceiver<SessionEvent>) {
+    /// Connects to the Discord gateway.
+    pub fn connect(token: String) -> (Self, EventReceiver) {
+        let cache = new_cache();
         let (events, receiver) = mpsc::unbounded_channel();
-        let task = runtime().spawn(run_gateway(token, events));
-        (Self { task }, receiver)
+        let task = runtime().spawn(run_gateway(token, cache.clone(), events));
+        (Self { cache, task }, receiver)
+    }
+
+    /// A session fed by any task instead of the real gateway, for example a
+    /// recorded set of events. The task must apply each event to `cache`
+    /// before sending it.
+    pub fn from_task(cache: Arc<Cache>, task: JoinHandle<()>) -> Self {
+        Self { cache, task }
+    }
+
+    pub fn cache(&self) -> &Arc<Cache> {
+        &self.cache
     }
 }
 
@@ -126,10 +159,10 @@ impl Drop for Session {
     }
 }
 
-async fn run_gateway(token: String, events: mpsc::UnboundedSender<SessionEvent>) {
+async fn run_gateway(token: String, cache: Arc<Cache>, events: mpsc::UnboundedSender<SessionEvent>) {
     let mut shard = Shard::new(ShardId::ONE, token, INTENTS);
 
-    while let Some(item) = shard.next_event(EventTypeFlags::READY).await {
+    while let Some(item) = shard.next_event(EventTypeFlags::all()).await {
         let event = match item {
             Ok(event) => event,
             Err(error) => {
@@ -138,19 +171,15 @@ async fn run_gateway(token: String, events: mpsc::UnboundedSender<SessionEvent>)
             }
         };
 
-        let sent = match event {
-            Event::Ready(ready) => events.send(SessionEvent::Ready(BotUser::from(&ready.user))),
-            Event::GatewayClose(Some(frame)) => match fatal_close(frame.code, &frame.reason) {
-                Some(error) => {
-                    let _ = events.send(SessionEvent::Failed(error));
-                    return;
-                }
-                None => Ok(()),
-            },
-            _ => Ok(()),
-        };
+        if let Event::GatewayClose(Some(frame)) = &event
+            && let Some(error) = fatal_close(frame.code, &frame.reason)
+        {
+            let _ = events.send(SessionEvent::Failed(error));
+            return;
+        }
 
-        if sent.is_err() {
+        cache.update(&event);
+        if events.send(SessionEvent::Gateway(Box::new(event))).is_err() {
             return;
         }
     }

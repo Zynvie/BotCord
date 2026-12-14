@@ -1,0 +1,217 @@
+//! Reading servers and their channels out of the cache in the order and
+//! shape the UI shows them.
+
+use twilight_model::{
+    channel::ChannelType,
+    guild::Permissions,
+    id::{
+        Id,
+        marker::{ChannelMarker, GuildMarker, UserMarker},
+    },
+};
+
+use crate::session::Cache;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GuildSummary {
+    pub id: Id<GuildMarker>,
+    pub name: String,
+    pub icon: Option<String>,
+}
+
+pub fn guild(cache: &Cache, id: Id<GuildMarker>) -> Option<GuildSummary> {
+    let guild = cache.guild(id)?;
+    Some(GuildSummary {
+        id,
+        name: guild.name().to_owned(),
+        icon: guild.icon().map(ToString::to_string),
+    })
+}
+
+/// What Discord shows on a server without an icon: the first letter of each
+/// word, e.g. "Rust Café" becomes "RC".
+pub fn initials(name: &str) -> String {
+    name.split_whitespace()
+        .filter_map(|word| word.chars().next())
+        .take(5)
+        .collect()
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SidebarChannel {
+    pub id: Id<ChannelMarker>,
+    pub name: String,
+    pub kind: ChannelType,
+    pub topic: Option<String>,
+    pub position: i32,
+    pub parent: Option<Id<ChannelMarker>>,
+}
+
+impl SidebarChannel {
+    /// Voice and stage channels go below text channels in each category.
+    pub fn is_voice(&self) -> bool {
+        matches!(self.kind, ChannelType::GuildVoice | ChannelType::GuildStageVoice)
+    }
+
+    /// Whether it has a chat to show. Voice channels and forums don't yet.
+    pub fn can_open(&self) -> bool {
+        matches!(
+            self.kind,
+            ChannelType::GuildText | ChannelType::GuildAnnouncement
+        )
+    }
+
+    pub fn is_category(&self) -> bool {
+        self.kind == ChannelType::GuildCategory
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChannelGroup {
+    /// `None` for the channels above the first category.
+    pub category: Option<SidebarChannel>,
+    pub channels: Vec<SidebarChannel>,
+}
+
+/// The channels `viewer` can see in a server, grouped by category in
+/// Discord's order.
+pub fn sidebar(cache: &Cache, guild: Id<GuildMarker>, viewer: Id<UserMarker>) -> Vec<ChannelGroup> {
+    let Some(ids) = cache.guild_channels(guild) else {
+        return Vec::new();
+    };
+    let permissions = cache.permissions();
+    let can_view = |id| {
+        permissions
+            .in_channel(viewer, id)
+            .is_ok_and(|permissions| permissions.contains(Permissions::VIEW_CHANNEL))
+    };
+
+    let channels = ids
+        .iter()
+        .filter_map(|id| cache.channel(*id))
+        .filter(|channel| !channel.kind.is_thread())
+        .map(|channel| SidebarChannel {
+            id: channel.id,
+            name: channel.name.clone().unwrap_or_default(),
+            kind: channel.kind,
+            topic: channel.topic.clone(),
+            position: channel.position.unwrap_or_default(),
+            parent: channel.parent_id,
+        })
+        .collect::<Vec<_>>();
+
+    group_channels(channels, can_view)
+}
+
+/// Sorts and groups channels: uncategorised ones first, then each category
+/// by position; inside each, text channels above voice channels, then by
+/// position and id. Categories with nothing visible in them are left out.
+pub fn group_channels(
+    channels: Vec<SidebarChannel>,
+    can_view: impl Fn(Id<ChannelMarker>) -> bool,
+) -> Vec<ChannelGroup> {
+    let (mut categories, mut others): (Vec<_>, Vec<_>) =
+        channels.into_iter().partition(SidebarChannel::is_category);
+    categories.sort_by_key(|category| (category.position, category.id));
+    others.retain(|channel| can_view(channel.id));
+    others.sort_by_key(|channel| (channel.is_voice(), channel.position, channel.id));
+
+    let in_category = |category: Option<Id<ChannelMarker>>, others: &[SidebarChannel]| {
+        others
+            .iter()
+            .filter(|channel| {
+                let parent = channel.parent.filter(|parent| categories.iter().any(|c| c.id == *parent));
+                parent == category
+            })
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+
+    let mut groups = Vec::new();
+    let top = in_category(None, &others);
+    if !top.is_empty() {
+        groups.push(ChannelGroup { category: None, channels: top });
+    }
+    for category in &categories {
+        let channels = in_category(Some(category.id), &others);
+        if !channels.is_empty() || can_view(category.id) {
+            groups.push(ChannelGroup { category: Some(category.clone()), channels });
+        }
+    }
+    groups
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn channel(id: u64, name: &str, kind: ChannelType, position: i32, parent: Option<u64>) -> SidebarChannel {
+        SidebarChannel {
+            id: Id::new(id),
+            name: name.into(),
+            kind,
+            topic: None,
+            position,
+            parent: parent.map(Id::new),
+        }
+    }
+
+    fn names(groups: &[ChannelGroup]) -> Vec<(Option<String>, Vec<String>)> {
+        groups
+            .iter()
+            .map(|group| {
+                (
+                    group.category.as_ref().map(|c| c.name.clone()),
+                    group.channels.iter().map(|c| c.name.clone()).collect(),
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn initials_take_each_word() {
+        assert_eq!(initials("Rust Café"), "RC");
+        assert_eq!(initials("zync"), "z");
+        assert_eq!(initials("  Testing   Grounds "), "TG");
+    }
+
+    #[test]
+    fn groups_in_discord_order() {
+        use ChannelType::*;
+        let channels = vec![
+            channel(1, "Voice", GuildCategory, 1, None),
+            channel(2, "Text", GuildCategory, 0, None),
+            channel(3, "lounge", GuildVoice, 0, Some(1)),
+            channel(4, "general", GuildText, 5, Some(2)),
+            channel(5, "music", GuildVoice, 0, Some(2)),
+            channel(6, "rules", GuildText, 1, Some(2)),
+            channel(7, "welcome", GuildText, 9, None),
+            channel(8, "orphan", GuildText, 0, Some(99)),
+        ];
+        let groups = group_channels(channels, |_| true);
+        assert_eq!(
+            names(&groups),
+            vec![
+                (None, vec!["orphan".into(), "welcome".into()]),
+                (Some("Text".into()), vec!["rules".into(), "general".into(), "music".into()]),
+                (Some("Voice".into()), vec!["lounge".into()]),
+            ]
+        );
+    }
+
+    #[test]
+    fn hides_channels_and_empty_hidden_categories() {
+        use ChannelType::*;
+        let channels = vec![
+            channel(1, "Staff", GuildCategory, 0, None),
+            channel(2, "mod-chat", GuildText, 0, Some(1)),
+            channel(3, "Empty", GuildCategory, 1, None),
+            channel(4, "general", GuildText, 0, None),
+        ];
+        let groups = group_channels(channels, |id| id == Id::new(3) || id == Id::new(4));
+        assert_eq!(
+            names(&groups),
+            vec![(None, vec!["general".into()]), (Some("Empty".into()), vec![])]
+        );
+    }
+}

@@ -12,4 +12,5 @@ pub fn config_dir() -> Option<PathBuf> {
 }
 
 pub mod accounts;
+pub mod guilds;
 pub mod session;

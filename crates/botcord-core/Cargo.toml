@@ -10,10 +10,12 @@ dirs.workspace = true
 keyring = "4"
 rustls = { version = "0.23", default-features = false, features = ["ring"] }
 serde = { version = "1", features = ["derive"] }
+serde_json = "1"
 thiserror = "2"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time"] }
 toml = "0.9"
 tracing.workspace = true
+twilight-cache-inmemory = { version = "0.18", features = ["permission-calculator"] }
 twilight-gateway = "0.18"
 twilight-http = "0.18"
 twilight-model = "0.18"
