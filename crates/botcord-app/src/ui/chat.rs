@@ -52,7 +52,7 @@ impl RenderOnce for Chat {
                     .child(
                         div()
                             .text_color(c.text_muted)
-                            .child("Log in with a bot token to see its servers."),
+                            .child("Pick a server and a channel to start chatting."),
                     ),
             )
             .child(

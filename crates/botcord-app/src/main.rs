@@ -1,4 +1,5 @@
 mod assets;
+mod session;
 mod theme;
 mod ui;
 
@@ -19,7 +20,9 @@ fn main() {
         .run(|cx: &mut App| {
             gpui_kit::init(cx);
             Theme::change(ThemeMode::Dark, None, cx);
-            cx.set_global(theme::Colors::dark());
+            let colors = theme::Colors::dark();
+            theme::apply_to_components(&colors, cx);
+            cx.set_global(colors);
 
             let bounds = Bounds::centered(None, size(px(1280.), px(800.)), cx);
             let options = WindowOptions {
@@ -32,7 +35,7 @@ fn main() {
 
             gpui_kit::open_window(options, cx, |window, cx| {
                 window.set_window_title(APP_NAME);
-                cx.new(|_| ui::AppShell)
+                cx.new(|cx| ui::AppShell::new(window, cx))
             })
             .detach_and_log_err(cx);
             cx.activate(true);

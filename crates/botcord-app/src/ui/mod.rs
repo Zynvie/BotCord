@@ -1,24 +1,47 @@
 mod channel_sidebar;
 mod chat;
+mod login;
 mod member_list;
 mod server_rail;
 mod title_bar;
 mod user_panel;
 
+use botcord_core::session::BotUser;
 use gpui_kit::component::window_border;
 use gpui_kit::*;
 
-use crate::theme::ActiveColors;
+use crate::{
+    session::{SessionModel, Status},
+    theme::ActiveColors,
+};
 
 /// Space left free under the server bar and channel list for the floating user panel.
 pub const LEFT_COLUMN_BOTTOM_SPACE: Pixels = px(80.);
 
-/// The main window: title bar on top, then servers, channels, chat and members.
-pub struct AppShell;
+/// The main window: title bar on top, then either the login screen or
+/// servers, channels, chat and members.
+pub struct AppShell {
+    session: Entity<SessionModel>,
+    login: Entity<login::LoginView>,
+}
+
+impl AppShell {
+    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let session = cx.new(SessionModel::new);
+        let login = cx.new(|cx| login::LoginView::new(session.clone(), window, cx));
+        cx.observe(&session, |_, _, cx| cx.notify()).detach();
+        Self { session, login }
+    }
+}
 
 impl Render for AppShell {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let c = cx.colors();
+        let body = match &self.session.read(cx).status {
+            Status::Ready(user) => main_layout(user.clone(), self.session.clone()).into_any_element(),
+            Status::Connecting if !self.login_was_shown(cx) => login::ConnectingScreen.into_any_element(),
+            _ => self.login.clone().into_any_element(),
+        };
 
         window_border().child(
             div()
@@ -29,26 +52,35 @@ impl Render for AppShell {
                 .text_color(c.text)
                 .text_size(px(14.))
                 .child(title_bar::TitleBar)
-                .child(
-                    div()
-                        .flex_1()
-                        .min_h_0()
-                        .flex()
-                        .child(
-                            div()
-                                .relative()
-                                .flex_none()
-                                .flex()
-                                .h_full()
-                                .child(server_rail::ServerRail)
-                                .child(channel_sidebar::ChannelSidebar)
-                                .child(user_panel::UserPanel),
-                        )
-                        .child(chat::Chat)
-                        .child(member_list::MemberList),
-                ),
+                .child(div().flex_1().min_h_0().child(body)),
         )
     }
+}
+
+impl AppShell {
+    /// Whether the person is typing a token, so a login in progress stays on
+    /// the login screen instead of flashing to the connecting screen.
+    fn login_was_shown(&self, cx: &App) -> bool {
+        !self.login.read(cx).is_untouched(cx)
+    }
+}
+
+fn main_layout(user: BotUser, session: Entity<SessionModel>) -> impl IntoElement {
+    div()
+        .size_full()
+        .flex()
+        .child(
+            div()
+                .relative()
+                .flex_none()
+                .flex()
+                .h_full()
+                .child(server_rail::ServerRail)
+                .child(channel_sidebar::ChannelSidebar)
+                .child(user_panel::UserPanel { user, session }),
+        )
+        .child(chat::Chat)
+        .child(member_list::MemberList)
 }
 
 /// A small upper-case-looking section label, like "TEXT CHANNELS".

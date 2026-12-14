@@ -1,16 +1,22 @@
+use botcord_core::session::BotUser;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::Icon;
 use gpui_kit::*;
 
-use crate::theme::ActiveColors;
+use crate::{session::SessionModel, theme::ActiveColors};
 
 /// The logged-in bot, floating at the bottom of the server bar and channel sidebar.
 #[derive(IntoElement)]
-pub struct UserPanel;
+pub struct UserPanel {
+    pub user: BotUser,
+    pub session: Entity<SessionModel>,
+}
 
 impl RenderOnce for UserPanel {
     fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
         let c = cx.colors();
+        let initial: String = self.user.name.chars().next().unwrap_or('?').to_uppercase().collect();
+        let session = self.session;
 
         div()
             .absolute()
@@ -27,7 +33,19 @@ impl RenderOnce for UserPanel {
             .border_1()
             .border_color(c.border)
             .shadow_lg()
-            .child(div().size(px(32.)).flex_none().rounded_full().bg(c.selected))
+            .child(
+                div()
+                    .size(px(32.))
+                    .flex_none()
+                    .rounded_full()
+                    .bg(c.accent)
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .font_weight(FontWeight::BOLD)
+                    .text_size(px(13.))
+                    .child(initial),
+            )
             .child(
                 div()
                     .flex_1()
@@ -38,21 +56,28 @@ impl RenderOnce for UserPanel {
                         div()
                             .text_size(px(13.))
                             .font_weight(FontWeight::SEMIBOLD)
-                            .child("Not logged in"),
+                            .truncate()
+                            .child(self.user.name),
                     )
-                    .child(div().text_size(px(12.)).text_color(c.text_muted).child("Offline")),
+                    .child(div().text_size(px(12.)).text_color(c.text_muted).child("Online")),
             )
-            .child(
-                div()
-                    .id("settings")
-                    .size(px(32.))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .rounded(px(6.))
-                    .cursor_pointer()
-                    .hover(|style| style.bg(c.hover))
-                    .child(Icon::new(IconName::Settings).size(px(18.)).text_color(c.text_muted)),
-            )
+            .child(icon_button("log-out", IconName::LogOut, c.hover, c.text_muted).on_click(
+                move |_, _, cx| session.update(cx, |session, cx| session.log_out(cx)),
+            ))
+            .child(icon_button("settings", IconName::Settings, c.hover, c.text_muted))
     }
+}
+
+fn icon_button(id: &'static str, icon: IconName, hover: Hsla, color: Hsla) -> Stateful<Div> {
+    div()
+        .id(id)
+        .size(px(32.))
+        .flex_none()
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded(px(6.))
+        .cursor_pointer()
+        .hover(move |style| style.bg(hover))
+        .child(Icon::new(icon).size(px(18.)).text_color(color))
 }

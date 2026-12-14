@@ -1,4 +1,5 @@
-use gpui_kit::{App, Global, Hsla, rgb};
+use gpui_kit::component::Theme;
+use gpui_kit::{App, Global, Hsla, rgb, white};
 
 /// The colours every view draws with. Only a dark theme for now.
 #[derive(Clone, Copy)]
@@ -16,6 +17,8 @@ pub struct Colors {
     pub input: Hsla,
     pub text: Hsla,
     pub text_muted: Hsla,
+    pub accent: Hsla,
+    pub danger: Hsla,
 }
 
 impl Global for Colors {}
@@ -33,6 +36,8 @@ impl Colors {
             input: rgb(0x26262c).into(),
             text: rgb(0xececf1).into(),
             text_muted: rgb(0xa3a3ad).into(),
+            accent: rgb(0x6d74e8).into(),
+            danger: rgb(0xf2606a).into(),
         }
     }
 }
@@ -45,4 +50,22 @@ impl ActiveColors for App {
     fn colors(&self) -> Colors {
         *self.global::<Colors>()
     }
+}
+
+/// Makes GPUI Kit's buttons, inputs and focus rings use our accent colour.
+pub fn apply_to_components(colors: &Colors, cx: &mut App) {
+    let accent = colors.accent;
+    Theme::update(cx, |theme| {
+        let hover = rgb(0x7d84ef).into();
+        let active = rgb(0x5f66d9).into();
+        theme.primary = accent;
+        theme.primary_hover = hover;
+        theme.primary_active = active;
+        theme.primary_foreground = white();
+        theme.button_primary = accent;
+        theme.button_primary_hover = hover;
+        theme.button_primary_active = active;
+        theme.button_primary_foreground = white();
+        theme.ring = accent;
+    });
 }
