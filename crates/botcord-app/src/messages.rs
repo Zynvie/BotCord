@@ -13,6 +13,7 @@ use botcord_core::{
 use gpui_kit::*;
 use twilight_model::{
     channel::Message,
+    user::User,
     gateway::event::Event,
     id::{
         Id,
@@ -144,7 +145,22 @@ pub struct MessageStore {
     previews: HashMap<Id<MessageMarker>, Option<Rc<ChatMessage>>>,
     /// The newest message seen in each channel this session.
     latest: HashMap<Id<ChannelMarker>, Rc<ChatMessage>>,
+    /// Who reacted with what, fetched when someone asks.
+    reactors: HashMap<(Id<MessageMarker>, ReactionEmoji), Reactors>,
 }
+
+/// The people behind one reaction, as far as they've been fetched.
+#[derive(Default)]
+pub struct Reactors {
+    pub users: Vec<User>,
+    pub loading: bool,
+    /// Whether every page has been fetched.
+    pub done: bool,
+    pub error: Option<SharedString>,
+}
+
+/// How many pages of 100 reactors are fetched at most.
+const REACTOR_PAGES: usize = 10;
 
 const DISCORD_EPOCH_MS: u64 = 1_420_070_400_000;
 
@@ -161,6 +177,62 @@ impl MessageStore {
         self.channels.clear();
         self.previews.clear();
         self.latest.clear();
+        self.reactors.clear();
+    }
+
+    pub fn reactors(&self, message: Id<MessageMarker>, emoji: &ReactionEmoji) -> Option<&Reactors> {
+        self.reactors.get(&(message, emoji.clone()))
+    }
+
+    /// Fetches who reacted with `emoji`: the first page for a tooltip, or
+    /// with `all`, every page (up to a thousand people) for the list.
+    pub fn load_reactors(&mut self, channel: Id<ChannelMarker>, message: Id<MessageMarker>, emoji: ReactionEmoji, all: bool, cx: &mut Context<Self>) {
+        let Some(api) = self.api.clone() else { return };
+        let key = (message, emoji.clone());
+        let entry = self.reactors.entry(key.clone()).or_default();
+        if entry.loading || entry.done || (!all && (!entry.users.is_empty() || entry.error.is_some())) {
+            return;
+        }
+        entry.loading = true;
+        entry.error = None;
+        let after = entry.users.last().map(|user| user.id);
+        let have = entry.users.len();
+        let generation = self.generation;
+        let request = session::runtime().spawn(api.reaction_users(channel, message, emoji.clone(), after));
+        cx.spawn(async move |this, cx| {
+            let result = match request.await {
+                Ok(result) => result,
+                Err(error) => Err(ApiError::Network(error.to_string())),
+            };
+            this.update(cx, |this, cx| {
+                if this.generation != generation {
+                    return;
+                }
+                // Dropped while on the way, because the reactions changed.
+                let Some(entry) = this.reactors.get_mut(&key) else { return };
+                if entry.users.len() != have {
+                    return;
+                }
+                entry.loading = false;
+                match result {
+                    Ok(users) => {
+                        entry.done = users.len() < 100 || have + users.len() >= REACTOR_PAGES * 100;
+                        entry.users.extend(users);
+                    }
+                    Err(error) => {
+                        tracing::warn!(%error, %channel, "could not load who reacted");
+                        entry.error = Some(format!("Couldn't load who reacted: {error}").into());
+                    }
+                }
+                let more = all && !entry.done && entry.error.is_none();
+                cx.emit(HistoryChanged(channel));
+                if more {
+                    this.load_reactors(channel, message, emoji, true, cx);
+                }
+            })
+            .ok();
+        })
+        .detach();
     }
 
     /// A message to preview, from what's loaded, else fetched once.
@@ -746,6 +818,7 @@ impl MessageStore {
                 let Some(history) = self.channels.get_mut(&add.channel_id) else { return };
                 let emoji = ReactionEmoji::from_discord(&add.emoji);
                 let mine = Some(add.user_id) == me;
+                self.reactors.remove(&(add.message_id, emoji.clone()));
                 if !reaction(history, add.message_id, &|reactions| messages::react(reactions, &emoji, added, mine)) {
                     return;
                 }
@@ -753,6 +826,7 @@ impl MessageStore {
             }
             Event::ReactionRemoveAll(removed) => {
                 let Some(history) = self.channels.get_mut(&removed.channel_id) else { return };
+                self.reactors.retain(|(message, _), _| *message != removed.message_id);
                 if !reaction(history, removed.message_id, &|reactions| reactions.clear()) {
                     return;
                 }
@@ -761,6 +835,7 @@ impl MessageStore {
             Event::ReactionRemoveEmoji(removed) => {
                 let Some(history) = self.channels.get_mut(&removed.channel_id) else { return };
                 let emoji = ReactionEmoji::from_discord(&removed.emoji);
+                self.reactors.remove(&(removed.message_id, emoji.clone()));
                 if !reaction(history, removed.message_id, &|reactions| reactions.retain(|reaction| reaction.emoji != emoji)) {
                     return;
                 }

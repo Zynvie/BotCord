@@ -2844,7 +2844,14 @@ fn reactions(message: &Rc<ChatMessage>, state: &SendState, context: &RowContext,
         let store = context.store.clone();
         let (channel, message_id, emoji, me) = (message.channel_id, message.id, reaction.emoji.clone(), reaction.me);
         let picture = reaction_picture(&reaction.emoji, px(16.));
-        let tip = format!("{} reacted by {}", reaction.emoji.label(), if reaction.count == 1 { "1 person".into() } else { format!("{} people", reaction.count) });
+        let tip = {
+            let (store, session, guild, count) = (context.store.clone(), context.session.clone(), context.guild, reaction.count);
+            let emoji = reaction.emoji.clone();
+            Tooltip::new(move |_, cx| reacted_by(&emoji, count, message_id, &store, &session, guild, cx)).on_open({
+                let (store, emoji) = (context.store.clone(), reaction.emoji.clone());
+                move |cx| store.update(cx, |store, cx| store.load_reactors(channel, message_id, emoji.clone(), false, cx))
+            })
+        };
         div()
             .id(("reaction", id as usize ^ ix.wrapping_mul(0x9e37)))
             .h(px(24.))
@@ -2859,10 +2866,21 @@ fn reactions(message: &Rc<ChatMessage>, state: &SendState, context: &RowContext,
             .font_weight(FontWeight::SEMIBOLD)
             .when(me, |this| this.bg(c.accent.opacity(0.15)).border_color(c.accent).text_color(c.link))
             .when(!me, |this| this.bg(c.hover).border_color(transparent_black()).text_color(c.text_muted).hover(|style| style.border_color(c.border)))
+            .on_mouse_down(MouseButton::Right, {
+                let (guild, emoji) = (context.guild, emoji.clone());
+                move |event, window, cx| {
+                    cx.stop_propagation();
+                    let emoji = emoji.clone();
+                    let view = MenuItem::action("View Reactions", move |window, cx| {
+                        super::reactions_modal::open(channel, message_id, guild, Some(emoji.clone()), window, cx);
+                    }).icon(IconName::FaceSlightlySmiling);
+                    context_menu::open(vec![view], event.position, window, cx);
+                }
+            })
             .on_click(move |_, _, cx| store.update(cx, |store, cx| store.react(channel, message_id, emoji.clone(), !me, cx)))
             .child(picture)
             .child(reaction.count.to_string())
-            .with_tooltip(SharedString::from(format!("reaction-tip-{id}-{ix}")), Tooltip::text(tip))
+            .with_tooltip(SharedString::from(format!("reaction-tip-{id}-{ix}")), tip)
             .into_any_element()
     });
     let add = context.can_react.then(|| {
@@ -2892,6 +2910,34 @@ fn reactions(message: &Rc<ChatMessage>, state: &SendState, context: &RowContext,
             .into_any_element()
     });
     Some(div().flex().flex_wrap().gap_1().children(chips).children(add).into_any_element())
+}
+
+/// "🔥 reacted by Skyler and BotCord", naming up to three people as
+/// Discord does, once they've been fetched.
+fn reacted_by(emoji: &ReactionEmoji, count: u64, message: Id<MessageMarker>, store: &Entity<MessageStore>, session: &Entity<SessionModel>, guild: Option<Id<GuildMarker>>, cx: &App) -> String {
+    let label = emoji.label();
+    let people = |count: u64| if count == 1 { "1 person".to_owned() } else { format!("{count} people") };
+    let Some(reactors) = store.read(cx).reactors(message, emoji).filter(|reactors| !reactors.users.is_empty()) else {
+        return format!("{label} reacted by {}", people(count));
+    };
+    let cache = session.read(cx).cache().map(|cache| &**cache);
+    let names: Vec<String> = reactors.users.iter().take(3).map(|user| reactor_name(user, guild, cache)).collect();
+    let rest = count.saturating_sub(names.len() as u64);
+    let named = match (names.as_slice(), rest) {
+        ([one], 0) => one.clone(),
+        ([a, b], 0) => format!("{a} and {b}"),
+        (names, 0) => format!("{} and {}", names[..names.len() - 1].join(", "), names[names.len() - 1]),
+        (names, rest) => format!("{} and {rest} {}", names.join(", "), if rest == 1 { "other" } else { "others" }),
+    };
+    format!("{label} reacted by {named}")
+}
+
+/// Someone who reacted, by their name in the server if they have one.
+pub(super) fn reactor_name(user: &twilight_model::user::User, guild: Option<Id<GuildMarker>>, cache: Option<&Cache>) -> String {
+    guild
+        .and_then(|guild| cache?.member(guild, user.id)?.nick().map(str::to_owned))
+        .or_else(|| user.global_name.clone())
+        .unwrap_or_else(|| user.name.clone())
 }
 
 fn toolbar(message: &Rc<ChatMessage>, context: &RowContext, cx: &App) -> Option<impl IntoElement + use<>> {
@@ -3000,6 +3046,12 @@ fn message_menu(message: &Rc<ChatMessage>, context: &MenuContext, at: Point<Pixe
     let is_text = text.is_some();
     let view = context.view.clone();
     let mut items = Vec::new();
+    if !message.reactions.is_empty() {
+        let (message, guild) = (message.clone(), context.guild);
+        items.push(MenuItem::action("View Reactions", move |window, cx| {
+            super::reactions_modal::open(message.channel_id, message.id, guild, None, window, cx);
+        }).icon(IconName::FaceSlightlySmiling));
+    }
     if context.can_react {
         let (view, message) = (view.clone(), message.clone());
         items.push(MenuItem::action("Add Reaction", move |_, cx| {

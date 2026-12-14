@@ -34,12 +34,15 @@ pub enum Side {
 }
 
 type Content = Rc<dyn Fn(&mut Window, &mut App) -> AnyElement>;
+type OnOpen = Rc<dyn Fn(&mut App)>;
 
 pub struct Tooltip {
     content: Content,
     side: Side,
     delay: Duration,
     gap: Pixels,
+    /// Run when the mouse comes onto the element, to fetch what it shows.
+    on_open: Option<OnOpen>,
 }
 
 impl Tooltip {
@@ -50,6 +53,7 @@ impl Tooltip {
             side: Side::Top,
             delay: Duration::ZERO,
             gap: px(8.),
+            on_open: None,
         }
     }
 
@@ -81,6 +85,12 @@ impl Tooltip {
     /// How long the mouse has to rest on the element first. None by default.
     pub fn delay(mut self, delay: Duration) -> Self {
         self.delay = delay;
+        self
+    }
+
+    /// Runs `f` each time the mouse comes onto the element.
+    pub fn on_open(mut self, f: impl Fn(&mut App) + 'static) -> Self {
+        self.on_open = Some(Rc::new(f));
         self
     }
 
@@ -121,7 +131,7 @@ struct State {
 impl RenderOnce for WithTooltip {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let state = window.use_keyed_state(self.id.clone(), cx, |_, _| State::default());
-        let Tooltip { content, side, delay, gap } = self.tooltip;
+        let Tooltip { content, side, delay, gap, on_open } = self.tooltip;
         let (open, opened, bounds, tooltip_size) = {
             let state = state.read(cx);
             (state.open, state.opened, state.bounds, state.size)
@@ -146,7 +156,12 @@ impl RenderOnce for WithTooltip {
             .child(track_bounds)
             .on_hover({
                 let state = state.clone();
-                move |hovered, _, cx| set_hovered(&state, *hovered, delay, cx)
+                move |hovered, _, cx| {
+                    if *hovered && let Some(on_open) = &on_open {
+                        on_open(cx);
+                    }
+                    set_hovered(&state, *hovered, delay, cx)
+                }
             })
             // Clicking the element hides it, as tooltips do.
             .on_mouse_down(MouseButton::Left, {

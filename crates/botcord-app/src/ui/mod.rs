@@ -20,6 +20,7 @@ mod member_list;
 mod menus;
 mod moderation_modal;
 mod polls;
+mod reactions_modal;
 mod dm_profile;
 mod forum;
 mod thread_list;
@@ -70,6 +71,7 @@ pub struct AppShell {
     delete: Entity<delete_modal::DeleteModal>,
     moderation: Entity<moderation_modal::ModerationModal>,
     polls: Entity<polls::PollModal>,
+    reactions: Entity<reactions_modal::ReactionsModal>,
     viewer: Entity<image_viewer::ImageViewer>,
     links: Entity<link_modal::LinkModal>,
     new_dm: Entity<new_dm::NewDmModal>,
@@ -102,6 +104,7 @@ impl AppShell {
         let menu = context_menu::ContextMenu::install(cx);
         let bot_profile = cx.new(|cx| bot_profile::BotProfile::new(session.clone(), window, cx));
         let store = session.read(cx).messages.clone();
+        let reactions = cx.new(|cx| reactions_modal::ReactionsModal::new(session.clone(), store.clone(), cx));
         let delete = cx.new(|cx| delete_modal::DeleteModal::new(store, cx));
         let viewer = cx.new(image_viewer::ImageViewer::new);
         let links = cx.new(link_modal::LinkModal::new);
@@ -124,7 +127,7 @@ impl AppShell {
             this.chat.update(cx, |chat, cx| chat.insert_mention(*user, window, cx));
         })
         .detach();
-        Self { session, login, chat, thread, members, dm_profile, profile, bot_profile, menu, settings, delete, moderation, polls, viewer, links, new_dm, add_account, manage_accounts, resize: None, last_press: None, title_mentions: 0 }
+        Self { session, login, chat, thread, members, dm_profile, profile, bot_profile, menu, settings, delete, moderation, polls, reactions, viewer, links, new_dm, add_account, manage_accounts, resize: None, last_press: None, title_mentions: 0 }
     }
 }
 
@@ -203,6 +206,7 @@ impl Render for AppShell {
                         .child(self.new_dm.clone())
                         .child(self.moderation.clone())
                         .child(self.polls.clone())
+                        .child(self.reactions.clone())
                         .child(self.manage_accounts.clone())
                         .child(self.add_account.clone())
                         .when(self.resize.is_some(), |this| this.child(self.resize_overlay(cx))),

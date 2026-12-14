@@ -418,6 +418,9 @@ pub trait Api: Send + Sync + 'static {
     /// Ends a poll the bot posted, before its time.
     fn end_poll(&self, channel: Id<ChannelMarker>, message: Id<MessageMarker>) -> ApiFuture<Message>;
 
+    /// Up to 100 people who reacted with `emoji`, after `after` in id order.
+    fn reaction_users(&self, channel: Id<ChannelMarker>, message: Id<MessageMarker>, emoji: ReactionEmoji, after: Option<Id<UserMarker>>) -> ApiFuture<Vec<User>>;
+
     /// The first 100 people who picked an answer.
     fn poll_voters(&self, channel: Id<ChannelMarker>, message: Id<MessageMarker>, answer: u8) -> ApiFuture<Vec<User>>;
 
@@ -773,6 +776,23 @@ impl Api for HttpApi {
         Box::pin(async move { client.end_poll(channel, message).await.map_err(api_error)?.model().await.map_err(model_error) })
     }
 
+    fn reaction_users(&self, channel: Id<ChannelMarker>, message: Id<MessageMarker>, emoji: ReactionEmoji, after: Option<Id<UserMarker>>) -> ApiFuture<Vec<User>> {
+        let client = self.0.clone();
+        Box::pin(async move {
+            let request = match &emoji {
+                ReactionEmoji::Unicode(name) => RequestReactionType::Unicode { name },
+                ReactionEmoji::Custom { id, name, .. } => {
+                    RequestReactionType::Custom { id: Id::new((*id).max(1)), name: (!name.is_empty()).then_some(name.as_str()) }
+                }
+            };
+            let mut list = client.reactions(channel, message, &request).limit(100);
+            if let Some(after) = after {
+                list = list.after(after);
+            }
+            list.await.map_err(api_error)?.models().await.map_err(model_error)
+        })
+    }
+
     fn poll_voters(&self, channel: Id<ChannelMarker>, message: Id<MessageMarker>, answer: u8) -> ApiFuture<Vec<User>> {
         let client = self.0.clone();
         Box::pin(async move {
@@ -1037,6 +1057,12 @@ impl Api for RecordingApi {
     fn end_poll(&self, channel: Id<ChannelMarker>, message: Id<MessageMarker>) -> ApiFuture<Message> {
         let call = self.0.end_poll(channel, message);
         record(ApiSource::App, "POST", format!("channels/{channel}/polls/{message}/expire"), None, call, json_answer)
+    }
+
+    fn reaction_users(&self, channel: Id<ChannelMarker>, message: Id<MessageMarker>, emoji: ReactionEmoji, after: Option<Id<UserMarker>>) -> ApiFuture<Vec<User>> {
+        let path = format!("channels/{channel}/messages/{message}/reactions/{}?limit=100{}", emoji.path(), after.map(|after| format!("&after={after}")).unwrap_or_default());
+        let call = self.0.reaction_users(channel, message, emoji, after);
+        record(ApiSource::App, "GET", path, None, call, json_answer)
     }
 
     fn poll_voters(&self, channel: Id<ChannelMarker>, message: Id<MessageMarker>, answer: u8) -> ApiFuture<Vec<User>> {
