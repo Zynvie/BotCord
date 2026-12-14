@@ -53,7 +53,7 @@ use super::{
 use crate::{
     assets,
     messages::{History, HistoryChanged, LoadStatus, MessageStore, Outgoing},
-    session::{NewThread, SessionModel, Status},
+    session::{MembersChanged, NewThread, SessionModel, Status},
     settings::{AppSettings, Column},
     theme::ActiveColors,
 };
@@ -1179,7 +1179,7 @@ pub(super) struct MessagesView {
     flash: Option<Id<MessageMarker>>,
     /// Where unread messages started in the open channel, as the session says.
     new_since: Option<(Id<ChannelMarker>, u64)>,
-    _subscription: Subscription,
+    _subscriptions: [Subscription; 2],
 }
 
 impl EventEmitter<MessageAction> for MessagesView {}
@@ -1192,7 +1192,15 @@ impl MessagesView {
         viewer: Entity<ImageViewer>,
         cx: &mut Context<Self>,
     ) -> Self {
-        let subscription = cx.subscribe(&store, |this, _, HistoryChanged(channel), cx| this.sync(*channel, cx));
+        let subscriptions = [
+            cx.subscribe(&store, |this, _, HistoryChanged(channel), cx| this.sync(*channel, cx)),
+            // Names, colors and timeouts shown in the list come from members.
+            cx.subscribe(&session, |this, _, MembersChanged(guild), cx| {
+                if this.guild == Some(*guild) {
+                    cx.notify();
+                }
+            }),
+        ];
         Self {
             session,
             store,
@@ -1210,7 +1218,7 @@ impl MessagesView {
             replying: None,
             flash: None,
             new_since: None,
-            _subscription: subscription,
+            _subscriptions: subscriptions,
         }
     }
 
@@ -2222,7 +2230,7 @@ fn message_row(
     context: &RowContext,
     cx: &App,
 ) -> impl IntoElement {
-    let RowContext { store, now, tz, content_intent, profile, .. } = context;
+    let RowContext { store, now, tz, content_intent, .. } = context;
     let (now, content_intent) = (*now, *content_intent);
     let c = cx.colors();
     let id = message.id.get();
@@ -2278,7 +2286,11 @@ fn message_row(
                 )
                 .child({
                     let look = look(&message.author, context.guild, &context.session, cx);
-                    div().font_weight(FontWeight::MEDIUM).when_some(look.color, |this, color| this.text_color(color)).child(look.name)
+                    profile_link(div().id(("system-author", id)), message.author.id, context)
+                        .font_weight(FontWeight::MEDIUM)
+                        .hover(|this| this.underline())
+                        .when_some(look.color, |this, color| this.text_color(color))
+                        .child(look.name)
                 })
                 .child(div().text_color(c.text_muted).child(text.clone()))
                 .child(timestamp(messages::format_timestamp(message.timestamp, now, tz), cx))
@@ -2344,25 +2356,7 @@ fn message_row(
 
     let author = &message.author;
     let author_look = look(author, context.guild, &context.session, cx);
-    // Clicking someone's picture or name opens their profile beside it.
-    let open_profile = |element: Stateful<Div>| {
-        let Some((popout, guild)) = profile.clone() else { return element };
-        let user = author.id;
-        let session = context.session.clone();
-        let menu_popout = popout.clone();
-        element
-            .cursor_pointer()
-            .on_click(move |event, window, cx| {
-                let at = point(event.position().x + px(16.), event.position().y - px(20.));
-                popout.update(cx, |popout, cx| popout.open(guild, user, at, Side::Right, window, cx));
-            })
-            .on_mouse_down(MouseButton::Right, move |event, window, cx| {
-                cx.stop_propagation();
-                let at = point(event.position.x + px(16.), event.position.y - px(20.));
-                let menu = UserMenu { session: session.clone(), profile: Some(menu_popout.clone()), guild, user, at, side: Side::Right };
-                context_menu::open(menu.items(Vec::new(), cx), event.position, window, cx);
-            })
-    };
+    let open_profile = |element: Stateful<Div>| profile_link(element, author.id, context);
     let reply = message.reply.as_deref().map(|reply| reply_line(reply, message, context, cx));
     let avatar_top = if reply.is_some() { px(4.) + REPLY_HEIGHT } else { px(4.) };
     div().pt_4().child(
@@ -2375,6 +2369,7 @@ fn message_row(
                 .flex()
                 .items_center()
                 .gap_2()
+                .children(timeout_clock(author.id, id, context, cx))
                 .child(
                     open_profile(div().id(("author-name", id)))
                         .font_weight(FontWeight::MEDIUM)
@@ -2390,6 +2385,76 @@ fn message_row(
     )
 }
 
+/// Makes a name or picture open that person's profile beside it when
+/// clicked, and their menu when right-clicked.
+fn profile_link(element: Stateful<Div>, user: Id<UserMarker>, context: &RowContext) -> Stateful<Div> {
+    let Some((popout, guild)) = context.profile.clone() else { return element };
+    let session = context.session.clone();
+    let menu_popout = popout.clone();
+    element
+        .cursor_pointer()
+        .on_click(move |event, window, cx| {
+            // Not the click on whatever it sits in, such as a reply line.
+            cx.stop_propagation();
+            let at = point(event.position().x + px(16.), event.position().y - px(20.));
+            popout.update(cx, |popout, cx| popout.open(guild, user, at, Side::Right, window, cx));
+        })
+        .on_mouse_down(MouseButton::Right, move |event, window, cx| {
+            cx.stop_propagation();
+            let at = point(event.position.x + px(16.), event.position.y - px(20.));
+            let menu = UserMenu { session: session.clone(), profile: Some(menu_popout.clone()), guild, user, at, side: Side::Right };
+            context_menu::open(menu.items(Vec::new(), cx), event.position, window, cx);
+        })
+}
+
+/// A clock before the name of someone timed out, as in Discord. Hovering
+/// it shows how long is left, counting down.
+fn timeout_clock(user: Id<UserMarker>, message: u64, context: &RowContext, cx: &App) -> Option<impl IntoElement + use<>> {
+    let guild = context.guild?;
+    let model = context.session.read(cx);
+    let until = model.cache()?.member(guild, user)?.communication_disabled_until()?.as_secs();
+    if until <= jiff::Timestamp::now().as_second() {
+        return None;
+    }
+    let c = cx.colors();
+    let tip = Tooltip::new(move |window, cx| {
+        // Draws again each second while shown, so the time counts down.
+        let tick = window.use_keyed_state(SharedString::from("timeout-tick"), cx, |_, _| None::<Task<()>>);
+        if tick.read(cx).is_none() {
+            let task = window.spawn(cx, {
+                let tick = tick.clone();
+                async move |cx| {
+                    cx.background_executor().timer(Duration::from_secs(1)).await;
+                    cx.update(|window, cx| {
+                        tick.update(cx, |tick, _| *tick = None);
+                        window.refresh();
+                    })
+                    .ok();
+                }
+            });
+            tick.update(cx, |tick, _| *tick = Some(task));
+        }
+        let left = until - jiff::Timestamp::now().as_second();
+        if left > 0 { format!("Timed out for {} more", time_left(left)) } else { "Timeout ended".to_owned() }
+    })
+    .side(super::tooltip::Side::Top);
+    Some(
+        div()
+            .id(("timeout-clock", message))
+            .flex()
+            .items_center()
+            .child(Icon::new(IconName::Clock).size(px(16.)).text_color(c.danger))
+            .with_tooltip(SharedString::from(format!("timeout-tip-{message}")), tip),
+    )
+}
+
+/// "6d 23h", "4m 32s", "59s": the two largest parts of a span of seconds.
+fn time_left(seconds: i64) -> String {
+    let parts = [(seconds / 86_400, "d"), (seconds / 3600 % 24, "h"), (seconds / 60 % 60, "m"), (seconds % 60, "s")];
+    let first = parts.iter().position(|(n, _)| *n > 0).unwrap_or(3);
+    parts[first..].iter().take(2).filter(|(n, _)| *n > 0 || first == 3).map(|(n, unit)| format!("{n}{unit}")).collect::<Vec<_>>().join(" ")
+}
+
 /// "Someone started a thread: name. See all threads."
 fn thread_started(message: &ChatMessage, link: &ThreadLink, context: &RowContext, cx: &App) -> impl IntoElement + use<> {
     let c = cx.colors();
@@ -2401,7 +2466,13 @@ fn thread_started(message: &ChatMessage, link: &ThreadLink, context: &RowContext
         .flex_wrap()
         .items_center()
         .gap_x_1()
-        .child(div().font_weight(FontWeight::MEDIUM).when_some(look.color, |this, color| this.text_color(color)).child(look.name))
+        .child(
+            profile_link(div().id(("thread-starter", id)), message.author.id, context)
+                .font_weight(FontWeight::MEDIUM)
+                .hover(|this| this.underline())
+                .when_some(look.color, |this, color| this.text_color(color))
+                .child(look.name),
+        )
         .child(div().text_color(c.text_muted).child("started a thread:"))
         .child(
             div()
@@ -2930,11 +3001,12 @@ fn reply_line(reply: &ReplyPreview, message: &ChatMessage, context: &RowContext,
             line.cursor_pointer()
                 .child(Avatar::new(author_look.avatar_url.clone(), author_look.name.clone(), author.id.get()).size(px(16.)))
                 .child(
-                    div()
+                    profile_link(div().id(("reply-author", message.id.get())), author.id, context)
                         .flex_none()
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(author_look.color.unwrap_or(c.text))
                         .opacity(0.85)
+                        .hover(|this| this.opacity(1.).underline())
                         .child(format!("@{}", author_look.name)),
                 )
                 .child(div().min_w_0().truncate().hover(|this| this.text_color(c.text)).child(text))
@@ -3271,4 +3343,17 @@ fn empty_state(title: impl Into<SharedString>, text: impl Into<SharedString>, cx
             this.child(div().text_size(px(20.)).font_weight(FontWeight::BOLD).child(title))
         })
         .child(div().text_color(c.text_muted).child(text.into()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::time_left;
+
+    #[test]
+    fn time_left_shows_two_parts() {
+        assert_eq!(time_left(59), "59s");
+        assert_eq!(time_left(272), "4m 32s");
+        assert_eq!(time_left(3600), "1h");
+        assert_eq!(time_left(604_799), "6d 23h");
+    }
 }

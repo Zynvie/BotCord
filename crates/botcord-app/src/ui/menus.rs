@@ -67,7 +67,7 @@ impl UserMenu {
                 let name = members::author_look(cache, guild, user, 64).and_then(|look| look.name).unwrap_or_else(|| username.clone());
                 if can.timeout && timed_out {
                     let session = session.clone();
-                    items.push(MenuItem::action(format!("Remove Timeout From {name}"), move |_, cx| moderation_modal::remove_timeout(&session, guild, user, cx)).danger());
+                    items.push(MenuItem::action("Remove Timeout", move |_, cx| moderation_modal::remove_timeout(&session, guild, user, cx)).danger());
                 } else if can.timeout {
                     items.push(MenuItem::action(format!("Timeout {name}"), move |window, cx| moderation_modal::open(Kind::Timeout, guild, user, window, cx)).danger());
                 }
