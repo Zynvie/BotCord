@@ -11,6 +11,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use super::rich_text::RichText;
+use super::link_modal::open_link;
 use crate::{
     theme::ActiveColors,
     video::{self, Options, Player, Update, Volume},
@@ -130,12 +131,8 @@ impl VideoPlayer {
         &self.media
     }
 
-    /// Plays it, or opens it in the browser if it can't play here.
+    /// Plays it, which it can: see `toggle` for one that can't.
     fn start(&mut self, cx: &mut Context<Self>) {
-        if !self.media.playable() {
-            cx.open_url(&self.media.page);
-            return;
-        }
         let volume = Volume::get(cx);
         let gif = self.media.kind == MediaKind::Gif;
         let options = Options {
@@ -212,8 +209,10 @@ impl VideoPlayer {
         cx.notify();
     }
 
-    fn toggle(&mut self, cx: &mut Context<Self>) {
+    /// Plays or pauses it, or opens its page if it can't play here.
+    fn toggle(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         match &self.player {
+            None if !self.media.playable() => open_link(&self.media.page, window, cx),
             None => self.start(cx),
             Some(player) if self.ended => {
                 player.replay();
@@ -336,7 +335,7 @@ impl VideoPlayer {
             // Without libmpv it's only the still picture, which links to it.
             .when(!playing, |this| {
                 this.cursor_pointer()
-                    .on_click(move |_, _, cx| cx.open_url(&page))
+                    .on_click(move |_, window, cx| open_link(&page, window, cx))
                     .child(badge("GIF"))
             })
             .into_any_element()
@@ -355,7 +354,7 @@ impl VideoPlayer {
         let started = self.player.is_some();
         let toggle = {
             let this = this.clone();
-            move |_: &ClickEvent, _: &mut Window, cx: &mut App| this.update(cx, |this, cx| this.toggle(cx))
+            move |_: &ClickEvent, window: &mut Window, cx: &mut App| this.update(cx, |this, cx| this.toggle(window, cx))
         };
         let center = if let Some(error) = &self.error {
             let page = self.media.page.clone();
@@ -378,9 +377,9 @@ impl VideoPlayer {
                             .text_color(cx.colors().link)
                             .cursor_pointer()
                             .hover(|style| style.underline())
-                            .on_click(move |_, _, cx| {
+                            .on_click(move |_, window, cx| {
                                 cx.stop_propagation();
-                                cx.open_url(&page)
+                                open_link(&page, window, cx)
                             })
                             .child("Open in Browser"),
                     )
@@ -507,9 +506,9 @@ impl VideoPlayer {
         };
         let play = {
             let this = this.clone();
-            button("video-play", play_icon).on_click(move |_, _, cx| {
+            button("video-play", play_icon).on_click(move |_, window, cx| {
                 cx.stop_propagation();
-                this.update(cx, |this, cx| this.toggle(cx));
+                this.update(cx, |this, cx| this.toggle(window, cx));
             })
         };
         let seek = bar(
@@ -613,7 +612,7 @@ impl VideoPlayer {
                             .cursor_pointer()
                             .text_color(c.text_muted)
                             .hover(|style| style.text_color(c.text))
-                            .on_click(move |_, _, cx| cx.open_url(&url))
+                            .on_click(move |_, window, cx| open_link(&url, window, cx))
                             .child(Icon::new(IconName::Download).size(px(24.))),
                     ),
             )

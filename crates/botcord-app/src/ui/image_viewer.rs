@@ -7,6 +7,7 @@ use gpui_kit::assets::IconName;
 use gpui_kit::*;
 
 use super::video_player::{Action, VideoPlayer};
+use super::link_modal::open_link;
 use crate::theme::ActiveColors;
 
 /// A picture to show: where it is, and its size if known.
@@ -119,7 +120,7 @@ impl Render for ImageViewer {
                             .cursor_pointer()
                             .hover(|style| style.text_color(gpui_kit::white()).underline())
                             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                            .on_click(move |_, _, cx| cx.open_url(&original))
+                            .on_click(move |_, window, cx| open_link(&original, window, cx))
                             .child("Open in Browser"),
                     )
                     .into_any_element()

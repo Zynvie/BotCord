@@ -19,6 +19,7 @@ use super::{
     rich_text::RichText,
     video_player::{self, MediaKind, VideoPlayer},
 };
+use super::link_modal::open_link;
 use crate::theme::ActiveColors;
 
 /// The biggest a lone picture is drawn.
@@ -366,7 +367,7 @@ fn file_card(message: &ChatMessage, ix: usize, attachment: &Attachment, cx: &App
                 .cursor_pointer()
                 .text_color(c.text_muted)
                 .hover(|style| style.text_color(c.text))
-                .on_click(move |_, _, cx| cx.open_url(&url))
+                .on_click(move |_, window, cx| open_link(&url, window, cx))
                 .child(Icon::new(IconName::Download).size(px(24.))),
         ))
 }
@@ -389,7 +390,7 @@ pub fn embed(message: &ChatMessage, ix: usize, embed: &Embed, context: &RowConte
         if gifv {
             // GPUI can't play the video Discord sends for these, so the
             // still picture links to it.
-            element = element.on_click(move |_, _, cx| cx.open_url(&page)).child(gif_badge());
+            element = element.on_click(move |_, window, cx| open_link(&page, window, cx)).child(gif_badge());
         }
         return element.into_any_element();
     }
@@ -541,7 +542,7 @@ fn card(
         );
         // Videos open where they play.
         if let (EmbedKind::Video, Some(page)) = (embed.kind, embed.url.clone()) {
-            picture = picture.on_click(move |_, _, cx| cx.open_url(&page)).child(
+            picture = picture.on_click(move |_, window, cx| open_link(&page, window, cx)).child(
                 div().absolute().inset_0().flex().items_center().justify_center().child(
                     div()
                         .size(px(48.))

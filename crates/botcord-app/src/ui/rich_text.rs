@@ -10,6 +10,7 @@ use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
+use super::link_modal::open_link;
 use crate::assets::{EMOJI_GAP, EMOJI_GAP_FONT};
 use crate::theme::ActiveColors;
 
@@ -330,7 +331,7 @@ impl RenderOnce for RichText {
                     return;
                 }
                 match kind {
-                    Kind::Link(url) => cx.open_url(url),
+                    Kind::Link(url) => open_link(url, window, cx),
                     Kind::Action { action, .. } => action(event, window, cx),
                     Kind::Plain(_) | Kind::Emoji(_) => {}
                 }

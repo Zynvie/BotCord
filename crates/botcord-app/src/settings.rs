@@ -25,15 +25,31 @@ impl AppSettings {
     }
 
     pub fn set_developer_mode(on: bool, cx: &mut App) {
-        let this = cx.global_mut::<Self>();
-        this.saved.developer_mode = on;
-        let saved = this.saved.clone();
+        cx.global_mut::<Self>().saved.developer_mode = on;
+        Self::save(cx);
+        crate::ui::devtools::developer_mode_changed(cx);
+        cx.refresh_windows();
+    }
+
+    /// Whether links to `domain` open without asking first.
+    pub fn trusts(domain: &str, cx: &App) -> bool {
+        cx.global::<Self>().saved.trusted_domains.iter().any(|trusted| trusted == domain)
+    }
+
+    pub fn trust(domain: &str, cx: &mut App) {
+        if Self::trusts(domain, cx) {
+            return;
+        }
+        cx.global_mut::<Self>().saved.trusted_domains.push(domain.to_owned());
+        Self::save(cx);
+    }
+
+    fn save(cx: &App) {
+        let saved = cx.global::<Self>().saved.clone();
         session::runtime().spawn_blocking(move || {
             if let Err(error) = saved.save() {
                 tracing::warn!(%error, "could not save settings");
             }
         });
-        crate::ui::devtools::developer_mode_changed(cx);
-        cx.refresh_windows();
     }
 }

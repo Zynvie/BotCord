@@ -11,6 +11,8 @@ use crate::config_dir;
 pub struct Settings {
     /// Records logs, gateway events and API calls for DevTools.
     pub developer_mode: bool,
+    /// Websites whose links open without asking first.
+    pub trusted_domains: Vec<String>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -65,8 +67,9 @@ mod tests {
         let path = dir.join("settings.toml");
         assert_eq!(Settings::load_from(&path).unwrap(), Settings::default());
 
-        Settings { developer_mode: true }.save_to(&path).unwrap();
-        assert!(Settings::load_from(&path).unwrap().developer_mode);
+        let settings = Settings { developer_mode: true, trusted_domains: vec!["example.com".into()] };
+        settings.save_to(&path).unwrap();
+        assert_eq!(Settings::load_from(&path).unwrap(), settings);
 
         fs::write(&path, "future_setting = 3\n").unwrap();
         assert_eq!(Settings::load_from(&path).unwrap(), Settings::default());
