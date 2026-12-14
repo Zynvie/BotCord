@@ -367,12 +367,20 @@ fn category_row(category: &SidebarChannel, collapsed: bool, session: Entity<Sess
         .font_weight(FontWeight::SEMIBOLD)
         .text_color(c.text_muted)
         .hover(|style| style.text_color(c.text))
+        .group("category-row")
+        .when_some(session.read(cx).selected_guild, |row, guild| {
+            row.on_mouse_down(MouseButton::Right, move |event, window, cx| {
+                cx.stop_propagation();
+                let items = vec![MenuItem::action("Edit Category", move |window, cx| super::server_settings::open_channel(guild, id, window, cx)).icon(IconName::Settings), MenuItem::Separator, MenuItem::copy("Copy Category ID", id.to_string()).icon(IconName::IdCard)];
+                context_menu::open(items, event.position, window, cx);
+            })
+        })
         .on_click(move |_, _, cx| session.update(cx, |session, cx| session.toggle_category(id, cx)))
         .child(
             Icon::new(if collapsed { IconName::ChevronRight } else { IconName::ChevronDown })
                 .size(px(12.)),
         )
-        .child(div().truncate().child(category.name.clone()))
+        .child(div().flex_1().truncate().child(category.name.clone()))
 }
 
 /// `unread` is whether there's something new, and how many times it pings
@@ -386,6 +394,7 @@ fn channel_row(channel: SidebarChannel, selected: bool, (unread, mentions): (boo
     let unread = !selected && (unread || mentions > 0);
     div()
         .id(ElementId::Name(format!("channel-{id}").into()))
+        .group("channel-row")
         .relative()
         .flex()
         .items_center()
@@ -410,6 +419,21 @@ fn channel_row(channel: SidebarChannel, selected: bool, (unread, mentions): (boo
         })
         .child(Icon::new(channel_icon(channel.kind)).size(px(18.)).text_color(c.text_muted))
         .child(div().flex_1().truncate().child(channel.name))
+        .when_some(guild, |row, guild| {
+            row.child(
+                div()
+                    .id(ElementId::Name(format!("channel-gear-{id}").into()))
+                    .flex_none()
+                    .when(!selected, |this| this.invisible().group_hover("channel-row", |style| style.visible()))
+                    .text_color(c.text_muted)
+                    .hover(move |style| style.text_color(c.text))
+                    .on_click(move |_, window, cx| {
+                        cx.stop_propagation();
+                        super::server_settings::open_channel(guild, id, window, cx);
+                    })
+                    .child(Icon::new(IconName::Settings).size(px(16.))),
+            )
+        })
         // At the sidebar's edge, past the row's own padding.
         .when(unread, |row| row.child(div().absolute().left(px(-8.)).top(px(12.)).w(px(4.)).h(px(8.)).rounded_r(px(4.)).bg(c.text)))
         .when(mentions > 0 && !selected, |row| row.child(mention_count(mentions, cx)))
@@ -471,6 +495,11 @@ pub fn channel_menu(session: &Entity<SessionModel>, guild: Option<Id<GuildMarker
     if unread {
         let session = session.clone();
         items.push(MenuItem::action("Mark As Read", move |_, cx| session.update(cx, |session, cx| session.mark_read(channel, cx))).icon(IconName::Check));
+        items.push(MenuItem::Separator);
+    }
+    let thread = session.read(cx).cache().and_then(|cache| cache.channel(channel)).is_some_and(|channel| channel.kind.is_thread());
+    if let Some(guild) = guild.filter(|_| !thread) {
+        items.push(MenuItem::action("Edit Channel", move |window, cx| super::server_settings::open_channel(guild, channel, window, cx)).icon(IconName::Settings));
         items.push(MenuItem::Separator);
     }
     let mute = session.clone();

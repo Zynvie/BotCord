@@ -13,6 +13,7 @@ pub fn config_dir() -> Option<PathBuf> {
 
 pub mod accounts;
 pub mod audit_log;
+pub mod channel_settings;
 pub mod devtools;
 pub mod dms;
 pub mod emoji;
