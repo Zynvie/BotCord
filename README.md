@@ -34,4 +34,4 @@ cargo run --release
 
 ## License
 
-GPL-3.0. See [LICENSE](LICENSE).
+All rights reserved. See [LICENSE](LICENSE).
