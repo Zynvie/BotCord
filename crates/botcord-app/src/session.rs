@@ -1,11 +1,28 @@
-//! The app's view of the login: which screen to show, and the running
-//! gateway connection behind it.
+//! The app's view of the connection: which screen to show, the running
+//! session, and what the person has selected.
+
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+};
 
 use botcord_core::{
     accounts::{self, Accounts, SavedAccount},
-    session::{self, BotUser, LoginError, Session, SessionEvent},
+    guilds,
+    session::{self, BotUser, Cache, EventReceiver, LoginError, Session, SessionEvent},
 };
 use gpui_kit::*;
+use twilight_model::{
+    gateway::event::Event,
+    id::{
+        Id,
+        marker::{ChannelMarker, GuildMarker},
+    },
+};
+
+/// Makes a session from something other than a bot token, such as
+/// recorded events. Used instead of the login screen when set.
+pub type SessionSource = Arc<dyn Fn() -> (Session, EventReceiver) + Send + Sync>;
 
 pub enum Status {
     LoggedOut { error: Option<SharedString> },
@@ -17,16 +34,33 @@ pub struct SessionModel {
     pub status: Status,
     session: Option<Session>,
     events: Option<Task<()>>,
+    /// Servers in the order Discord listed them, then any joined later.
+    pub guild_order: Vec<Id<GuildMarker>>,
+    pub selected_guild: Option<Id<GuildMarker>>,
+    /// The last channel opened in each server.
+    pub selected_channels: HashMap<Id<GuildMarker>, Id<ChannelMarker>>,
+    pub collapsed_categories: HashSet<Id<ChannelMarker>>,
 }
 
 impl SessionModel {
-    /// Starts logged out, or connects with the saved account if there is one.
-    pub fn new(cx: &mut Context<Self>) -> Self {
+    /// Connects with `source` if given, else with the saved account if there
+    /// is one, else starts logged out.
+    pub fn new(source: Option<SessionSource>, cx: &mut Context<Self>) -> Self {
         let mut this = Self {
             status: Status::LoggedOut { error: None },
             session: None,
             events: None,
+            guild_order: Vec::new(),
+            selected_guild: None,
+            selected_channels: HashMap::new(),
+            collapsed_categories: HashSet::new(),
         };
+
+        if let Some(source) = source {
+            let (session, events) = source();
+            this.start(session, events, cx);
+            return this;
+        }
 
         let saved = Accounts::load()
             .inspect_err(|error| tracing::warn!(%error, "could not load accounts"))
@@ -58,6 +92,11 @@ impl SessionModel {
 
     pub fn is_busy(&self) -> bool {
         matches!(self.status, Status::Connecting)
+    }
+
+    /// The cache of the running session, if any.
+    pub fn cache(&self) -> Option<&Arc<Cache>> {
+        self.session.as_ref().map(Session::cache)
     }
 
     pub fn log_in(&mut self, token: &str, cx: &mut Context<Self>) {
@@ -107,8 +146,7 @@ impl SessionModel {
             Status::Ready(user) => Some(user.id),
             _ => None,
         };
-        self.session = None;
-        self.events = None;
+        self.stop();
         self.status = Status::LoggedOut { error: None };
         cx.notify();
         if let Some(id) = id {
@@ -116,9 +154,50 @@ impl SessionModel {
         }
     }
 
+    pub fn select_guild(&mut self, guild: Id<GuildMarker>, cx: &mut Context<Self>) {
+        self.selected_guild = Some(guild);
+        cx.notify();
+    }
+
+    /// The open channel: the last one picked in this server, or else its
+    /// first text channel, like Discord.
+    pub fn selected_channel(&self) -> Option<Id<ChannelMarker>> {
+        let guild = self.selected_guild?;
+        if let Some(channel) = self.selected_channels.get(&guild) {
+            return Some(*channel);
+        }
+        let (Status::Ready(user), Some(cache)) = (&self.status, self.cache()) else {
+            return None;
+        };
+        guilds::sidebar(cache, guild, Id::new(user.id))
+            .into_iter()
+            .flat_map(|group| group.channels)
+            .find(|channel| channel.can_open())
+            .map(|channel| channel.id)
+    }
+
+    pub fn select_channel(&mut self, channel: Id<ChannelMarker>, cx: &mut Context<Self>) {
+        if let Some(guild) = self.selected_guild {
+            self.selected_channels.insert(guild, channel);
+            cx.notify();
+        }
+    }
+
+    pub fn toggle_category(&mut self, category: Id<ChannelMarker>, cx: &mut Context<Self>) {
+        if !self.collapsed_categories.remove(&category) {
+            self.collapsed_categories.insert(category);
+        }
+        cx.notify();
+    }
+
     fn connect(&mut self, token: String, cx: &mut Context<Self>) {
-        let (session, mut events) = Session::connect(token);
+        let (session, events) = Session::connect(token);
+        self.start(session, events, cx);
+    }
+
+    fn start(&mut self, session: Session, mut events: EventReceiver, cx: &mut Context<Self>) {
         self.session = Some(session);
+        self.guild_order.clear();
         self.status = Status::Connecting;
         self.events = Some(cx.spawn(async move |this, cx| {
             while let Some(event) = events.recv().await {
@@ -130,12 +209,17 @@ impl SessionModel {
         cx.notify();
     }
 
+    fn stop(&mut self) {
+        self.session = None;
+        self.events = None;
+        self.guild_order.clear();
+        self.selected_guild = None;
+        self.selected_channels.clear();
+    }
+
     fn handle(&mut self, event: SessionEvent, cx: &mut Context<Self>) {
         match event {
-            SessionEvent::Ready(user) => {
-                self.status = Status::Ready(user);
-                cx.notify();
-            }
+            SessionEvent::Gateway(event) => self.handle_gateway(*event, cx),
             SessionEvent::Failed(error) => {
                 if error == LoginError::InvalidToken
                     && let Ok(Some(id)) = Accounts::load().map(|accounts| accounts.current)
@@ -147,9 +231,35 @@ impl SessionModel {
         }
     }
 
+    fn handle_gateway(&mut self, event: Event, cx: &mut Context<Self>) {
+        match &event {
+            Event::Ready(ready) => {
+                self.guild_order = ready.guilds.iter().map(|guild| guild.id).collect();
+                self.status = Status::Ready(BotUser::from(&ready.user));
+            }
+            Event::GuildCreate(guild) => {
+                if !self.guild_order.contains(&guild.id()) {
+                    self.guild_order.push(guild.id());
+                }
+                if self.selected_guild.is_none() {
+                    self.selected_guild = Some(guild.id());
+                }
+            }
+            Event::GuildDelete(guild) if !guild.unavailable.unwrap_or(false) => {
+                self.guild_order.retain(|id| *id != guild.id);
+                self.selected_channels.remove(&guild.id);
+                if self.selected_guild == Some(guild.id) {
+                    self.selected_guild = self.guild_order.first().copied();
+                }
+            }
+            Event::GatewayHeartbeat | Event::GatewayHeartbeatAck | Event::GatewayHello(_) => return,
+            _ => {}
+        }
+        cx.notify();
+    }
+
     fn fail(&mut self, error: LoginError, cx: &mut Context<Self>) {
-        self.session = None;
-        self.events = None;
+        self.stop();
         self.status = Status::LoggedOut { error: Some(error.to_string().into()) };
         cx.notify();
     }

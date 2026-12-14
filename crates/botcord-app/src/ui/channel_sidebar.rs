@@ -1,15 +1,65 @@
+use botcord_core::guilds::{self, SidebarChannel};
+use gpui_kit::assets::IconName;
+use gpui_kit::component::Icon;
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
+use twilight_model::{channel::ChannelType, id::Id};
 
 use super::LEFT_COLUMN_BOTTOM_SPACE;
-use crate::theme::ActiveColors;
+use crate::{
+    session::{SessionModel, Status},
+    theme::ActiveColors,
+};
 
-/// Server name on top, channels below. Empty until we are logged in.
+/// Server name on top, its channels grouped by category below.
 #[derive(IntoElement)]
-pub struct ChannelSidebar;
+pub struct ChannelSidebar {
+    pub session: Entity<SessionModel>,
+}
+
+pub fn channel_icon(kind: ChannelType) -> IconName {
+    match kind {
+        ChannelType::GuildAnnouncement => IconName::Megaphone,
+        ChannelType::GuildVoice => IconName::Volume2,
+        ChannelType::GuildStageVoice => IconName::RadioTower,
+        ChannelType::GuildForum => IconName::MessagesSquare,
+        ChannelType::GuildMedia => IconName::Image,
+        _ => IconName::Hash,
+    }
+}
 
 impl RenderOnce for ChannelSidebar {
     fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
         let c = cx.colors();
+        let model = self.session.read(cx);
+        let viewer = match &model.status {
+            Status::Ready(user) => Some(Id::new(user.id)),
+            _ => None,
+        };
+        let selected_channel = model.selected_channel();
+        let collapsed = model.collapsed_categories.clone();
+        let (title, groups) = match (model.cache(), model.selected_guild, viewer) {
+            (Some(cache), Some(guild), Some(viewer)) => (
+                guilds::guild(cache, guild).map(|guild| guild.name),
+                guilds::sidebar(cache, guild, viewer),
+            ),
+            _ => (None, Vec::new()),
+        };
+
+        let mut rows: Vec<AnyElement> = Vec::new();
+        for group in groups {
+            let is_collapsed = group.category.as_ref().is_some_and(|category| collapsed.contains(&category.id));
+            if let Some(category) = &group.category {
+                rows.push(category_row(category, is_collapsed, self.session.clone(), cx).into_any_element());
+            }
+            for channel in group.channels {
+                let is_selected = selected_channel == Some(channel.id);
+                if is_collapsed && !is_selected {
+                    continue;
+                }
+                rows.push(channel_row(channel, is_selected, self.session.clone(), cx).into_any_element());
+            }
+        }
 
         div()
             .w(px(244.))
@@ -32,8 +82,68 @@ impl RenderOnce for ChannelSidebar {
                     .border_color(c.border)
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_size(px(15.))
-                    .child("No server selected"),
+                    .child(div().truncate().child(title.unwrap_or_else(|| "No server selected".into()))),
             )
-            .child(div().flex_1().min_h_0().pb(LEFT_COLUMN_BOTTOM_SPACE))
+            .child(
+                div()
+                    .id("channels")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .px_2()
+                    .pt_3()
+                    .pb(LEFT_COLUMN_BOTTOM_SPACE)
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.))
+                    .children(rows),
+            )
     }
+}
+
+fn category_row(category: &SidebarChannel, collapsed: bool, session: Entity<SessionModel>, cx: &App) -> impl IntoElement {
+    let c = cx.colors();
+    let id = category.id;
+    div()
+        .id(ElementId::Name(format!("category-{id}").into()))
+        .flex()
+        .items_center()
+        .gap_1()
+        .pt_4()
+        .pb_1()
+        .px_1()
+        .cursor_pointer()
+        .text_size(px(12.))
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(c.text_muted)
+        .hover(|style| style.text_color(c.text))
+        .on_click(move |_, _, cx| session.update(cx, |session, cx| session.toggle_category(id, cx)))
+        .child(
+            Icon::new(if collapsed { IconName::ChevronRight } else { IconName::ChevronDown })
+                .size(px(12.)),
+        )
+        .child(div().truncate().child(category.name.clone()))
+}
+
+fn channel_row(channel: SidebarChannel, selected: bool, session: Entity<SessionModel>, cx: &App) -> impl IntoElement {
+    let c = cx.colors();
+    let id = channel.id;
+    let can_open = !channel.is_voice();
+    div()
+        .id(ElementId::Name(format!("channel-{id}").into()))
+        .flex()
+        .items_center()
+        .gap_2()
+        .px_2()
+        .py(px(6.))
+        .rounded(px(6.))
+        .cursor_pointer()
+        .text_color(if selected { c.text } else { c.text_muted })
+        .when(selected, |row| row.bg(c.selected).font_weight(FontWeight::MEDIUM))
+        .when(!selected, |row| row.hover(|style| style.bg(c.hover).text_color(c.text)))
+        .when(can_open, |row| {
+            row.on_click(move |_, _, cx| session.update(cx, |session, cx| session.select_channel(id, cx)))
+        })
+        .child(Icon::new(channel_icon(channel.kind)).size(px(18.)).text_color(c.text_muted))
+        .child(div().truncate().child(channel.name))
 }

@@ -11,7 +11,7 @@ use gpui_kit::component::window_border;
 use gpui_kit::*;
 
 use crate::{
-    session::{SessionModel, Status},
+    session::{SessionModel, SessionSource, Status},
     theme::ActiveColors,
 };
 
@@ -26,8 +26,8 @@ pub struct AppShell {
 }
 
 impl AppShell {
-    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let session = cx.new(SessionModel::new);
+    pub fn new(source: Option<SessionSource>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let session = cx.new(|cx| SessionModel::new(source, cx));
         let login = cx.new(|cx| login::LoginView::new(session.clone(), window, cx));
         cx.observe(&session, |_, _, cx| cx.notify()).detach();
         Self { session, login }
@@ -75,11 +75,11 @@ fn main_layout(user: BotUser, session: Entity<SessionModel>) -> impl IntoElement
                 .flex_none()
                 .flex()
                 .h_full()
-                .child(server_rail::ServerRail)
-                .child(channel_sidebar::ChannelSidebar)
-                .child(user_panel::UserPanel { user, session }),
+                .child(server_rail::ServerRail { session: session.clone() })
+                .child(channel_sidebar::ChannelSidebar { session: session.clone() })
+                .child(user_panel::UserPanel { user, session: session.clone() }),
         )
-        .child(chat::Chat)
+        .child(chat::Chat { session })
         .child(member_list::MemberList)
 }
 
