@@ -46,7 +46,11 @@ pub fn run(options: RunOptions) {
             };
 
             let session_source = session_source.clone();
-            gpui_kit::open_window(window_options, cx, move |window, cx| {
+            // Opened without GPUI Kit's Root: on Linux it surrounds the window
+            // with a 20px margin for a drop shadow, which shows up as a black
+            // or invisible, unclickable strip on some X11 setups. AppShell
+            // draws the window frame itself instead.
+            cx.open_window(window_options, move |window, cx| {
                 window.set_window_title(APP_NAME);
                 cx.new(|cx| ui::AppShell::new(session_source, window, cx))
             })

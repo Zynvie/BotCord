@@ -10,7 +10,7 @@ mod title_bar;
 mod user_panel;
 
 use botcord_core::session::BotUser;
-use gpui_kit::component::{window_border, window_corner_radii};
+use gpui_kit::component::{ActiveTheme as _, window_border, window_corner_radii};
 use gpui_kit::*;
 
 use crate::{
@@ -42,13 +42,15 @@ impl Render for AppShell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let c = cx.colors();
         let radii = window_corner_radii(window, cx);
+        // Normally done by GPUI Kit's Root, which this window doesn't use.
+        window.set_rem_size(cx.theme().font_size);
         let body = match &self.session.read(cx).status {
             Status::Ready(user) => main_layout(user.clone(), self.session.clone()).into_any_element(),
             Status::Connecting if !self.login_was_shown(cx) => login::ConnectingScreen.into_any_element(),
             _ => self.login.clone().into_any_element(),
         };
 
-        // No shadow margin: some X11 setups paint it black instead of transparent.
+        // No shadow margin: some X11 setups paint it black or leave it unclickable.
         window_border().shadow_size(px(0.)).child(
             div()
                 .size_full()
