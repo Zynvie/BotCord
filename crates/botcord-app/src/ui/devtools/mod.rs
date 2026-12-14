@@ -44,9 +44,12 @@ pub fn open(cx: &mut App) {
     }
     let Host { session, window } = cx.global::<Host>();
     let (session, window) = (session.clone(), *window);
+    // Looked up rather than updated: from inside its own key handling the
+    // window can't be updated, and that isn't a reason to open another.
     if let Some(handle) = window
-        && handle.update(cx, |_, window, _| window.activate_window()).is_ok()
+        && cx.windows().iter().any(|open| open.window_id() == handle.window_id())
     {
+        handle.update(cx, |_, window, _| window.activate_window()).ok();
         return;
     }
     let Some(session) = session else { return };
@@ -211,6 +214,8 @@ impl Render for DevTools {
                 .size_full()
                 .flex()
                 .flex_col()
+                // The same keys that open DevTools close it, like in a browser.
+                .on_action(|_: &ToggleDevTools, window, _| window.remove_window())
                 .bg(c.chat)
                 .rounded_tl(radii.top_left)
                 .rounded_tr(radii.top_right)
