@@ -5,7 +5,17 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use twilight_model::{channel::ChannelType, id::Id};
 
-use super::{LEFT_COLUMN_BOTTOM_SPACE, scroll_list::ScrollList};
+use botcord_core::{dms::DmChannel, members::{self, Presence}};
+use twilight_model::id::marker::ChannelMarker;
+
+use super::{
+    LEFT_COLUMN_BOTTOM_SPACE,
+    avatar::Avatar,
+    member_list::app_tag,
+    new_dm, profile,
+    scroll_list::ScrollList,
+    tooltip::{Tooltip, TooltipExt as _},
+};
 use crate::{
     session::{SessionModel, Status},
     theme::ActiveColors,
@@ -24,12 +34,16 @@ pub fn channel_icon(kind: ChannelType) -> IconName {
         ChannelType::GuildStageVoice => IconName::RadioTower,
         ChannelType::GuildForum => IconName::MessagesSquare,
         ChannelType::GuildMedia => IconName::Image,
+        ChannelType::Private => IconName::AtSign,
         _ => IconName::Hash,
     }
 }
 
 impl RenderOnce for ChannelSidebar {
     fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
+        if self.session.read(cx).home {
+            return dm_sidebar(self.session, cx).into_any_element();
+        }
         let c = cx.colors();
         let model = self.session.read(cx);
         let viewer = match &model.status {
@@ -93,8 +107,196 @@ impl RenderOnce for ChannelSidebar {
                     div().px_2().pt_3().pb_2().flex().flex_col().gap(px(2.)).children(rows),
                 )),
             )
+            .into_any_element()
     }
 }
+
+/// The home screen's sidebar: the bot's DMs, newest first.
+fn dm_sidebar(session: Entity<SessionModel>, cx: &App) -> impl IntoElement + use<> {
+    let c = cx.colors();
+    let model = session.read(cx);
+    let selected = model.selected_dm;
+    let rows: Vec<AnyElement> = model
+        .dms
+        .list()
+        .iter()
+        .map(|dm| {
+            let channel = Id::new(dm.channel);
+            let (servers, presence) = match model.cache() {
+                Some(cache) => members::mutual(cache, &model.guild_order, Id::new(dm.user.max(1))),
+                None => (Vec::new(), None),
+            };
+            let subtitle = if servers.is_empty() { dm.username.clone() } else { servers.join(", ") };
+            let unread = (model.unread.is_unread(dm.channel), model.unread.mentions(dm.channel));
+            dm_row(dm, subtitle, presence, selected == Some(channel), unread, session.clone(), cx).into_any_element()
+        })
+        .collect();
+    let empty = rows.is_empty().then(|| {
+        div().px_2().pt_1().text_size(px(13.)).text_color(c.text_muted).child("No DMs yet. Start one, or wait for someone to message the bot.")
+    });
+    div()
+        .w(px(244.))
+        .h_full()
+        .flex()
+        .flex_col()
+        .bg(c.sidebar)
+        .border_t_1()
+        .border_l_1()
+        .border_color(c.border)
+        .rounded_tl(px(10.))
+        .child(
+            div().h(px(48.)).flex_none().flex().items_center().px(px(10.)).border_b_1().border_color(c.border).child(
+                div()
+                    .id("find-dm")
+                    .flex_1()
+                    .h(px(30.))
+                    .px(px(10.))
+                    .flex()
+                    .items_center()
+                    .rounded(px(6.))
+                    .bg(c.base)
+                    .cursor_pointer()
+                    .text_size(px(13.))
+                    .text_color(c.text_muted)
+                    .on_click(|_, window, cx| new_dm::open(window, cx))
+                    .child("Find or start a conversation"),
+            ),
+        )
+        .child(
+            div().flex_1().min_h_0().mb(LEFT_COLUMN_BOTTOM_SPACE).child(ScrollList::new(
+                "dms",
+                div()
+                    .px_2()
+                    .pt_3()
+                    .pb_2()
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.))
+                    .child(
+                        div()
+                            .px_2()
+                            .pb_1()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .text_size(px(12.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(c.text_muted)
+                            .child("Direct Messages")
+                            .child(
+                                div()
+                                    .id("new-dm")
+                                    .cursor_pointer()
+                                    .hover(|style| style.text_color(c.text))
+                                    .on_click(|_, window, cx| new_dm::open(window, cx))
+                                    .child(Icon::new(IconName::Plus).size(px(16.)))
+                                    .with_tooltip("new-dm-tip", Tooltip::text("Start a DM")),
+                            ),
+                    )
+                    .children(rows)
+                    .children(empty)
+                    .child(
+                        div()
+                            .px_2()
+                            .pt_3()
+                            .text_size(px(12.))
+                            .text_color(c.text_muted)
+                            .child("Discord doesn't give bots a list of their DMs. These are the ones BotCord has seen, plus any you start."),
+                    ),
+            )),
+        )
+}
+
+fn dm_row(
+    dm: &DmChannel,
+    subtitle: String,
+    presence: Option<Presence>,
+    selected: bool,
+    (unread, mentions): (bool, u32),
+    session: Entity<SessionModel>,
+    cx: &App,
+) -> impl IntoElement + use<> {
+    let c = cx.colors();
+    let channel: Id<ChannelMarker> = Id::new(dm.channel);
+    let unread = !selected && (unread || mentions > 0);
+    let ring = if selected { c.selected } else { c.sidebar };
+    let status = presence.and_then(profile::status_color);
+    let close_session = session.clone();
+    div()
+        .id(ElementId::Name(format!("dm-{channel}").into()))
+        .group("dm-row")
+        .relative()
+        .flex()
+        .items_center()
+        .gap_3()
+        .px_2()
+        .py(px(6.))
+        .rounded(px(6.))
+        .cursor_pointer()
+        .when(selected, |row| row.bg(c.selected))
+        .when(!selected, |row| row.hover(|style| style.bg(c.hover)))
+        .on_click(move |_, _, cx| session.update(cx, |session, cx| session.open_dm(channel, cx)))
+        .child(
+            div()
+                .relative()
+                .flex_none()
+                .size(px(32.))
+                .child(Avatar::new(dm.avatar_url(64), dm.name.clone(), dm.user).size(px(32.)))
+                .when_some(status, |this, color| {
+                    this.child(
+                        div()
+                            .absolute()
+                            .right(px(-3.))
+                            .bottom(px(-3.))
+                            .size(px(16.))
+                            .rounded_full()
+                            .bg(ring)
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(div().size(px(10.)).rounded_full().bg(color)),
+                    )
+                }),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_1()
+                        .child(
+                            div()
+                                .truncate()
+                                .font_weight(if unread { FontWeight::SEMIBOLD } else { FontWeight::MEDIUM })
+                                .text_color(if selected || unread { c.text } else { c.text_muted })
+                                .child(dm.name.clone()),
+                        )
+                        .when(dm.bot, |this| this.child(app_tag())),
+                )
+                .child(div().truncate().text_size(px(12.)).text_color(c.text_muted).child(subtitle)),
+        )
+        .when(unread, |row| row.child(div().absolute().left(px(-8.)).top(px(18.)).w(px(4.)).h(px(8.)).rounded_r(px(4.)).bg(c.text)))
+        .when(mentions > 0 && !selected, |row| row.child(mention_count(mentions, cx)))
+        .child(
+            div()
+                .id(ElementId::Name(format!("close-dm-{channel}").into()))
+                .flex_none()
+                .invisible()
+                .group_hover("dm-row", |style| style.visible())
+                .text_color(c.text_muted)
+                .hover(|style| style.text_color(c.text))
+                .on_click(move |_, _, cx| {
+                    cx.stop_propagation();
+                    close_session.update(cx, |session, cx| session.close_dm(channel, cx));
+                })
+                .child(Icon::new(IconName::X).size(px(16.)))
+                .with_tooltip(ElementId::Name(format!("close-dm-tip-{channel}").into()), Tooltip::text("Close DM")),
+        )
+}
+
 
 fn category_row(category: &SidebarChannel, collapsed: bool, session: Entity<SessionModel>, cx: &App) -> impl IntoElement {
     let c = cx.colors();

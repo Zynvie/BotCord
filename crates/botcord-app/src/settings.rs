@@ -70,6 +70,18 @@ impl AppSettings {
         Self::save(cx);
     }
 
+    /// Whether the profile panel shows beside DMs.
+    pub fn dm_profile(cx: &App) -> bool {
+        !cx.global::<Self>().saved.hide_dm_profile
+    }
+
+    /// Shows or hides the profile panel for every DM.
+    pub fn set_dm_profile(show: bool, cx: &mut App) {
+        cx.global_mut::<Self>().saved.hide_dm_profile = !show;
+        Self::save(cx);
+        cx.refresh_windows();
+    }
+
     fn save(cx: &App) {
         let saved = cx.global::<Self>().saved.clone();
         session::runtime().spawn_blocking(move || {

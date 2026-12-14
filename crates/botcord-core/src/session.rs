@@ -23,7 +23,7 @@ use crate::messages::ReactionEmoji;
 use twilight_model::{
     http::attachment::Attachment,
     channel::{
-        Message,
+        Channel, Message,
         message::{AllowedMentions, MentionType},
     },
     guild::Member,
@@ -48,6 +48,8 @@ const BASE_INTENTS: Intents = Intents::GUILDS
     .union(Intents::GUILD_EMOJIS_AND_STICKERS)
     .union(Intents::GUILD_MESSAGE_REACTIONS)
     .union(Intents::GUILD_MESSAGE_TYPING)
+    .union(Intents::DIRECT_MESSAGES)
+    .union(Intents::DIRECT_MESSAGE_REACTIONS)
     .union(Intents::DIRECT_MESSAGE_TYPING);
 
 /// The intents Discord only gives a bot once they're turned on for it in the
@@ -338,6 +340,9 @@ pub trait Api: Send + Sync + 'static {
     /// Sends someone a direct message from the bot.
     fn send_dm(&self, user: Id<UserMarker>, content: String) -> ApiFuture<Message>;
 
+    /// The DM channel between the bot and someone, made if it's new.
+    fn open_dm(&self, user: Id<UserMarker>) -> ApiFuture<Channel>;
+
     /// A bot's application description, which Discord shows as its bio.
     /// `None` if it has none, or its application id isn't its user id
     /// (true of some old bots).
@@ -551,6 +556,11 @@ impl Api for HttpApi {
         })
     }
 
+    fn open_dm(&self, user: Id<UserMarker>) -> ApiFuture<Channel> {
+        let client = self.0.clone();
+        Box::pin(async move { client.create_private_channel(user).await.map_err(api_error)?.model().await.map_err(model_error) })
+    }
+
     fn send_dm(&self, user: Id<UserMarker>, content: String) -> ApiFuture<Message> {
         let client = self.0.clone();
         Box::pin(async move {
@@ -721,6 +731,12 @@ impl Api for RecordingApi {
             Some(member) => json_answer(member),
             None => (Some(404), None),
         })
+    }
+
+    fn open_dm(&self, user: Id<UserMarker>) -> ApiFuture<Channel> {
+        let body = serde_json::json!({ "recipient_id": user.to_string() }).to_string();
+        let call = self.0.open_dm(user);
+        record(ApiSource::App, "POST", "users/@me/channels".into(), Some(&body), call, json_answer)
     }
 
     fn send_dm(&self, user: Id<UserMarker>, content: String) -> ApiFuture<Message> {

@@ -5,6 +5,7 @@
 use std::{cell::Cell, collections::HashMap, rc::Rc, time::Duration};
 
 use botcord_core::{
+    dms::DmChannel,
     guilds,
     members::{self, ActivityCard, Fetched, Presence, Profile, RoleChip},
     messages,
@@ -302,13 +303,24 @@ impl ProfilePopout {
         let request = session::runtime().spawn(api.send_dm(user, content));
         cx.spawn_in(window, async move |this, cx| {
             let result = match request.await {
-                Ok(result) => result.map(drop),
+                Ok(result) => result,
                 Err(error) => Err(ApiError::Network(error.to_string())),
             };
             this.update_in(cx, |this, window, cx| {
+                // Their DM goes in the DM list, as Discord does.
+                if let Ok(message) = &result {
+                    let account = this.fetched.iter().find_map(|((_, id), fetch)| match fetch {
+                        Fetch::Done(fetched) if *id == user => Some(fetched.user.clone()),
+                        _ => None,
+                    });
+                    if let Some(account) = account {
+                        let dm = DmChannel::new(message.channel_id.get(), &account);
+                        this.session.update(cx, |session, cx| session.remember_dm(dm, false, cx));
+                    }
+                }
                 let Some(opened) = this.opened.as_mut().filter(|opened| opened.user == user) else { return };
                 match result {
-                    Ok(()) => {
+                    Ok(_) => {
                         opened.dm = DmState::Sent;
                         this.dm.update(cx, |dm, cx| dm.set_value("", window, cx));
                     }

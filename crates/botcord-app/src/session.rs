@@ -9,6 +9,7 @@ use std::{
 
 use botcord_core::{
     accounts::{self, Accounts, SavedAccount},
+    dms::{self, DmChannel, Dms},
     guilds,
     session::{self, Api, BotUser, Cache, EventReceiver, LoginError, PrivilegedIntents, Session, SessionEvent},
     typing::TYPING_FOR,
@@ -45,6 +46,12 @@ pub struct SessionModel {
     /// Servers in the order Discord listed them, then any joined later.
     pub guild_order: Vec<Id<GuildMarker>>,
     pub selected_guild: Option<Id<GuildMarker>>,
+    /// Showing DMs instead of the selected server.
+    pub home: bool,
+    /// The DM open on the home screen.
+    pub selected_dm: Option<Id<ChannelMarker>>,
+    /// The bot's DMs that BotCord knows of.
+    pub dms: Dms,
     /// The last channel opened in each server.
     pub selected_channels: HashMap<Id<GuildMarker>, Id<ChannelMarker>>,
     pub collapsed_categories: HashSet<Id<ChannelMarker>>,
@@ -59,7 +66,7 @@ pub struct SessionModel {
     /// The open channel and the last message read in it before it opened,
     /// for the "NEW" line in the chat.
     pub new_since: Option<(Id<ChannelMarker>, u64)>,
-    /// Writes `unread` to disk a moment after it last changed.
+    /// Writes `unread` and `dms` to disk a moment after they last changed.
     save_unread: Option<Task<()>>,
     /// Who's typing in each channel, in the order they started.
     pub typing: HashMap<Id<ChannelMarker>, Vec<Typist>>,
@@ -85,6 +92,9 @@ impl SessionModel {
             events: None,
             guild_order: Vec::new(),
             selected_guild: None,
+            home: false,
+            selected_dm: None,
+            dms: Dms::default(),
             selected_channels: HashMap::new(),
             collapsed_categories: HashSet::new(),
             messages: cx.new(|_| MessageStore::default()),
@@ -210,6 +220,7 @@ impl SessionModel {
 
     pub fn select_guild(&mut self, guild: Id<GuildMarker>, cx: &mut Context<Self>) {
         self.selected_guild = Some(guild);
+        self.home = false;
         self.load_members(guild);
         self.read_open(cx);
         cx.notify();
@@ -230,6 +241,9 @@ impl SessionModel {
     /// The open channel: the last one picked in this server, or else its
     /// first text channel, like Discord.
     pub fn selected_channel(&self) -> Option<Id<ChannelMarker>> {
+        if self.home {
+            return self.selected_dm;
+        }
         let guild = self.selected_guild?;
         if let Some(channel) = self.selected_channels.get(&guild) {
             return Some(*channel);
@@ -242,6 +256,92 @@ impl SessionModel {
             .flat_map(|group| group.channels)
             .find(|channel| channel.can_open())
             .map(|channel| channel.id)
+    }
+
+    /// Shows DMs, with the last one opened.
+    pub fn open_home(&mut self, cx: &mut Context<Self>) {
+        self.home = true;
+        if self.selected_dm.is_none() {
+            self.selected_dm = self.dms.list().first().map(|dm| Id::new(dm.channel));
+        }
+        self.read_open(cx);
+        cx.notify();
+    }
+
+    pub fn open_dm(&mut self, channel: Id<ChannelMarker>, cx: &mut Context<Self>) {
+        self.home = true;
+        self.selected_dm = Some(channel);
+        self.read_open(cx);
+        cx.notify();
+    }
+
+    /// Takes a DM off the list until they write again.
+    pub fn close_dm(&mut self, channel: Id<ChannelMarker>, cx: &mut Context<Self>) {
+        self.dms.close(channel.get());
+        if self.selected_dm == Some(channel) {
+            self.selected_dm = self.dms.list().first().map(|dm| Id::new(dm.channel));
+            self.read_open(cx);
+        }
+        self.save_later(cx);
+        cx.notify();
+    }
+
+    /// Whether a channel is one of the bot's DMs.
+    pub fn is_dm(&self, channel: Id<ChannelMarker>) -> bool {
+        self.dms.get(channel.get()).is_some()
+    }
+
+    /// Lists a DM opened elsewhere, such as from a profile, and opens it if `show`.
+    pub fn remember_dm(&mut self, dm: DmChannel, show: bool, cx: &mut Context<Self>) {
+        let channel = Id::new(dm.channel);
+        self.dms.opened(dm);
+        self.save_later(cx);
+        if show {
+            self.open_dm(channel, cx);
+        } else {
+            cx.notify();
+        }
+    }
+
+    /// Opens a DM with someone, asking Discord for the channel if BotCord
+    /// doesn't know it yet.
+    pub fn start_dm(&mut self, user: Id<UserMarker>, cx: &mut Context<Self>) -> Task<Result<(), String>> {
+        if let Some(dm) = self.dms.with_user(user.get()) {
+            self.open_dm(Id::new(dm.channel), cx);
+            return Task::ready(Ok(()));
+        }
+        let Some(api) = self.api() else { return Task::ready(Err("Not connected.".into())) };
+        let request = session::runtime().spawn(api.open_dm(user));
+        cx.spawn(async move |this, cx| {
+            let channel = match request.await {
+                Ok(Ok(channel)) => channel,
+                Ok(Err(error)) => return Err(error.to_string()),
+                Err(error) => return Err(error.to_string()),
+            };
+            let recipient = channel.recipients.as_ref().and_then(|users| users.iter().find(|other| other.id == user)).cloned();
+            this.update(cx, |this, cx| {
+                let dm = match recipient {
+                    Some(recipient) => DmChannel::new(channel.id.get(), &recipient),
+                    None => {
+                        let cached = this.cache().and_then(|cache| cache.user(user).map(|user| (user.name.clone(), user.global_name.clone(), user.avatar, user.bot)));
+                        let (username, global, avatar, bot) = cached.unwrap_or_else(|| (user.to_string(), None, None, false));
+                        DmChannel { channel: channel.id.get(), user: user.get(), name: global.unwrap_or_else(|| username.clone()), username, avatar: avatar.map(|hash| hash.to_string()), bot, last_message: 0 }
+                    }
+                };
+                this.remember_dm(dm, true, cx);
+            })
+            .map_err(|error| error.to_string())
+        })
+    }
+
+    /// DMs with something new, for the server bar, newest first.
+    pub fn unread_dms(&self) -> Vec<(&DmChannel, u32)> {
+        self.dms
+            .list()
+            .iter()
+            .filter(|dm| self.unread.is_unread(dm.channel))
+            .map(|dm| (dm, self.unread.mentions(dm.channel)))
+            .collect()
     }
 
     pub fn select_channel(&mut self, channel: Id<ChannelMarker>, cx: &mut Context<Self>) {
@@ -261,18 +361,20 @@ impl SessionModel {
         }
         if let Some(before) = self.unread.mark_read(channel.get()) {
             self.new_since = Some((channel, before));
-            self.save_unread_later(cx);
+            self.save_later(cx);
         }
     }
 
-    fn save_unread_later(&mut self, cx: &mut Context<Self>) {
+    /// Writes what was read, and the DM list, after a moment's quiet.
+    fn save_later(&mut self, cx: &mut Context<Self>) {
         self.save_unread = Some(cx.spawn(async move |this, cx| {
             cx.background_executor().timer(Duration::from_secs(2)).await;
-            let Ok(snapshot) = this.update(cx, |this, _| this.unread.snapshot()) else { return };
-            match session::runtime().spawn_blocking(move || unread::save(snapshot)).await {
+            let Ok((read, dms)) = this.update(cx, |this, _| (this.unread.snapshot(), this.dms.snapshot())) else { return };
+            let saved = session::runtime().spawn_blocking(move || unread::save(read).and_then(|()| dms::save(dms))).await;
+            match saved {
                 Ok(Ok(())) => {}
-                Ok(Err(error)) => tracing::warn!(%error, "could not save which channels were read"),
-                Err(error) => tracing::warn!(%error, "could not save which channels were read"),
+                Ok(Err(error)) => tracing::warn!(%error, "could not save read states and DMs"),
+                Err(error) => tracing::warn!(%error, "could not save read states and DMs"),
             }
         }));
     }
@@ -369,6 +471,8 @@ impl SessionModel {
         self.guild_order.clear();
         self.selected_guild = None;
         self.selected_channels.clear();
+        self.home = false;
+        self.selected_dm = None;
         self.typing.clear();
         self.expire_typing = None;
     }
@@ -409,6 +513,9 @@ impl SessionModel {
                 self.guild_order = ready.guilds.iter().map(|guild| guild.id).collect();
                 if self.viewer() != Some(ready.user.id) {
                     self.unread = Unreads::load(ready.user.id.get());
+                    self.dms = Dms::load(ready.user.id.get());
+                    self.selected_dm = None;
+                    self.home = false;
                     self.new_since = None;
                 }
                 self.status = Status::Ready(BotUser::from(&ready.user));
@@ -454,11 +561,18 @@ impl SessionModel {
                     stopped = typists.len() != before;
                 }
                 let open = self.selected_channel() == Some(message.channel_id);
-                let mentions = me.zip(self.cache()).is_some_and(|(me, cache)| guilds::mentions(cache, message, me));
-                let changed = self.unread.arrived(message.channel_id.get(), message.id.get(), message.author.id.get(), mentions, open);
+                let mut listed = false;
+                let dm = message.guild_id.is_none();
+                if dm {
+                    let other = (Some(message.author.id) != me).then_some(&message.author);
+                    listed = self.dms.arrived(message.channel_id.get(), message.id.get(), other);
+                }
+                // Every message in a DM pings, as in Discord.
+                let mentions = dm || me.zip(self.cache()).is_some_and(|(me, cache)| guilds::mentions(cache, message, me));
+                let changed = listed | self.unread.arrived(message.channel_id.get(), message.id.get(), message.author.id.get(), mentions, open);
                 self.messages.update(cx, |messages, cx| messages.handle(&event, me, cx));
                 if changed {
-                    self.save_unread_later(cx);
+                    self.save_later(cx);
                 }
                 if changed || stopped {
                     cx.notify();

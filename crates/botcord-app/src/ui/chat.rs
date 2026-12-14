@@ -41,7 +41,7 @@ use super::{
     delete_modal::DeleteModal,
     emoji_picker::{self, EmojiPicker, PickerEvent, Tab},
     image_viewer::ImageViewer,
-    profile::{ProfilePopout, Side},
+    profile::{self, ProfilePopout, Side},
     markdown,
     rich_text::RichText,
     tooltip::{Tooltip, TooltipExt as _},
@@ -294,7 +294,7 @@ impl ChatView {
         }
         let open = open_channel(model);
         let content_intent = model.intents.message_content;
-        let guild = model.selected_guild;
+        let guild = if model.home { None } else { model.selected_guild };
         let new_since = model.new_since;
         self.messages.update(cx, |messages, cx| {
             messages.set_context(content_intent, guild, cx);
@@ -319,6 +319,7 @@ impl ChatView {
         self.cancel_reply(cx);
         let draft = channel.and_then(|channel| self.drafts.get(&channel)).cloned().unwrap_or_default();
         let placeholder = match &open {
+            Some(channel) if channel.kind == ChannelType::Private => format!("Message @{}", channel.name),
             Some(channel) => format!("Message #{}", channel.name),
             None => "Message".into(),
         };
@@ -339,7 +340,8 @@ impl ChatView {
         let (Some(channel), Some(cache), Status::Ready(user)) = (self.channel, model.cache(), &model.status) else {
             return false;
         };
-        guilds::can_send(cache, channel, Id::new(user.id))
+        // Discord says if a DM is closed to the bot only when it tries.
+        model.is_dm(channel) || guilds::can_send(cache, channel, Id::new(user.id))
     }
 
     /// Sends what's in the message box.
@@ -1323,6 +1325,8 @@ impl MessagesView {
         let model = self.session.read(cx);
         let bot = model.viewer();
         let (can_send, can_manage, can_react) = match (model.cache(), bot) {
+            // In a DM the bot may write and react, and delete only its own.
+            _ if model.is_dm(channel_id) => (true, false, true),
             (Some(cache), Some(bot)) => (
                 guilds::can_send(cache, channel_id, bot),
                 guilds::can_manage_messages(cache, channel_id, bot),
@@ -1336,6 +1340,14 @@ impl MessagesView {
         };
         let action_error = history.action_error.clone();
         let channel_name: SharedString = channel.name.clone().into();
+        // A DM starts with who it's with instead of a channel welcome.
+        let dm_intro = model.dms.get(channel_id.get()).map(|dm| DmIntro {
+            name: dm.name.clone().into(),
+            username: dm.username.clone().into(),
+            avatar_url: dm.avatar_url(160).into(),
+            seed: dm.user,
+            servers: model.cache().map(|cache| members::mutual(cache, &model.guild_order, Id::new(dm.user.max(1))).0).unwrap_or_default(),
+        });
         let context = RowContext {
             bot_roles,
             store: self.store.clone(),
@@ -1374,7 +1386,10 @@ impl MessagesView {
                         }
                     }
                     match &rows[ix] {
-                        Row::Intro => intro(&channel_name, cx).into_any_element(),
+                        Row::Intro => match &dm_intro {
+                            Some(dm) => dm_intro_row(dm, cx).into_any_element(),
+                            None => intro(&channel_name, cx).into_any_element(),
+                        },
                         Row::Day { day, new } => day_divider(*day, *new, cx).into_any_element(),
                         Row::New => new_divider(cx).into_any_element(),
                         Row::Message { message, group_start, state } => {
@@ -1429,6 +1444,17 @@ impl Render for ChatView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let c = cx.colors();
         let channel = open_channel(self.session.read(cx));
+        let is_dm = channel.as_ref().is_some_and(|channel| channel.kind == ChannelType::Private);
+        let dm_status = if is_dm {
+            let model = self.session.read(cx);
+            channel
+                .as_ref()
+                .and_then(|channel| model.dms.get(channel.id.get()))
+                .and_then(|dm| model.cache().and_then(|cache| members::mutual(cache, &model.guild_order, Id::new(dm.user.max(1))).1))
+                .and_then(profile::status_color)
+        } else {
+            None
+        };
 
         let header = match &channel {
             Some(channel) => div()
@@ -1436,12 +1462,29 @@ impl Render for ChatView {
                 .items_center()
                 .gap_2()
                 .min_w_0()
+                .flex_1()
                 .child(Icon::new(channel_icon(channel.kind)).size(px(20.)).text_color(c.text_muted))
                 .child(div().flex_none().font_weight(FontWeight::SEMIBOLD).child(channel.name.clone()))
+                .when_some(dm_status, |header, color| header.child(div().flex_none().size(px(8.)).rounded_full().bg(color)))
                 .when_some(channel.topic.clone().filter(|topic| !topic.is_empty()), |header, topic| {
                     header
                         .child(div().flex_none().w(px(1.)).h(px(20.)).bg(c.border))
                         .child(div().min_w_0().truncate().text_size(px(13.)).text_color(c.text_muted).child(topic))
+                })
+                .child(div().flex_1())
+                .when(is_dm, |header| {
+                    let shown = AppSettings::dm_profile(cx);
+                    header.child(
+                        div()
+                            .id("toggle-dm-profile")
+                            .flex_none()
+                            .cursor_pointer()
+                            .text_color(if shown { c.text } else { c.text_muted })
+                            .hover(|style| style.text_color(c.text))
+                            .on_click(move |_, _, cx| AppSettings::set_dm_profile(!shown, cx))
+                            .child(Icon::new(IconName::CircleUser).size(px(20.)))
+                            .with_tooltip("toggle-dm-profile-tip", Tooltip::text(if shown { "Hide User Profile" } else { "Show User Profile" })),
+                    )
                 }),
             None => div()
                 .flex()
@@ -1496,10 +1539,6 @@ impl Render for ChatView {
     }
 }
 
-/// The rows for a history: day dividers between days, and each message
-/// marked as starting a group or continuing the one above.
-/// `new_since` is the last message read before the channel opened; what
-/// came after it gets a "NEW" line.
 /// Three dots that pulse one after another, as Discord's typing indicator does.
 fn typing_dots(cx: &App) -> impl IntoElement {
     let c = cx.colors();
@@ -1517,6 +1556,10 @@ fn typing_dots(cx: &App) -> impl IntoElement {
     }))
 }
 
+/// The rows for a history: day dividers between days, and each message
+/// marked as starting a group or continuing the one above.
+/// `new_since` is the last message read before the channel opened; what
+/// came after it gets a "NEW" line.
 fn build_rows(history: &History, tz: &TimeZone, new_since: Option<u64>) -> Vec<Row> {
     let mut rows = Vec::with_capacity(history.messages.len() + 8);
     if history.reached_start {
@@ -1563,10 +1606,51 @@ fn open_channel(model: &SessionModel) -> Option<SidebarChannel> {
     };
     let cache = model.cache()?;
     let id = model.selected_channel()?;
+    if model.home {
+        let dm = model.dms.get(id.get())?;
+        return Some(SidebarChannel { id, name: dm.name.clone(), kind: ChannelType::Private, topic: None, position: 0, parent: None });
+    }
     guilds::sidebar(cache, model.selected_guild?, Id::new(user.id))
         .into_iter()
         .flat_map(|group| group.channels)
         .find(|channel| channel.id == id)
+}
+
+struct DmIntro {
+    name: SharedString,
+    username: SharedString,
+    avatar_url: SharedString,
+    seed: u64,
+    servers: Vec<String>,
+}
+
+fn dm_intro_row(dm: &DmIntro, cx: &App) -> impl IntoElement {
+    let c = cx.colors();
+    let mutual = match dm.servers.len() {
+        0 => "No mutual servers".to_string(),
+        1 => format!("1 mutual server: {}", dm.servers[0]),
+        count => format!("{count} mutual servers"),
+    };
+    div()
+        .px_4()
+        .pt_4()
+        .pb_2()
+        .flex()
+        .flex_col()
+        .gap_1()
+        .child(Avatar::new(dm.avatar_url.clone(), dm.name.clone(), dm.seed).size(px(80.)))
+        .child(div().mt_2().text_size(px(28.)).font_weight(FontWeight::BOLD).child(dm.name.clone()))
+        .child(div().text_size(px(18.)).child(dm.username.clone()))
+        .child(
+            div()
+                .mt_2()
+                .text_color(c.text_muted)
+                .child(StyledText::new(format!("This is the beginning of your direct message history with {}.", dm.name)).with_highlights({
+                    let start = "This is the beginning of your direct message history with ".len();
+                    vec![(start..start + dm.name.len(), HighlightStyle { color: Some(c.text), font_weight: Some(FontWeight::SEMIBOLD), ..Default::default() })]
+                })),
+        )
+        .child(div().mt_1().text_size(px(13.)).text_color(c.text_muted).child(mutual))
 }
 
 fn intro(channel_name: &SharedString, cx: &App) -> impl IntoElement {

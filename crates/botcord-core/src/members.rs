@@ -171,6 +171,83 @@ pub fn author_look(cache: &Cache, guild: Id<GuildMarker>, user: Id<UserMarker>, 
     Some(AuthorLook { name, avatar_url, color: role_color(cache, member.roles()) })
 }
 
+/// What the bot knows of someone it shares servers with: those servers'
+/// names, in the server bar's order, and their status in the first one that
+/// says.
+pub fn mutual(cache: &Cache, order: &[Id<GuildMarker>], user: Id<UserMarker>) -> (Vec<String>, Option<Presence>) {
+    let mut names = Vec::new();
+    let mut presence = None;
+    for guild in order {
+        if cache.member(*guild, user).is_none() {
+            continue;
+        }
+        if let Some(summary) = guilds::guild(cache, *guild) {
+            names.push(summary.name);
+        }
+        if presence.is_none() {
+            presence = cache.presence(*guild, user).map(|found| Presence::from_status(found.status()));
+        }
+    }
+    (names, presence)
+}
+
+/// The servers the bot shares with `user`, in the server bar's order.
+pub fn mutual_guilds(cache: &Cache, order: &[Id<GuildMarker>], user: Id<UserMarker>) -> Vec<guilds::GuildSummary> {
+    order.iter().filter(|guild| cache.member(**guild, user).is_some()).filter_map(|guild| guilds::guild(cache, *guild)).collect()
+}
+
+/// Someone to start a DM with.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Person {
+    pub id: Id<UserMarker>,
+    /// Their display name, or their username.
+    pub name: String,
+    pub username: String,
+    pub avatar_url: String,
+    pub bot: bool,
+    pub servers: Vec<String>,
+}
+
+/// People in the bot's servers whose name or username starts with `query`,
+/// or has a word that does, best matches first. Leaves out `viewer`.
+pub fn find_people(cache: &Cache, order: &[Id<GuildMarker>], query: &str, viewer: Id<UserMarker>, limit: usize) -> Vec<Person> {
+    let query = query.trim().to_lowercase();
+    let mut seen = std::collections::HashSet::new();
+    let mut found: Vec<(u8, Person)> = Vec::new();
+    for guild in order {
+        let Some(ids) = cache.guild_members(*guild) else { continue };
+        let mut ids: Vec<_> = ids.iter().copied().collect();
+        ids.sort();
+        for id in ids {
+            if id == viewer || !seen.insert(id) {
+                continue;
+            }
+            let Some(user) = cache.user(id) else { continue };
+            let name = user.global_name.clone().unwrap_or_else(|| user.name.clone());
+            let rank = [name.to_lowercase(), user.name.to_lowercase()].iter().filter_map(|text| {
+                if text.starts_with(&query) {
+                    Some(0)
+                } else if text.split(|ch: char| !ch.is_alphanumeric()).any(|word| word.starts_with(&query)) {
+                    Some(1)
+                } else {
+                    text.contains(&query).then_some(2)
+                }
+            }).min();
+            let Some(rank) = rank else { continue };
+            found.push((rank, Person { id, name, username: user.name.clone(), avatar_url: avatar_url(id, user.avatar, 64), bot: user.bot, servers: Vec::new() }));
+        }
+    }
+    found.sort_by(|(a, x), (b, y)| a.cmp(b).then_with(|| x.name.to_lowercase().cmp(&y.name.to_lowercase())));
+    found.truncate(limit);
+    found
+        .into_iter()
+        .map(|(_, mut person)| {
+            person.servers = mutual(cache, order, person.id).0;
+            person
+        })
+        .collect()
+}
+
 /// The color of the highest role that has one, like names in Discord.
 pub fn role_color(cache: &Cache, roles: &[Id<RoleMarker>]) -> Option<u32> {
     roles

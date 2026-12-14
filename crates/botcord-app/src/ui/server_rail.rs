@@ -26,6 +26,7 @@ impl RenderOnce for ServerRail {
         let c = cx.colors();
         let model = self.session.read(cx);
         let selected = model.selected_guild;
+        let home_open = model.home;
         let servers = model
             .cache()
             .map(|cache| {
@@ -37,10 +38,31 @@ impl RenderOnce for ServerRail {
             })
             .unwrap_or_default();
 
+        // Like Discord, DMs with something new wait under the home button,
+        // except on the home screen, which lists them anyway.
+        let unread_dms: Vec<_> = if home_open {
+            Vec::new()
+        } else {
+            model.unread_dms().into_iter().take(5).map(|(dm, mentions)| (dm.channel, dm.name.clone(), dm.avatar_url(96), mentions)).collect()
+        };
+        let session = self.session.clone();
         let home = ServerTile::new("home", window, cx)
             .tooltip("Direct Messages")
-            .render(false, c.card, c.accent, cx)
+            .on_click(move |cx| session.update(cx, |session, cx| session.open_home(cx)))
+            .render(home_open, c.card, c.accent, cx)
             .child(svg().path(LOGO).w(px(28.)).h(px(21.)).text_color(c.text));
+        let unread_dms = unread_dms.into_iter().map(|(channel, name, avatar, mentions)| {
+            let session = self.session.clone();
+            let initials = guilds::initials(&name);
+            ServerTile::new(format!("dm-{channel}"), window, cx)
+                .tooltip(name)
+                .unread(true, mentions)
+                .on_click(move |cx| session.update(cx, |session, cx| session.open_dm(twilight_model::id::Id::new(channel), cx)))
+                .render(false, c.card, c.accent, cx)
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_size(px(15.))
+                .icon(Some(SharedString::from(avatar)), initials)
+        });
 
         let list = div()
             .w(px(72.))
@@ -51,6 +73,7 @@ impl RenderOnce for ServerRail {
             .pt(px(6.))
             .pb_2()
             .child(home)
+            .children(unread_dms)
             .child(div().w(px(32.)).h(px(2.)).flex_none().rounded(px(1.)).bg(c.border))
             .children(servers.into_iter().map(|server| {
                 let id = server.id;
@@ -60,7 +83,7 @@ impl RenderOnce for ServerRail {
                     .tooltip(server.name.clone())
                     .unread(unread, mentions)
                     .on_click(move |cx| session.update(cx, |session, cx| session.select_guild(id, cx)))
-                    .render(selected == Some(id), c.card, c.accent, cx)
+                    .render(!home_open && selected == Some(id), c.card, c.accent, cx)
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_size(px(15.))
                     .icon(server.icon_url.map(SharedString::from), guilds::initials(&server.name))

@@ -13,6 +13,8 @@ mod video_player;
 pub mod devtools;
 mod login;
 mod member_list;
+mod dm_profile;
+mod new_dm;
 pub mod profile;
 pub mod rich_text;
 pub mod scroll_list;
@@ -45,11 +47,13 @@ pub struct AppShell {
     login: Entity<login::LoginView>,
     chat: Entity<chat::ChatView>,
     members: Entity<member_list::MemberList>,
+    dm_profile: Entity<dm_profile::DmProfile>,
     profile: Entity<profile::ProfilePopout>,
     settings: Entity<settings::SettingsModal>,
     delete: Entity<delete_modal::DeleteModal>,
     viewer: Entity<image_viewer::ImageViewer>,
     links: Entity<link_modal::LinkModal>,
+    new_dm: Entity<new_dm::NewDmModal>,
 }
 
 impl AppShell {
@@ -61,8 +65,10 @@ impl AppShell {
         let delete = cx.new(|cx| delete_modal::DeleteModal::new(store, cx));
         let viewer = cx.new(image_viewer::ImageViewer::new);
         let links = cx.new(link_modal::LinkModal::new);
+        let new_dm = cx.new(|cx| new_dm::NewDmModal::new(session.clone(), window, cx));
         let chat = cx.new(|cx| chat::ChatView::new(session.clone(), profile.clone(), delete.clone(), viewer.clone(), window, cx));
         let members = cx.new(|cx| member_list::MemberList::new(session.clone(), profile.clone(), cx));
+        let dm_profile = cx.new(|cx| dm_profile::DmProfile::new(session.clone(), cx));
         let settings = cx.new(|cx| settings::SettingsModal::new(session.clone(), window, cx));
         devtools::set_session(session.clone(), cx);
         cx.subscribe(&settings, |_, _, _: &settings::OpenDevTools, cx| devtools::open(cx)).detach();
@@ -71,7 +77,7 @@ impl AppShell {
             this.chat.update(cx, |chat, cx| chat.insert_mention(*user, window, cx));
         })
         .detach();
-        Self { session, login, chat, members, profile, settings, delete, viewer, links }
+        Self { session, login, chat, members, dm_profile, profile, settings, delete, viewer, links, new_dm }
     }
 }
 
@@ -82,8 +88,18 @@ impl Render for AppShell {
         // Normally done by GPUI Kit's Root, which this window doesn't use.
         window.set_rem_size(cx.theme().font_size);
         let body = match &self.session.read(cx).status {
-            Status::Ready(user) => main_layout(user.clone(), self.session.clone(), self.settings.clone(), self.chat.clone(), self.members.clone())
-                .into_any_element(),
+            Status::Ready(user) => {
+                // In DMs their profile takes the member list's place, unless hidden.
+                let model = self.session.read(cx);
+                let side = if !model.home {
+                    Some(self.members.clone().into_any_element())
+                } else if model.selected_dm.is_some() && crate::settings::AppSettings::dm_profile(cx) {
+                    Some(self.dm_profile.clone().into_any_element())
+                } else {
+                    None
+                };
+                main_layout(user.clone(), self.session.clone(), self.settings.clone(), self.chat.clone(), side).into_any_element()
+            }
             Status::Connecting if !self.login_was_shown(cx) => login::ConnectingScreen.into_any_element(),
             _ => self.login.clone().into_any_element(),
         };
@@ -103,7 +119,7 @@ impl Render for AppShell {
                 .text_color(c.text)
                 .text_size(px(14.))
                 .child(title_bar::TitleBar::new(botcord_core::APP_NAME))
-                .child(div().relative().flex_1().min_h_0().child(body).child(self.settings.clone()).child(self.delete.clone()).child(self.viewer.clone()).child(self.links.clone()))
+                .child(div().relative().flex_1().min_h_0().child(body).child(self.settings.clone()).child(self.delete.clone()).child(self.viewer.clone()).child(self.links.clone()).child(self.new_dm.clone()))
                 .child(self.profile.clone()),
         )
     }
@@ -122,7 +138,7 @@ fn main_layout(
     session: Entity<SessionModel>,
     settings: Entity<settings::SettingsModal>,
     chat: Entity<chat::ChatView>,
-    members: Entity<member_list::MemberList>,
+    side: Option<AnyElement>,
 ) -> impl IntoElement {
     div()
         .size_full()
@@ -138,5 +154,5 @@ fn main_layout(
                 .child(user_panel::UserPanel { user, session: session.clone(), settings }),
         )
         .child(chat)
-        .child(members)
+        .children(side)
 }
