@@ -320,7 +320,7 @@ impl SessionModel {
             };
             let recipient = channel.recipients.as_ref().and_then(|users| users.iter().find(|other| other.id == user)).cloned();
             this.update(cx, |this, cx| {
-                let dm = match recipient {
+                let mut dm = match recipient {
                     Some(recipient) => DmChannel::new(channel.id.get(), &recipient),
                     None => {
                         let cached = this.cache().and_then(|cache| cache.user(user).map(|user| (user.name.clone(), user.global_name.clone(), user.avatar, user.bot)));
@@ -328,6 +328,7 @@ impl SessionModel {
                         DmChannel { channel: channel.id.get(), user: user.get(), name: global.unwrap_or_else(|| username.clone()), username, avatar: avatar.map(|hash| hash.to_string()), bot, last_message: 0 }
                     }
                 };
+                dm.last_message = channel.last_message_id.map_or(0, |id| id.get());
                 this.remember_dm(dm, true, cx);
             })
             .map_err(|error| error.to_string())

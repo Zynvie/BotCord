@@ -316,7 +316,7 @@ impl ProfilePopout {
                         _ => None,
                     });
                     if let Some(account) = account {
-                        let dm = DmChannel::new(message.channel_id.get(), &account);
+                        let dm = DmChannel { last_message: message.id.get(), ..DmChannel::new(message.channel_id.get(), &account) };
                         this.session.update(cx, |session, cx| session.remember_dm(dm, false, cx));
                     }
                 }

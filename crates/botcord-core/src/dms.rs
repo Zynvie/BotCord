@@ -40,6 +40,13 @@ impl DmChannel {
             last_message: 0,
         }
     }
+
+    /// Where it goes in the list: its newest message's time, or when it was
+    /// made if it has none, as Discord sorts DMs. Both are snowflakes.
+    fn recency(&self) -> u64 {
+        self.last_message.max(self.channel)
+    }
+
     /// Their picture on Discord's CDN, or the default one.
     pub fn avatar_url(&self, size: u16) -> String {
         let hash = self.avatar.as_deref().and_then(|hash| ImageHash::parse(hash.as_bytes()).ok());
@@ -67,7 +74,7 @@ impl Dms {
             .and_then(|text| toml::from_str::<File>(&text).ok())
             .map(|file| file.dms)
             .unwrap_or_default();
-        list.sort_by_key(|dm| std::cmp::Reverse(dm.last_message));
+        sort(&mut list);
         Self { bot, list }
     }
 
@@ -99,16 +106,18 @@ impl Dms {
             dm = DmChannel { last_message: dm.last_message, ..DmChannel::new(channel, user) };
         }
         dm.last_message = dm.last_message.max(message);
-        self.list.insert(0, dm);
+        self.list.push(dm);
+        sort(&mut self.list);
         true
     }
 
-    /// A DM opened from BotCord, put at the top if it's new.
+    /// A DM opened from BotCord, listed by its last message if it's new.
     pub fn opened(&mut self, dm: DmChannel) {
-        if self.list.iter().any(|known| known.channel == dm.channel) {
-            return;
+        match self.list.iter_mut().find(|known| known.channel == dm.channel) {
+            Some(known) => known.last_message = known.last_message.max(dm.last_message),
+            None => self.list.push(dm),
         }
-        self.list.insert(0, dm);
+        sort(&mut self.list);
     }
 
     /// Takes a DM off the list. It comes back if they write again.
@@ -120,6 +129,11 @@ impl Dms {
     pub fn snapshot(&self) -> (u64, Vec<DmChannel>) {
         (self.bot, self.list.clone())
     }
+}
+
+/// Newest message first.
+fn sort(list: &mut [DmChannel]) {
+    list.sort_by_key(|dm| std::cmp::Reverse(dm.recency()));
 }
 
 fn path(bot: u64) -> Option<PathBuf> {
@@ -155,5 +169,19 @@ mod tests {
         assert_eq!(dms.with_user(2).map(|dm| dm.channel), Some(20));
         dms.close(20);
         assert!(dms.get(20).is_none());
+    }
+
+    #[test]
+    fn sorts_by_the_last_message() {
+        let mut dms = Dms::default();
+        dms.arrived(10, 300, Some(&user(1, "a")));
+        dms.arrived(20, 200, Some(&user(2, "b")));
+        // An older message doesn't jump the list.
+        assert_eq!(dms.list().iter().map(|dm| dm.channel).collect::<Vec<_>>(), [10, 20]);
+        // One opened with older messages goes where they put it, and one
+        // with none by when it was made.
+        dms.opened(DmChannel { last_message: 250, ..DmChannel::new(30, &user(3, "c")) });
+        dms.opened(DmChannel::new(400, &user(4, "d")));
+        assert_eq!(dms.list().iter().map(|dm| dm.channel).collect::<Vec<_>>(), [400, 10, 30, 20]);
     }
 }
