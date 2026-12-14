@@ -122,6 +122,14 @@ impl Row {
     }
 }
 
+/// Fills a text box with the cursor after the text, where `set_value`
+/// leaves it at the start.
+fn set_value_at_end(input: &mut TextareaState, text: impl Into<SharedString>, window: &mut Window, cx: &mut Context<TextareaState>) {
+    input.set_value(text.into(), window, cx);
+    let end = input.value().len();
+    input.set_selections(vec![(end..end, false)], cx);
+}
+
 /// The rows shown for one channel and where the list is scrolled to.
 struct ChannelList {
     rows: Rc<[Row]>,
@@ -145,6 +153,8 @@ pub struct ChatView {
     /// Why a file couldn't be added, shown above the message box for a bit.
     upload_error: Option<SharedString>,
     _upload_error_timer: Option<Task<()>>,
+    /// Set while a paste with no files is sent on to the message box.
+    typing_paste: bool,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -193,6 +203,7 @@ impl ChatView {
             next_attached: 0,
             upload_error: None,
             _upload_error_timer: None,
+            typing_paste: false,
             _subscriptions: subscriptions,
         };
         this.follow_selection(window, cx);
@@ -240,7 +251,7 @@ impl ChatView {
             None => "Message".into(),
         };
         self.composer.update(cx, |composer, cx| {
-            composer.set_value(draft, window, cx);
+            set_value_at_end(composer, draft, window, cx);
             composer.set_placeholder(placeholder, window, cx);
             if channel.is_some() {
                 composer.focus(window, cx);
@@ -268,7 +279,7 @@ impl ChatView {
         self.composer.update(cx, |composer, cx| {
             let value = composer.value();
             let space = if value.is_empty() || value.ends_with(char::is_whitespace) { "" } else { " " };
-            composer.set_value(format!("{value}{space}<@{user}> "), window, cx);
+            set_value_at_end(composer, format!("{value}{space}<@{user}> "), window, cx);
             composer.focus(window, cx);
         });
     }
@@ -387,9 +398,14 @@ impl ChatView {
     }
 
     /// Pasted pictures and files go in as files; anything else is typed.
-    fn paste(&mut self, _: &Paste, _: &mut Window, cx: &mut Context<Self>) {
+    fn paste(&mut self, _: &Paste, window: &mut Window, cx: &mut Context<Self>) {
+        if std::mem::take(&mut self.typing_paste) {
+            cx.propagate();
+            return;
+        }
         let mut handled = false;
-        if let Some(item) = cx.read_from_clipboard() {
+        let item = cx.read_from_clipboard();
+        if let Some(item) = &item {
             for entry in item.entries() {
                 match entry {
                     ClipboardEntry::Image(image) => {
@@ -404,9 +420,33 @@ impl ChatView {
                 }
             }
         }
-        if !handled {
-            cx.propagate();
+        // Listeners in the capture phase let the action on unless stopped.
+        if handled {
+            cx.stop_propagation();
+            return;
         }
+        if !cfg!(any(target_os = "linux", target_os = "freebsd")) || self.channel.is_none() || !self.can_send(cx) {
+            cx.propagate();
+            return;
+        }
+        // Copied files may still be there for the system clipboard. Asking
+        // takes a moment, so the text goes in after, if there are none.
+        cx.stop_propagation();
+        let asking = cx.background_spawn(async { uploads::copied_files() });
+        cx.spawn_in(window, async move |this, cx| {
+            let files = asking.await;
+            this.update_in(cx, |this, window, cx| {
+                if !files.is_empty() {
+                    this.attach_paths(files, cx);
+                } else if item.is_some() && this.composer.read(cx).focus_handle(cx).is_focused(window) {
+                    // Comes back through `paste`, which lets it on to the box.
+                    this.typing_paste = true;
+                    window.dispatch_action(Box::new(Paste), cx);
+                }
+            })
+            .ok();
+        })
+        .detach();
     }
 
     fn change_attached(&mut self, id: usize, change: impl FnOnce(&mut Vec<Attached>, usize), cx: &mut Context<Self>) {
@@ -755,7 +795,7 @@ impl MessagesView {
         let Body::Text(text) = &message.body else { return };
         let input = cx.new(|cx| TextareaState::new(window, cx).auto_grow(1, 12).submit_on_enter(true));
         input.update(cx, |input, cx| {
-            input.set_value(text.clone(), window, cx);
+            set_value_at_end(input, text.clone(), window, cx);
             input.focus(window, cx);
         });
         let subscription = cx.subscribe_in(&input, window, |this, _, event: &InputEvent, window, cx| match event {

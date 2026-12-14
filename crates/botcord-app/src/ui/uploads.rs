@@ -86,6 +86,29 @@ pub fn read(paths: Vec<PathBuf>, limit: u64) -> Vec<Read> {
     out
 }
 
+/// Files copied in a file manager. GPUI's Linux clipboard only reads text
+/// and pictures, so this asks the system clipboard for its file list. Blocks
+/// until the app holding the clipboard answers, so it's run off the main
+/// thread: when BotCord holds it, the main thread is what answers.
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
+pub fn copied_files() -> Vec<PathBuf> {
+    use std::sync::Mutex;
+    // Kept open, since opening one starts a connection and a thread.
+    static CLIPBOARD: Mutex<Option<arboard::Clipboard>> = Mutex::new(None);
+    let mut clipboard = CLIPBOARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    if clipboard.is_none() {
+        *clipboard = arboard::Clipboard::new().inspect_err(|error| tracing::debug!("no clipboard for copied files: {error}")).ok();
+    }
+    let Some(clipboard) = clipboard.as_mut() else { return Vec::new() };
+    clipboard.get().file_list().unwrap_or_default()
+}
+
+/// Windows and macOS hand copied files to GPUI already.
+#[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
+pub fn copied_files() -> Vec<PathBuf> {
+    Vec::new()
+}
+
 /// What's said when a file is over the limit.
 pub fn too_big(limit: u64) -> String {
     format!("That file is too big. The most a bot can send here is {} per file.", embeds::format_size(limit))
