@@ -19,7 +19,7 @@ use super::{
 };
 use crate::{
     session::{SessionModel, Status},
-    settings::AppSettings,
+    settings::{AppSettings, Column},
     theme::ActiveColors,
 };
 
@@ -99,7 +99,7 @@ impl RenderOnce for ChannelSidebar {
         }
 
         div()
-            .w(AppSettings::sidebar_width(cx))
+            .w(AppSettings::width(Column::Sidebar, cx))
             .h_full()
             .flex()
             .flex_col()
@@ -156,7 +156,7 @@ fn dm_sidebar(session: Entity<SessionModel>, cx: &App) -> impl IntoElement + use
         div().px_2().pt_1().text_size(px(13.)).text_color(c.text_muted).child("No DMs yet. Start one, or wait for someone to message the bot.")
     });
     div()
-        .w(AppSettings::sidebar_width(cx))
+        .w(AppSettings::width(Column::Sidebar, cx))
         .h_full()
         .flex()
         .flex_col()

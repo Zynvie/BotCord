@@ -52,7 +52,7 @@ use crate::{
     assets,
     messages::{History, HistoryChanged, LoadStatus, MessageStore, Outgoing},
     session::{NewThread, SessionModel, Status},
-    settings::AppSettings,
+    settings::{AppSettings, Column},
     theme::ActiveColors,
 };
 
@@ -1731,7 +1731,7 @@ impl Render for ChatView {
 
         div()
             .when(self.pane == Pane::Main, |this| this.flex_1())
-            .when(self.pane == Pane::Side, |this| this.w(AppSettings::side_panel_width(cx)).flex_none().border_l_1())
+            .when(self.pane == Pane::Side, |this| this.w(AppSettings::width(Column::SidePanel, cx)).flex_none().border_l_1())
             .min_w_0()
             .h_full()
             .relative()

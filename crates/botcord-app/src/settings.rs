@@ -14,6 +14,24 @@ const RECENT_EMOJI: usize = 36;
 pub enum Column {
     Sidebar,
     SidePanel,
+    Members,
+    DmProfile,
+}
+
+impl Column {
+    fn range(self) -> Range {
+        match self {
+            Column::Sidebar => Range { default: 244., min: 200., max: 420. },
+            Column::SidePanel => Range { default: 440., min: 340., max: 900. },
+            Column::Members => Range { default: 240., min: 200., max: 420. },
+            Column::DmProfile => Range { default: 340., min: 280., max: 520. },
+        }
+    }
+
+    /// Whether the column sits right of the chat, so dragging left widens it.
+    pub fn on_right(self) -> bool {
+        self != Column::Sidebar
+    }
 }
 
 struct Range {
@@ -28,8 +46,6 @@ impl Range {
     }
 }
 
-const SIDEBAR: Range = Range { default: 244., min: 200., max: 420. };
-const SIDE_PANEL: Range = Range { default: 440., min: 340., max: 900. };
 
 pub struct AppSettings {
     saved: Settings,
@@ -104,23 +120,34 @@ impl AppSettings {
         cx.refresh_windows();
     }
 
-    /// How wide the channel and DM list is.
-    pub fn sidebar_width(cx: &App) -> Pixels {
-        px(cx.global::<Self>().saved.sidebar_width.map_or(SIDEBAR.default, |width| SIDEBAR.clamp(width as f32)))
+    /// How wide a resizable column is.
+    pub fn width(column: Column, cx: &App) -> Pixels {
+        let range = column.range();
+        px(Self::saved_width(column, cx).map_or(range.default, |width| range.clamp(width as f32)))
     }
 
-    /// How wide the thread and forum post panel is.
-    pub fn side_panel_width(cx: &App) -> Pixels {
-        px(cx.global::<Self>().saved.side_panel_width.map_or(SIDE_PANEL.default, |width| SIDE_PANEL.clamp(width as f32)))
-    }
-
-    /// Resizes a column; `save` once the drag ends rather than on every move.
-    pub fn set_width(column: Column, width: f32, save: bool, cx: &mut App) {
-        let saved = &mut cx.global_mut::<Self>().saved;
+    fn saved_width(column: Column, cx: &App) -> Option<u32> {
+        let saved = &cx.global::<Self>().saved;
         match column {
-            Column::Sidebar => saved.sidebar_width = Some(SIDEBAR.clamp(width).round() as u32),
-            Column::SidePanel => saved.side_panel_width = Some(SIDE_PANEL.clamp(width).round() as u32),
+            Column::Sidebar => saved.sidebar_width,
+            Column::SidePanel => saved.side_panel_width,
+            Column::Members => saved.member_list_width,
+            Column::DmProfile => saved.dm_profile_width,
         }
+    }
+
+    /// Resizes a column, or puts it back to its default with `None`; `save`
+    /// once a drag ends rather than on every move.
+    pub fn set_width(column: Column, width: Option<f32>, save: bool, cx: &mut App) {
+        let width = width.map(|width| column.range().clamp(width).round() as u32);
+        let saved = &mut cx.global_mut::<Self>().saved;
+        let slot = match column {
+            Column::Sidebar => &mut saved.sidebar_width,
+            Column::SidePanel => &mut saved.side_panel_width,
+            Column::Members => &mut saved.member_list_width,
+            Column::DmProfile => &mut saved.dm_profile_width,
+        };
+        *slot = width;
         if save {
             Self::save(cx);
         }

@@ -26,9 +26,12 @@ use super::{
     profile,
     scroll_list::ScrollList,
 };
-use crate::{session::SessionModel, theme::ActiveColors};
+use crate::{
+    session::SessionModel,
+    settings::{AppSettings, Column},
+    theme::ActiveColors,
+};
 
-const WIDTH: Pixels = px(340.);
 const BANNER_HEIGHT: Pixels = px(120.);
 const AVATAR_SIZE: Pixels = px(80.);
 
@@ -110,7 +113,7 @@ impl Render for DmProfile {
         let created = messages::format_date(snowflake_micros(dm.user), &self.tz);
 
         div()
-            .w(WIDTH)
+            .w(AppSettings::width(Column::DmProfile, cx))
             .h_full()
             .flex_none()
             .bg(c.sidebar)

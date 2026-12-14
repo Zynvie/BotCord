@@ -62,6 +62,8 @@ pub struct AppShell {
     new_dm: Entity<new_dm::NewDmModal>,
     /// A column edge being dragged.
     resize: Option<Resize>,
+    /// The last press on a column edge, to tell a double click.
+    last_press: Option<(Column, std::time::Instant)>,
 }
 
 /// A drag of a column's edge: which column, and where it started.
@@ -97,7 +99,7 @@ impl AppShell {
             this.chat.update(cx, |chat, cx| chat.insert_mention(*user, window, cx));
         })
         .detach();
-        Self { session, login, chat, thread, members, dm_profile, profile, settings, delete, viewer, links, new_dm, resize: None }
+        Self { session, login, chat, thread, members, dm_profile, profile, settings, delete, viewer, links, new_dm, resize: None, last_press: None }
     }
 }
 
@@ -107,28 +109,24 @@ impl Render for AppShell {
         let radii = window_corner_radii(window, cx);
         // Normally done by GPUI Kit's Root, which this window doesn't use.
         window.set_rem_size(cx.theme().font_size);
-        let side_handle = self.resize_handle(Column::SidePanel, cx).left(px(-4.));
+        let side_handles = [Column::SidePanel, Column::Members, Column::DmProfile].map(|column| self.resize_handle(column, cx).left(px(-4.)));
+        let [thread_handle, members_handle, profile_handle] = side_handles;
         let sidebar_handle = self.resize_handle(Column::Sidebar, cx).right(px(-4.)).into_any_element();
         let body = match &self.session.read(cx).status {
             Status::Ready(user) => {
                 // In DMs their profile takes the member list's place, unless hidden.
                 let model = self.session.read(cx);
                 let thread_open = !model.home && (model.open_thread.is_some() || model.new_thread.is_some());
+                let with_handle = |panel: AnyElement, handle: Stateful<Div>| {
+                    div().relative().flex_none().h_full().child(panel).child(handle).into_any_element()
+                };
                 let side = if thread_open {
                     // An open thread takes the member list's place, as in Discord.
-                    Some(
-                        div()
-                            .relative()
-                            .flex_none()
-                            .h_full()
-                            .child(self.thread.clone())
-                            .child(side_handle)
-                            .into_any_element(),
-                    )
+                    Some(with_handle(self.thread.clone().into_any_element(), thread_handle))
                 } else if !model.home {
-                    Some(self.members.clone().into_any_element())
-                } else if model.selected_dm.is_some() && crate::settings::AppSettings::dm_profile(cx) {
-                    Some(self.dm_profile.clone().into_any_element())
+                    Some(with_handle(self.members.clone().into_any_element(), members_handle))
+                } else if model.selected_dm.is_some() && AppSettings::dm_profile(cx) {
+                    Some(with_handle(self.dm_profile.clone().into_any_element(), profile_handle))
                 } else {
                     None
                 };
@@ -185,6 +183,8 @@ impl AppShell {
         let group = match column {
             Column::Sidebar => "resize-sidebar",
             Column::SidePanel => "resize-side-panel",
+            Column::Members => "resize-members",
+            Column::DmProfile => "resize-dm-profile",
         };
         div()
             .id(group)
@@ -206,30 +206,53 @@ impl AppShell {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, event: &MouseDownEvent, _, cx| {
-                    let start_width = match column {
-                        Column::Sidebar => AppSettings::sidebar_width(cx),
-                        Column::SidePanel => AppSettings::side_panel_width(cx),
-                    };
-                    this.resize = Some(Resize { column, start_x: event.position.x, start_width });
                     cx.stop_propagation();
-                    cx.notify();
+                    this.press(column, event, cx);
                 }),
             )
+            // The release can come before the cover for the drag is drawn.
+            .on_mouse_up(MouseButton::Left, cx.listener(|this, _, _, cx| this.finish_resize(cx)))
+    }
+
+    /// Starts dragging a column's edge, or on a double click puts the column
+    /// back to how wide it starts.
+    fn press(&mut self, column: Column, event: &MouseDownEvent, cx: &mut Context<Self>) {
+        let now = std::time::Instant::now();
+        let double = event.click_count >= 2
+            || self.last_press.is_some_and(|(last, at)| last == column && now.duration_since(at) < std::time::Duration::from_millis(400));
+        if double {
+            self.last_press = None;
+            self.resize = None;
+            AppSettings::set_width(column, None, true, cx);
+            self.refresh_panels(cx);
+            return;
+        }
+        self.last_press = Some((column, now));
+        let start_width = AppSettings::width(column, cx);
+        self.resize = Some(Resize { column, start_x: event.position.x, start_width });
+        cx.notify();
+    }
+
+    /// Ends a drag and saves the width it left.
+    fn finish_resize(&mut self, cx: &mut Context<Self>) {
+        if let Some(resize) = self.resize.take() {
+            let width = AppSettings::width(resize.column, cx);
+            AppSettings::set_width(resize.column, Some(f32::from(width)), true, cx);
+            cx.notify();
+        }
+    }
+
+    /// Redraws the panels whose width may have changed.
+    fn refresh_panels(&self, cx: &mut Context<Self>) {
+        self.thread.update(cx, |_, cx| cx.notify());
+        self.members.update(cx, |_, cx| cx.notify());
+        self.dm_profile.update(cx, |_, cx| cx.notify());
+        cx.notify();
     }
 
     /// Covers the window during a drag, so the cursor stays and nothing under
     /// it reacts.
     fn resize_overlay(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let finish = |this: &mut Self, cx: &mut Context<Self>| {
-            if let Some(resize) = this.resize.take() {
-                let width = match resize.column {
-                    Column::Sidebar => AppSettings::sidebar_width(cx),
-                    Column::SidePanel => AppSettings::side_panel_width(cx),
-                };
-                AppSettings::set_width(resize.column, f32::from(width), true, cx);
-                cx.notify();
-            }
-        };
         div()
             .id("resize-overlay")
             .absolute()
@@ -240,18 +263,25 @@ impl AppShell {
                 let Some(resize) = this.resize else { return };
                 let moved = f32::from(event.position.x - resize.start_x);
                 let room = f32::from(window.viewport_size().width) - MIN_CHAT_WIDTH - 72.;
-                let width = match resize.column {
-                    // Dragged right makes the list wider; the panel on the
-                    // right grows when dragged left.
-                    Column::Sidebar => f32::from(resize.start_width) + moved,
-                    Column::SidePanel => (f32::from(resize.start_width) - moved).min(room - f32::from(AppSettings::sidebar_width(cx))),
+                // Dragged right makes the list wider; the panels on the right
+                // grow when dragged left.
+                let width = if resize.column.on_right() {
+                    (f32::from(resize.start_width) - moved).min(room - f32::from(AppSettings::width(Column::Sidebar, cx)))
+                } else {
+                    f32::from(resize.start_width) + moved
                 };
-                AppSettings::set_width(resize.column, width, false, cx);
-                this.thread.update(cx, |_, cx| cx.notify());
-                cx.notify();
+                AppSettings::set_width(resize.column, Some(width), false, cx);
+                this.refresh_panels(cx);
             }))
-            .on_mouse_up(MouseButton::Left, cx.listener(move |this, _, _, cx| finish(this, cx)))
-            .on_mouse_up_out(MouseButton::Left, cx.listener(move |this, _, _, cx| finish(this, cx)))
+            // A press here means the last release was missed: count it as a
+            // press on the edge being dragged, which may make a double click.
+            .on_mouse_down(MouseButton::Left, cx.listener(|this, event: &MouseDownEvent, _, cx| {
+                if let Some(resize) = this.resize {
+                    this.press(resize.column, event, cx);
+                }
+            }))
+            .on_mouse_up(MouseButton::Left, cx.listener(|this, _, _, cx| this.finish_resize(cx)))
+            .on_mouse_up_out(MouseButton::Left, cx.listener(|this, _, _, cx| this.finish_resize(cx)))
     }
 }
 

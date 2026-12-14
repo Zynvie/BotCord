@@ -18,6 +18,7 @@ use super::{
 };
 use crate::{
     session::{MembersChanged, SessionModel},
+    settings::{AppSettings, Column},
     theme::ActiveColors,
 };
 
@@ -137,7 +138,7 @@ impl Render for MemberList {
         .track_scroll(&self.scroll);
 
         div()
-            .w(px(240.))
+            .w(AppSettings::width(Column::Members, cx))
             .h_full()
             .flex_none()
             .flex()
@@ -230,7 +231,7 @@ fn member_row(
                 .when_some(guild, |this, guild| {
                     this.on_click(move |event, window, cx| {
                         // Opens to the left of the list, level with the row.
-                        let at = point(window.viewport_size().width - px(252.), event.position().y - px(20.));
+                        let at = point(window.viewport_size().width - AppSettings::width(Column::Members, cx) - px(12.), event.position().y - px(20.));
                         profile.update(cx, |profile, cx| {
                             profile.open(Some(guild), user, at, profile::Side::Left, window, cx)
                         });
