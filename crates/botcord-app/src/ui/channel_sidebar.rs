@@ -48,16 +48,24 @@ impl RenderOnce for ChannelSidebar {
 
         let mut rows: Vec<AnyElement> = Vec::new();
         for group in groups {
-            let is_collapsed = group.category.as_ref().is_some_and(|category| collapsed.contains(&category.id));
+            let is_collapsed = group
+                .category
+                .as_ref()
+                .is_some_and(|category| collapsed.contains(&category.id));
             if let Some(category) = &group.category {
-                rows.push(category_row(category, is_collapsed, self.session.clone(), cx).into_any_element());
+                rows.push(
+                    category_row(category, is_collapsed, self.session.clone(), cx)
+                        .into_any_element(),
+                );
             }
             for channel in group.channels {
                 let is_selected = selected_channel == Some(channel.id);
                 if is_collapsed && !is_selected {
                     continue;
                 }
-                rows.push(channel_row(channel, is_selected, self.session.clone(), cx).into_any_element());
+                rows.push(
+                    channel_row(channel, is_selected, self.session.clone(), cx).into_any_element(),
+                );
             }
         }
 
@@ -82,19 +90,39 @@ impl RenderOnce for ChannelSidebar {
                     .border_color(c.border)
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_size(px(15.))
-                    .child(div().truncate().child(title.unwrap_or_else(|| "No server selected".into()))),
+                    .child(
+                        div()
+                            .truncate()
+                            .child(title.unwrap_or_else(|| "No server selected".into())),
+                    ),
             )
             .child(
                 // Ends above the floating user panel instead of scrolling behind it.
-                div().flex_1().min_h_0().mb(LEFT_COLUMN_BOTTOM_SPACE).child(ScrollList::new(
-                    "channels",
-                    div().px_2().pt_3().pb_2().flex().flex_col().gap(px(2.)).children(rows),
-                )),
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .mb(LEFT_COLUMN_BOTTOM_SPACE)
+                    .child(ScrollList::new(
+                        "channels",
+                        div()
+                            .px_2()
+                            .pt_3()
+                            .pb_2()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.))
+                            .children(rows),
+                    )),
             )
     }
 }
 
-fn category_row(category: &SidebarChannel, collapsed: bool, session: Entity<SessionModel>, cx: &App) -> impl IntoElement {
+fn category_row(
+    category: &SidebarChannel,
+    collapsed: bool,
+    session: Entity<SessionModel>,
+    cx: &App,
+) -> impl IntoElement {
     let c = cx.colors();
     let id = category.id;
     div()
@@ -112,13 +140,22 @@ fn category_row(category: &SidebarChannel, collapsed: bool, session: Entity<Sess
         .hover(|style| style.text_color(c.text))
         .on_click(move |_, _, cx| session.update(cx, |session, cx| session.toggle_category(id, cx)))
         .child(
-            Icon::new(if collapsed { IconName::ChevronRight } else { IconName::ChevronDown })
-                .size(px(12.)),
+            Icon::new(if collapsed {
+                IconName::ChevronRight
+            } else {
+                IconName::ChevronDown
+            })
+            .size(px(12.)),
         )
         .child(div().truncate().child(category.name.clone()))
 }
 
-fn channel_row(channel: SidebarChannel, selected: bool, session: Entity<SessionModel>, cx: &App) -> impl IntoElement {
+fn channel_row(
+    channel: SidebarChannel,
+    selected: bool,
+    session: Entity<SessionModel>,
+    cx: &App,
+) -> impl IntoElement {
     let c = cx.colors();
     let id = channel.id;
     let can_open = !channel.is_voice();
@@ -135,10 +172,18 @@ fn channel_row(channel: SidebarChannel, selected: bool, session: Entity<SessionM
         .font_weight(FontWeight::MEDIUM)
         .text_color(if selected { c.text } else { c.text_muted })
         .when(selected, |row| row.bg(c.selected))
-        .when(!selected, |row| row.hover(|style| style.bg(c.hover).text_color(c.text)))
-        .when(can_open, |row| {
-            row.on_click(move |_, _, cx| session.update(cx, |session, cx| session.select_channel(id, cx)))
+        .when(!selected, |row| {
+            row.hover(|style| style.bg(c.hover).text_color(c.text))
         })
-        .child(Icon::new(channel_icon(channel.kind)).size(px(18.)).text_color(c.text_muted))
+        .when(can_open, |row| {
+            row.on_click(move |_, _, cx| {
+                session.update(cx, |session, cx| session.select_channel(id, cx))
+            })
+        })
+        .child(
+            Icon::new(channel_icon(channel.kind))
+                .size(px(18.))
+                .text_color(c.text_muted),
+        )
         .child(div().truncate().child(channel.name))
 }

@@ -26,8 +26,9 @@ pub fn run(options: RunOptions) {
 
     // Downloads avatars and server icons. A generic user agent, as Discord's
     // CDN doesn't need to know more.
-    let http = reqwest_client::ReqwestClient::user_agent(concat!("BotCord/", env!("CARGO_PKG_VERSION")))
-        .expect("the user agent is valid");
+    let http =
+        reqwest_client::ReqwestClient::user_agent(concat!("BotCord/", env!("CARGO_PKG_VERSION")))
+            .expect("the user agent is valid");
 
     gpui_kit::application()
         .with_assets(assets::Assets)

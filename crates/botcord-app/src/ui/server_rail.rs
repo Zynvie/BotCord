@@ -51,17 +51,29 @@ impl RenderOnce for ServerRail {
             .pt(px(6.))
             .pb_2()
             .child(home)
-            .child(div().w(px(32.)).h(px(2.)).flex_none().rounded(px(1.)).bg(c.border))
+            .child(
+                div()
+                    .w(px(32.))
+                    .h(px(2.))
+                    .flex_none()
+                    .rounded(px(1.))
+                    .bg(c.border),
+            )
             .children(servers.into_iter().map(|server| {
                 let id = server.id;
                 let session = self.session.clone();
                 ServerTile::new(format!("guild-{id}"), window, cx)
                     .tooltip(server.name.clone())
-                    .on_click(move |cx| session.update(cx, |session, cx| session.select_guild(id, cx)))
+                    .on_click(move |cx| {
+                        session.update(cx, |session, cx| session.select_guild(id, cx))
+                    })
                     .render(selected == Some(id), c.card, c.accent, cx)
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_size(px(15.))
-                    .icon(server.icon_url.map(SharedString::from), guilds::initials(&server.name))
+                    .icon(
+                        server.icon_url.map(SharedString::from),
+                        guilds::initials(&server.name),
+                    )
             }));
 
         // Ends above the floating user panel instead of scrolling behind it.
@@ -71,7 +83,13 @@ impl RenderOnce for ServerRail {
             .flex_none()
             .flex()
             .flex_col()
-            .child(div().flex_1().min_h_0().mb(LEFT_COLUMN_BOTTOM_SPACE).child(ScrollList::new("server-rail", list)))
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .mb(LEFT_COLUMN_BOTTOM_SPACE)
+                    .child(ScrollList::new("server-rail", list)),
+            )
     }
 }
 
@@ -90,8 +108,16 @@ struct ServerTile {
 impl ServerTile {
     fn new(id: impl Into<SharedString>, window: &mut Window, cx: &mut App) -> Self {
         let id = id.into();
-        let hovered = window.use_keyed_state(SharedString::from(format!("{id}-hovered")), cx, |_, _| false);
-        Self { id, hovered, tooltip: None, on_click: None }
+        let hovered =
+            window.use_keyed_state(SharedString::from(format!("{id}-hovered")), cx, |_, _| {
+                false
+            });
+        Self {
+            id,
+            hovered,
+            tooltip: None,
+            on_click: None,
+        }
     }
 
     fn tooltip(mut self, text: impl Into<SharedString>) -> Self {
@@ -153,9 +179,19 @@ impl ServerTile {
                     }
                 })
             })
-            .when_some(on_click, |tile, on_click| tile.on_click(move |_, _, cx| on_click(cx)));
+            .when_some(on_click, |tile, on_click| {
+                tile.on_click(move |_, _, cx| on_click(cx))
+            });
 
-        TileContent { id: self.id, tooltip, active, idle_bg, active_bg, pill, tile }
+        TileContent {
+            id: self.id,
+            tooltip,
+            active,
+            idle_bg,
+            active_bg,
+            pill,
+            tile,
+        }
     }
 }
 
@@ -188,12 +224,16 @@ impl TileContent {
                 let radius = px(24. - 8. * t);
                 tile.rounded(radius)
                     .bg(mix(idle_bg, active_bg, t))
-                    .when_some(picture.as_ref(), |tile, picture| tile.child(picture(radius)))
+                    .when_some(picture.as_ref(), |tile, picture| {
+                        tile.child(picture(radius))
+                    })
             },
         );
 
         let tile = match self.tooltip {
-            Some(tooltip) => tile.with_tooltip(SharedString::from(format!("{}-tooltip", self.id)), tooltip).into_any_element(),
+            Some(tooltip) => tile
+                .with_tooltip(SharedString::from(format!("{}-tooltip", self.id)), tooltip)
+                .into_any_element(),
             None => tile.into_any_element(),
         };
 
@@ -215,9 +255,17 @@ impl TileContent {
     /// A server picture, rounded with the tile as it changes shape, or the
     /// server's initials while it loads or if it has none.
     fn icon(self, url: Option<SharedString>, initials: String) -> impl IntoElement {
-        let Some(url) = url else { return self.child(initials).into_any_element() };
+        let Some(url) = url else {
+            return self.child(initials).into_any_element();
+        };
         let fallback = move || {
-            div().size_full().flex().items_center().justify_center().child(initials.clone()).into_any_element()
+            div()
+                .size_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(initials.clone())
+                .into_any_element()
         };
         self.build(Some(move |radius: Pixels| {
             img(url.clone())
@@ -241,5 +289,11 @@ impl TileContent {
 fn mix(from: Hsla, to: Hsla, t: f32) -> Hsla {
     let (a, b) = (from.to_rgb(), to.to_rgb());
     let lerp = |x: f32, y: f32| x + (y - x) * t;
-    Rgba { r: lerp(a.r, b.r), g: lerp(a.g, b.g), b: lerp(a.b, b.b), a: lerp(a.a, b.a) }.into()
+    Rgba {
+        r: lerp(a.r, b.r),
+        g: lerp(a.g, b.g),
+        b: lerp(a.b, b.b),
+        a: lerp(a.a, b.a),
+    }
+    .into()
 }

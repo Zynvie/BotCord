@@ -5,7 +5,7 @@ use twilight_model::{
     channel::{Message, message::MessageType},
     id::{
         Id,
-        marker::{ChannelMarker, GuildMarker, MessageMarker, UserMarker},
+        marker::{ChannelMarker, GuildMarker, MessageMarker, RoleMarker, UserMarker},
     },
     util::ImageHash,
 };
@@ -55,6 +55,9 @@ pub struct ChatMessage {
     pub attachments: Vec<AttachmentLink>,
     pub embeds: usize,
     pub stickers: Vec<String>,
+    /// The names of the people it mentions, as Discord sent them, for when
+    /// the cache doesn't know them.
+    pub mentions: Vec<(Id<UserMarker>, String)>,
 }
 
 impl ChatMessage {
@@ -77,7 +80,12 @@ impl ChatMessage {
         Self {
             id: message.id,
             channel_id: message.channel_id,
-            author: Author { id: user.id, name, avatar_url, bot: user.bot },
+            author: Author {
+                id: user.id,
+                name,
+                avatar_url,
+                bot: user.bot,
+            },
             body,
             timestamp: message.timestamp.as_micros(),
             edited: message.edited_timestamp.is_some(),
@@ -85,10 +93,29 @@ impl ChatMessage {
             attachments: message
                 .attachments
                 .iter()
-                .map(|attachment| AttachmentLink { name: attachment.filename.clone(), url: attachment.url.clone() })
+                .map(|attachment| AttachmentLink {
+                    name: attachment.filename.clone(),
+                    url: attachment.url.clone(),
+                })
                 .collect(),
             embeds: message.embeds.len(),
-            stickers: message.sticker_items.iter().map(|sticker| sticker.name.clone()).collect(),
+            stickers: message
+                .sticker_items
+                .iter()
+                .map(|sticker| sticker.name.clone())
+                .collect(),
+            mentions: message
+                .mentions
+                .iter()
+                .map(|mention| {
+                    let name = mention
+                        .member
+                        .as_ref()
+                        .and_then(|member| member.nick.clone())
+                        .unwrap_or_else(|| mention.name.clone());
+                    (mention.id, name)
+                })
+                .collect(),
         }
     }
 
@@ -142,7 +169,9 @@ pub fn local_day(timestamp: i64, tz: &TimeZone) -> Date {
 }
 
 fn zoned(timestamp: i64, tz: &TimeZone) -> Zoned {
-    Timestamp::from_microsecond(timestamp).unwrap_or(Timestamp::UNIX_EPOCH).to_zoned(tz.clone())
+    Timestamp::from_microsecond(timestamp)
+        .unwrap_or(Timestamp::UNIX_EPOCH)
+        .to_zoned(tz.clone())
 }
 
 /// The time next to a name: "Today at 2:32 PM", "Yesterday at 9:05 AM" or
@@ -195,7 +224,12 @@ pub fn avatar_url(user: Id<UserMarker>, avatar: Option<ImageHash>, size: u16) ->
     }
 }
 
-pub(crate) fn member_avatar_url(guild: Id<GuildMarker>, user: Id<UserMarker>, avatar: ImageHash, size: u16) -> String {
+pub(crate) fn member_avatar_url(
+    guild: Id<GuildMarker>,
+    user: Id<UserMarker>,
+    avatar: ImageHash,
+    size: u16,
+) -> String {
     format!("{CDN}/guilds/{guild}/users/{user}/avatars/{avatar}.png?size={size}")
 }
 
@@ -208,29 +242,200 @@ pub fn guild_icon_url(guild: Id<GuildMarker>, icon: ImageHash, size: u16) -> Str
     format!("{CDN}/icons/{guild}/{icon}.png?size={size}")
 }
 
-/// A piece of message text: plain, or a web link.
+/// A piece of message text: plain, a web link, or one of Discord's `<…>`
+/// tokens.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Segment<'a> {
     Text(&'a str),
     Link(&'a str),
+    /// `<@id>` or `<@!id>`.
+    User(Id<UserMarker>),
+    /// `<@&id>`.
+    Role(Id<RoleMarker>),
+    /// `<#id>`.
+    Channel(Id<ChannelMarker>),
+    /// `@everyone` or `@here`, as written.
+    Everyone(&'a str),
+    /// `<:name:id>`, or `<a:name:id>` when animated.
+    Emoji {
+        name: &'a str,
+        id: u64,
+        animated: bool,
+    },
+    /// `<t:seconds>` or `<t:seconds:style>`, style being one of `tTdDfFR`.
+    Timestamp {
+        seconds: i64,
+        style: char,
+    },
+    /// `</name:id>`, a slash command.
+    Command(&'a str),
 }
 
-/// Splits text into plain parts and http(s) links. A link written as
+/// Splits text into plain parts, links and mentions. A link written as
 /// `<https://…>` (which only stops Discord from embedding it) loses the
 /// brackets, as in Discord.
 pub fn segments(text: &str) -> Vec<Segment<'_>> {
+    let mut out = Vec::new();
+    for segment in links(text) {
+        match segment {
+            Segment::Text(text) => tokens(text, &mut out),
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+/// Finds `<…>` tokens and `@everyone`/`@here` in plain text.
+fn tokens<'a>(text: &'a str, out: &mut Vec<Segment<'a>>) {
+    let mut plain_start = 0;
+    let mut i = 0;
+    while i < text.len() {
+        let rest = &text[i..];
+        let found = if rest.starts_with('<') {
+            rest.find('>')
+                .filter(|&end| end <= 100)
+                .and_then(|end| token(&rest[1..end]).map(|token| (token, end + 1)))
+        } else if rest.starts_with("@everyone") && at_word_start(text, i) {
+            Some((
+                Segment::Everyone(&rest[.."@everyone".len()]),
+                "@everyone".len(),
+            ))
+        } else if rest.starts_with("@here") && at_word_start(text, i) {
+            Some((Segment::Everyone(&rest[.."@here".len()]), "@here".len()))
+        } else {
+            None
+        };
+        match found {
+            Some((token, len)) => {
+                if plain_start < i {
+                    out.push(Segment::Text(&text[plain_start..i]));
+                }
+                out.push(token);
+                i += len;
+                plain_start = i;
+            }
+            None => i += rest.chars().next().map_or(1, char::len_utf8),
+        }
+    }
+    if plain_start < text.len() {
+        out.push(Segment::Text(&text[plain_start..]));
+    }
+}
+
+/// What's between `<` and `>`, if it's one of Discord's tokens.
+fn token(inner: &str) -> Option<Segment<'_>> {
+    fn id<T>(digits: &str) -> Option<Id<T>> {
+        digits.parse::<u64>().ok().and_then(Id::new_checked)
+    }
+    if let Some(rest) = inner.strip_prefix("@&") {
+        return id(rest).map(Segment::Role);
+    }
+    if let Some(rest) = inner.strip_prefix('@') {
+        return id(rest.strip_prefix('!').unwrap_or(rest)).map(Segment::User);
+    }
+    if let Some(rest) = inner.strip_prefix('#') {
+        return id(rest).map(Segment::Channel);
+    }
+    if let Some(rest) = inner.strip_prefix("t:") {
+        let (seconds, style) = match rest.split_once(':') {
+            Some((seconds, style)) if style.len() == 1 && "tTdDfFR".contains(style) => {
+                (seconds, style.chars().next()?)
+            }
+            Some(_) => return None,
+            None => (rest, 'f'),
+        };
+        return seconds
+            .parse()
+            .ok()
+            .map(|seconds| Segment::Timestamp { seconds, style });
+    }
+    if let Some(rest) = inner.strip_prefix('/') {
+        let (name, command_id) = rest.rsplit_once(':')?;
+        let valid = !name.is_empty() && name.len() <= 100 && !name.contains(['<', '>', '\n']);
+        return (valid && command_id.parse::<u64>().is_ok()).then_some(Segment::Command(name));
+    }
+    let (animated, rest) = match inner.strip_prefix("a:") {
+        Some(rest) => (true, rest),
+        None => (false, inner.strip_prefix(':')?),
+    };
+    let (name, emoji_id) = rest.split_once(':')?;
+    let valid_name = (2..=32).contains(&name.len())
+        && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+    let emoji_id = emoji_id.parse::<u64>().ok()?;
+    valid_name.then_some(Segment::Emoji {
+        name,
+        id: emoji_id,
+        animated,
+    })
+}
+
+/// How Discord shows `<t:…>` in English, in local time.
+pub fn format_mention_timestamp(seconds: i64, style: char, now: i64, tz: &TimeZone) -> String {
+    let Ok(at) = Timestamp::from_second(seconds) else {
+        return format!("<t:{seconds}>");
+    };
+    let zoned = at.to_zoned(tz.clone());
+    match style {
+        't' => zoned.strftime("%-I:%M %p").to_string(),
+        'T' => zoned.strftime("%-I:%M:%S %p").to_string(),
+        'd' => zoned.strftime("%m/%d/%Y").to_string(),
+        'D' => zoned.strftime("%B %-d, %Y").to_string(),
+        'F' => zoned.strftime("%A, %B %-d, %Y at %-I:%M %p").to_string(),
+        'R' => relative(at.as_second() - now.div_euclid(1_000_000)),
+        _ => zoned.strftime("%B %-d, %Y at %-I:%M %p").to_string(),
+    }
+}
+
+/// "in 5 minutes" or "3 days ago", rounded down like Discord.
+fn relative(delta: i64) -> String {
+    let amount = delta.unsigned_abs();
+    let (count, unit) = match amount {
+        0..60 => (amount, "second"),
+        60..3600 => (amount / 60, "minute"),
+        3600..86_400 => (amount / 3600, "hour"),
+        86_400..2_592_000 => (amount / 86_400, "day"),
+        2_592_000..31_536_000 => (amount / 2_592_000, "month"),
+        _ => (amount / 31_536_000, "year"),
+    };
+    let unit = if count == 1 {
+        unit.to_owned()
+    } else {
+        format!("{unit}s")
+    };
+    if delta >= 0 {
+        format!("in {count} {unit}")
+    } else {
+        format!("{count} {unit} ago")
+    }
+}
+
+/// The emoji's picture.
+pub fn emoji_url(id: u64, animated: bool, size: u16) -> String {
+    let extension = if animated { "gif" } else { "webp" };
+    format!("{CDN}/emojis/{id}.{extension}?size={size}")
+}
+
+/// Splits text into plain parts and http(s) links.
+fn links(text: &str) -> Vec<Segment<'_>> {
     let mut out = Vec::new();
     let mut plain_start = 0;
     let mut i = 0;
     while i < text.len() {
         let rest = &text[i..];
-        if !(rest.starts_with("https://") || rest.starts_with("http://")) || !at_word_start(text, i) {
+        if !(rest.starts_with("https://") || rest.starts_with("http://")) || !at_word_start(text, i)
+        {
             i += rest.chars().next().map_or(1, char::len_utf8);
             continue;
         }
         let bracketed = text[..i].ends_with('<');
-        let end = i + rest.find(|c: char| c.is_whitespace() || (bracketed && c == '>')).unwrap_or(rest.len());
-        let end = if bracketed { end } else { i + trim_trailing_punctuation(&text[i..end]).len() };
+        let end = i + rest
+            .find(|c: char| c.is_whitespace() || (bracketed && c == '>'))
+            .unwrap_or(rest.len());
+        let end = if bracketed {
+            end
+        } else {
+            i + trim_trailing_punctuation(&text[i..end]).len()
+        };
         let link_start = if bracketed { i - 1 } else { i };
         let link = &text[i..end];
         if link.len() <= "https://".len() {
@@ -241,7 +446,11 @@ pub fn segments(text: &str) -> Vec<Segment<'_>> {
             out.push(Segment::Text(&text[plain_start..link_start]));
         }
         out.push(Segment::Link(link));
-        i = if bracketed && text[end..].starts_with('>') { end + 1 } else { end };
+        i = if bracketed && text[end..].starts_with('>') {
+            end + 1
+        } else {
+            end
+        };
         plain_start = i;
     }
     if plain_start < text.len() {
@@ -251,7 +460,10 @@ pub fn segments(text: &str) -> Vec<Segment<'_>> {
 }
 
 fn at_word_start(text: &str, index: usize) -> bool {
-    text[..index].chars().next_back().is_none_or(|c| !c.is_alphanumeric())
+    text[..index]
+        .chars()
+        .next_back()
+        .is_none_or(|c| !c.is_alphanumeric())
 }
 
 /// Drops punctuation that most likely ends the sentence rather than the link,
@@ -259,7 +471,9 @@ fn at_word_start(text: &str, index: usize) -> bool {
 fn trim_trailing_punctuation(link: &str) -> &str {
     let mut link = link;
     loop {
-        let Some(last) = link.chars().next_back() else { return link };
+        let Some(last) = link.chars().next_back() else {
+            return link;
+        };
         let drop = match last {
             '.' | ',' | ':' | ';' | '!' | '?' | '\'' | '"' => true,
             ')' => link.matches('(').count() < link.matches(')').count(),
@@ -288,7 +502,12 @@ mod tests {
         ChatMessage {
             id: Id::new(1),
             channel_id: Id::new(1),
-            author: Author { id: Id::new(author), name: "someone".into(), avatar_url: String::new(), bot: false },
+            author: Author {
+                id: Id::new(author),
+                name: "someone".into(),
+                avatar_url: String::new(),
+                bot: false,
+            },
             body: Body::Text("hi".into()),
             timestamp,
             edited: false,
@@ -296,29 +515,58 @@ mod tests {
             attachments: Vec::new(),
             embeds: 0,
             stickers: Vec::new(),
+            mentions: Vec::new(),
         }
     }
 
     #[test]
     fn formats_like_discord() {
         let now = at("2026-12-14T18:00:00Z");
-        assert_eq!(format_timestamp(at("2026-12-14T14:32:00Z"), now, &utc()), "Today at 2:32 PM");
-        assert_eq!(format_timestamp(at("2026-12-13T09:05:00Z"), now, &utc()), "Yesterday at 9:05 AM");
-        assert_eq!(format_timestamp(at("2026-11-02T00:10:00Z"), now, &utc()), "11/02/2026 12:10 AM");
+        assert_eq!(
+            format_timestamp(at("2026-12-14T14:32:00Z"), now, &utc()),
+            "Today at 2:32 PM"
+        );
+        assert_eq!(
+            format_timestamp(at("2026-12-13T09:05:00Z"), now, &utc()),
+            "Yesterday at 9:05 AM"
+        );
+        assert_eq!(
+            format_timestamp(at("2026-11-02T00:10:00Z"), now, &utc()),
+            "11/02/2026 12:10 AM"
+        );
         assert_eq!(format_time(at("2026-12-14T23:59:00Z"), &utc()), "11:59 PM");
-        assert_eq!(format_day(local_day(at("2026-12-04T10:00:00Z"), &utc())), "December 4, 2026");
+        assert_eq!(
+            format_day(local_day(at("2026-12-04T10:00:00Z"), &utc())),
+            "December 4, 2026"
+        );
     }
 
     #[test]
     fn groups_same_author_within_seven_minutes_on_one_day() {
         let tz = utc();
         let first = message(1, at("2026-12-14T10:00:00Z"));
-        assert!(continues_group(&first, &message(1, at("2026-12-14T10:06:59Z")), &tz));
-        assert!(!continues_group(&first, &message(1, at("2026-12-14T10:07:00Z")), &tz));
-        assert!(!continues_group(&first, &message(2, at("2026-12-14T10:01:00Z")), &tz));
+        assert!(continues_group(
+            &first,
+            &message(1, at("2026-12-14T10:06:59Z")),
+            &tz
+        ));
+        assert!(!continues_group(
+            &first,
+            &message(1, at("2026-12-14T10:07:00Z")),
+            &tz
+        ));
+        assert!(!continues_group(
+            &first,
+            &message(2, at("2026-12-14T10:01:00Z")),
+            &tz
+        ));
 
         let late = message(1, at("2026-12-14T23:58:00Z"));
-        assert!(!continues_group(&late, &message(1, at("2026-12-15T00:01:00Z")), &tz));
+        assert!(!continues_group(
+            &late,
+            &message(1, at("2026-12-15T00:01:00Z")),
+            &tz
+        ));
 
         let mut reply = message(1, at("2026-12-14T10:01:00Z"));
         reply.is_reply = true;
@@ -334,7 +582,9 @@ mod tests {
         use Segment::*;
         assert_eq!(segments("no links here"), [Text("no links here")]);
         assert_eq!(
-            segments("see https://example.com/a?b=c, then (https://en.wikipedia.org/wiki/Rust_(language)) ok"),
+            segments(
+                "see https://example.com/a?b=c, then (https://en.wikipedia.org/wiki/Rust_(language)) ok"
+            ),
             [
                 Text("see "),
                 Link("https://example.com/a?b=c"),
@@ -343,16 +593,106 @@ mod tests {
                 Text(") ok"),
             ]
         );
-        assert_eq!(segments("<https://x.dev/no-embed> hi"), [Link("https://x.dev/no-embed"), Text(" hi")]);
+        assert_eq!(
+            segments("<https://x.dev/no-embed> hi"),
+            [Link("https://x.dev/no-embed"), Text(" hi")]
+        );
         assert_eq!(segments("https://a.b."), [Link("https://a.b"), Text(".")]);
-        assert_eq!(segments("xhttps://not.a.link"), [Text("xhttps://not.a.link")]);
-        assert_eq!(segments("ünï https://ü.dev ✨"), [Text("ünï "), Link("https://ü.dev"), Text(" ✨")]);
+        assert_eq!(
+            segments("xhttps://not.a.link"),
+            [Text("xhttps://not.a.link")]
+        );
+        assert_eq!(
+            segments("ünï https://ü.dev ✨"),
+            [Text("ünï "), Link("https://ü.dev"), Text(" ✨")]
+        );
         assert_eq!(segments("https://"), [Text("https://")]);
+    }
+
+    #[test]
+    fn finds_mentions_and_tokens() {
+        use Segment::*;
+        assert_eq!(
+            segments("hi <@1> and <@!2>, <@&3> in <#4> @everyone"),
+            [
+                Text("hi "),
+                User(Id::new(1)),
+                Text(" and "),
+                User(Id::new(2)),
+                Text(", "),
+                Role(Id::new(3)),
+                Text(" in "),
+                Channel(Id::new(4)),
+                Text(" "),
+                Everyone("@everyone"),
+            ]
+        );
+        assert_eq!(
+            segments("<:blob:5><a:party_parrot:6> <t:1700000000:R> </ping:7>"),
+            [
+                Emoji {
+                    name: "blob",
+                    id: 5,
+                    animated: false
+                },
+                Emoji {
+                    name: "party_parrot",
+                    id: 6,
+                    animated: true
+                },
+                Text(" "),
+                Timestamp {
+                    seconds: 1_700_000_000,
+                    style: 'R'
+                },
+                Text(" "),
+                Command("ping"),
+            ]
+        );
+        // Not tokens: no ID, a zero ID, a bad style, an email-like @here.
+        assert_eq!(
+            segments("<@abc> <#0> <t:1:x> me@here"),
+            [Text("<@abc> <#0> <t:1:x> me@here")]
+        );
+        assert_eq!(
+            segments("<https://a.dev> <@1>"),
+            [Link("https://a.dev"), Text(" "), User(Id::new(1))]
+        );
+    }
+
+    #[test]
+    fn formats_timestamp_mentions() {
+        let tz = utc();
+        let now = at("2026-12-14T12:00:00Z");
+        let seconds = at("2026-12-14T09:30:00Z") / 1_000_000;
+        assert_eq!(format_mention_timestamp(seconds, 't', now, &tz), "9:30 AM");
+        assert_eq!(
+            format_mention_timestamp(seconds, 'D', now, &tz),
+            "December 14, 2026"
+        );
+        assert_eq!(
+            format_mention_timestamp(seconds, 'F', now, &tz),
+            "Monday, December 14, 2026 at 9:30 AM"
+        );
+        assert_eq!(
+            format_mention_timestamp(seconds, 'R', now, &tz),
+            "2 hours ago"
+        );
+        assert_eq!(
+            format_mention_timestamp(seconds + 3 * 86_400, 'R', now, &tz),
+            "in 2 days"
+        );
     }
 
     #[test]
     fn default_avatars_follow_the_user_id() {
         let url = avatar_url(Id::new(80351110224678912), None, 80);
-        assert_eq!(url, format!("{CDN}/embed/avatars/{}.png", (80351110224678912u64 >> 22) % 6));
+        assert_eq!(
+            url,
+            format!(
+                "{CDN}/embed/avatars/{}.png",
+                (80351110224678912u64 >> 22) % 6
+            )
+        );
     }
 }

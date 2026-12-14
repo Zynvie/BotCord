@@ -5,10 +5,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use botcord_core::{
-    devtools::recorder,
-    session::Cache,
-};
+use botcord_core::{devtools::recorder, session::Cache};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -22,7 +19,8 @@ use crate::{session::SessionModel, theme::ActiveColors};
 /// also be a server and a user, for a membership.
 pub fn lookup(cache: &Cache, ids: &[u64]) -> Vec<(String, String)> {
     fn json<T: Serialize>(value: &T) -> String {
-        serde_json::to_string_pretty(value).unwrap_or_else(|error| format!("Couldn't show this: {error}"))
+        serde_json::to_string_pretty(value)
+            .unwrap_or_else(|error| format!("Couldn't show this: {error}"))
     }
 
     let mut found = Vec::new();
@@ -45,16 +43,25 @@ pub fn lookup(cache: &Cache, ids: &[u64]) -> Vec<(String, String)> {
             }
         }
         if let Some(role) = cache.role(Id::new(id)) {
-            found.push((format!("Role {id} in server {}", role.guild_id()), json(role.resource())));
+            found.push((
+                format!("Role {id} in server {}", role.guild_id()),
+                json(role.resource()),
+            ));
         }
         if let Some(message) = cache.message(Id::new(id)) {
             found.push((format!("Message {id}"), json(&*message)));
         }
         if let Some(emoji) = cache.emoji(Id::new(id)) {
-            found.push((format!("Emoji {id} in server {}", emoji.guild_id()), json(emoji.resource())));
+            found.push((
+                format!("Emoji {id} in server {}", emoji.guild_id()),
+                json(emoji.resource()),
+            ));
         }
         if let Some(sticker) = cache.sticker(Id::new(id)) {
-            found.push((format!("Sticker {id} in server {}", sticker.guild_id()), json(sticker.resource())));
+            found.push((
+                format!("Sticker {id} in server {}", sticker.guild_id()),
+                json(sticker.resource()),
+            ));
         }
     }
     if let [guild, user] = ids
@@ -66,10 +73,16 @@ pub fn lookup(cache: &Cache, ids: &[u64]) -> Vec<(String, String)> {
             found.push((format!("Member {user} of server {guild}"), json(&*member)));
         }
         if let Some(presence) = cache.presence(guild, user) {
-            found.push((format!("Presence of {user} in server {guild}"), json(&*presence)));
+            found.push((
+                format!("Presence of {user} in server {guild}"),
+                json(&*presence),
+            ));
         }
         if let Some(voice) = cache.voice_state(user, guild) {
-            found.push((format!("Voice state of {user} in server {guild}"), json(&*voice)));
+            found.push((
+                format!("Voice state of {user} in server {guild}"),
+                json(&*voice),
+            ));
         }
     }
     found
@@ -101,24 +114,38 @@ pub struct StateTab {
 impl StateTab {
     pub fn new(session: Entity<SessionModel>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("IDs to look up: a server, channel, user, role or message, or a server and a user")
+            InputState::new(window, cx).placeholder(
+                "IDs to look up: a server, channel, user, role or message, or a server and a user",
+            )
         });
         let subscription = cx.subscribe(&input, |this, _, event: &InputEvent, cx| {
             if let InputEvent::PressEnter { .. } = event {
                 this.look_up(cx);
             }
         });
-        Self { session, input, results: None, _subscription: subscription }
+        Self {
+            session,
+            input,
+            results: None,
+            _subscription: subscription,
+        }
     }
 
     fn look_up(&mut self, cx: &mut Context<Self>) {
         let text = self.input.read(cx).value();
-        let ids: Result<Vec<u64>, _> =
-            text.split(|ch: char| ch.is_whitespace() || ch == ',').filter(|word| !word.is_empty()).map(str::parse).collect();
+        let ids: Result<Vec<u64>, _> = text
+            .split(|ch: char| ch.is_whitespace() || ch == ',')
+            .filter(|word| !word.is_empty())
+            .map(str::parse)
+            .collect();
         self.results = Some(match (ids, self.session.read(cx).cache()) {
             (Ok(ids), Some(cache)) if !ids.is_empty() => {
                 let found = lookup(cache, &ids);
-                if found.is_empty() { Err("The cache has nothing with those IDs.".into()) } else { Ok(found) }
+                if found.is_empty() {
+                    Err("The cache has nothing with those IDs.".into())
+                } else {
+                    Ok(found)
+                }
             }
             (Ok(_), None) => Err("Not logged in.".into()),
             _ => Err("Type one or two IDs, made of digits only.".into()),
@@ -130,16 +157,27 @@ impl StateTab {
 impl Render for StateTab {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let c = cx.colors();
-        let counts = self.session.read(cx).cache().map(|cache| cache_counts(cache)).unwrap_or_default();
+        let counts = self
+            .session
+            .read(cx)
+            .cache()
+            .map(|cache| cache_counts(cache))
+            .unwrap_or_default();
         let font = mono(cx);
 
         let results = match &self.results {
             None => div()
                 .text_size(px(13.))
                 .text_color(c.text_muted)
-                .child("Copy an ID from a profile or the Gateway tab, paste it here and press Enter.")
+                .child(
+                    "Copy an ID from a profile or the Gateway tab, paste it here and press Enter.",
+                )
                 .into_any_element(),
-            Some(Err(error)) => div().text_size(px(13.)).text_color(c.danger).child(error.clone()).into_any_element(),
+            Some(Err(error)) => div()
+                .text_size(px(13.))
+                .text_color(c.danger)
+                .child(error.clone())
+                .into_any_element(),
             Some(Ok(found)) => div()
                 .flex()
                 .flex_col()
@@ -155,11 +193,19 @@ impl Render for StateTab {
                                 .flex()
                                 .items_center()
                                 .justify_between()
-                                .child(div().text_size(px(14.)).font_weight(FontWeight::SEMIBOLD).child(title.clone()))
                                 .child(
-                                    small_button(("state-copy", ix), "Copy", cx)
-                                        .on_click(move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(copy.clone()))),
-                                ),
+                                    div()
+                                        .text_size(px(14.))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .child(title.clone()),
+                                )
+                                .child(small_button(("state-copy", ix), "Copy", cx).on_click(
+                                    move |_, _, cx| {
+                                        cx.write_to_clipboard(ClipboardItem::new_string(
+                                            copy.clone(),
+                                        ))
+                                    },
+                                )),
                         )
                         .child(
                             div()
@@ -184,18 +230,23 @@ impl Render for StateTab {
             .flex_col()
             .gap(px(16.))
             .child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .gap(px(8.))
-                    .children(counts.into_iter().map(|(name, count)| stat_card(name, count.to_string(), None, cx))),
+                div().flex().flex_wrap().gap(px(8.)).children(
+                    counts
+                        .into_iter()
+                        .map(|(name, count)| stat_card(name, count.to_string(), None, cx)),
+                ),
             )
             .child(Input::new(&self.input).cleanable(true))
             .child(results)
     }
 }
 
-fn stat_card(name: &'static str, value: String, note: Option<String>, cx: &App) -> impl IntoElement {
+fn stat_card(
+    name: &'static str,
+    value: String,
+    note: Option<String>,
+    cx: &App,
+) -> impl IntoElement {
     let c = cx.colors();
     div()
         .w(px(168.))
@@ -208,9 +259,26 @@ fn stat_card(name: &'static str, value: String, note: Option<String>, cx: &App) 
         .flex()
         .flex_col()
         .gap(px(2.))
-        .child(div().text_size(px(12.)).text_color(c.text_muted).child(name))
-        .child(div().text_size(px(20.)).font_weight(FontWeight::SEMIBOLD).child(value))
-        .when_some(note, |this, note| this.child(div().text_size(px(11.)).text_color(c.text_muted).child(note)))
+        .child(
+            div()
+                .text_size(px(12.))
+                .text_color(c.text_muted)
+                .child(name),
+        )
+        .child(
+            div()
+                .text_size(px(20.))
+                .font_weight(FontWeight::SEMIBOLD)
+                .child(value),
+        )
+        .when_some(note, |this, note| {
+            this.child(
+                div()
+                    .text_size(px(11.))
+                    .text_color(c.text_muted)
+                    .child(note),
+            )
+        })
 }
 
 /// One reading of the counters, for working out rates.
@@ -228,7 +296,11 @@ pub struct PerformanceTab {
 
 impl PerformanceTab {
     pub fn new(session: Entity<SessionModel>) -> Self {
-        Self { session, samples: VecDeque::new(), memory: None }
+        Self {
+            session,
+            samples: VecDeque::new(),
+            memory: None,
+        }
     }
 
     /// Called about once a second.
@@ -237,7 +309,11 @@ impl PerformanceTab {
         if self.samples.len() == 10 {
             self.samples.pop_front();
         }
-        self.samples.push_back(Sample { at: Instant::now(), received: stats.received, received_bytes: stats.received_bytes });
+        self.samples.push_back(Sample {
+            at: Instant::now(),
+            received: stats.received,
+            received_bytes: stats.received_bytes,
+        });
         self.memory = memory_stats::memory_stats().map(|usage| usage.physical_mem);
         cx.notify();
     }
@@ -260,13 +336,24 @@ impl Render for PerformanceTab {
         let c = cx.colors();
         let snapshot = recorder().snapshot();
         let stats = snapshot.stats().clone();
-        let kept = (snapshot.console().len(), snapshot.gateway().len(), snapshot.api().len());
+        let kept = (
+            snapshot.console().len(),
+            snapshot.gateway().len(),
+            snapshot.api().len(),
+        );
         drop(snapshot);
 
         let (rate, byte_rate) = self.rates().unwrap_or_default();
         let average = (stats.api_calls > 0).then(|| stats.api_time / stats.api_calls as u32);
-        let connected = stats.connected_since.map(|since| duration_text(since.elapsed()));
-        let cache = self.session.read(cx).cache().map(|cache| cache_counts(cache)).unwrap_or_default();
+        let connected = stats
+            .connected_since
+            .map(|since| duration_text(since.elapsed()));
+        let cache = self
+            .session
+            .read(cx)
+            .cache()
+            .map(|cache| cache_counts(cache))
+            .unwrap_or_default();
 
         let section = |title: &'static str| {
             div()
@@ -290,12 +377,21 @@ impl Render for PerformanceTab {
             .child(row(vec![
                 stat_card(
                     "Latency",
-                    stats.latency.map(|latency| format!("{} ms", latency.as_millis())).unwrap_or_else(|| "—".into()),
+                    stats
+                        .latency
+                        .map(|latency| format!("{} ms", latency.as_millis()))
+                        .unwrap_or_else(|| "—".into()),
                     Some("Heartbeat round trip".into()),
                     cx,
                 )
                 .into_any_element(),
-                stat_card("Connected for", connected.unwrap_or_else(|| "—".into()), None, cx).into_any_element(),
+                stat_card(
+                    "Connected for",
+                    connected.unwrap_or_else(|| "—".into()),
+                    None,
+                    cx,
+                )
+                .into_any_element(),
                 stat_card(
                     "Reconnects",
                     stats.connections.saturating_sub(1).to_string(),
@@ -303,8 +399,13 @@ impl Render for PerformanceTab {
                     cx,
                 )
                 .into_any_element(),
-                stat_card("Events a second", format!("{rate:.1}"), Some(format!("{}/s", bytes_text(byte_rate))), cx)
-                    .into_any_element(),
+                stat_card(
+                    "Events a second",
+                    format!("{rate:.1}"),
+                    Some(format!("{}/s", bytes_text(byte_rate))),
+                    cx,
+                )
+                .into_any_element(),
                 stat_card(
                     "Received",
                     stats.received.to_string(),
@@ -312,7 +413,13 @@ impl Render for PerformanceTab {
                     cx,
                 )
                 .into_any_element(),
-                stat_card("Sent", stats.sent.to_string(), Some("Commands from BotCord".into()), cx).into_any_element(),
+                stat_card(
+                    "Sent",
+                    stats.sent.to_string(),
+                    Some("Commands from BotCord".into()),
+                    cx,
+                )
+                .into_any_element(),
             ]))
             .child(section("REST"))
             .child(row(vec![
@@ -320,7 +427,9 @@ impl Render for PerformanceTab {
                 stat_card("Failed", stats.api_errors.to_string(), None, cx).into_any_element(),
                 stat_card(
                     "Average time",
-                    average.map(|average| format!("{} ms", average.as_millis())).unwrap_or_else(|| "—".into()),
+                    average
+                        .map(|average| format!("{} ms", average.as_millis()))
+                        .unwrap_or_else(|| "—".into()),
                     None,
                     cx,
                 )
@@ -330,7 +439,9 @@ impl Render for PerformanceTab {
             .child(row(vec![
                 stat_card(
                     "Memory",
-                    self.memory.map(|bytes| bytes_text(bytes as f64)).unwrap_or_else(|| "—".into()),
+                    self.memory
+                        .map(|bytes| bytes_text(bytes as f64))
+                        .unwrap_or_else(|| "—".into()),
                     Some("Resident, the whole app".into()),
                     cx,
                 )
@@ -338,13 +449,21 @@ impl Render for PerformanceTab {
                 stat_card(
                     "DevTools keeps",
                     format!("{}", kept.0 + kept.1 + kept.2),
-                    Some(format!("{} lines, {} events, {} requests", kept.0, kept.1, kept.2)),
+                    Some(format!(
+                        "{} lines, {} events, {} requests",
+                        kept.0, kept.1, kept.2
+                    )),
                     cx,
                 )
                 .into_any_element(),
             ]))
             .child(section("Cache"))
-            .child(row(cache.into_iter().map(|(name, count)| stat_card(name, count.to_string(), None, cx).into_any_element()).collect()))
+            .child(row(cache
+                .into_iter()
+                .map(|(name, count)| {
+                    stat_card(name, count.to_string(), None, cx).into_any_element()
+                })
+                .collect()))
             .child(
                 div()
                     .mt(px(8.))

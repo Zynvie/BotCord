@@ -19,9 +19,15 @@ actions!(botcord, [ToggleDevTools]);
 
 /// F12 and Ctrl+Shift+I open DevTools from anywhere in the app.
 pub fn init(cx: &mut App) {
-    cx.bind_keys([KeyBinding::new("f12", ToggleDevTools, None), KeyBinding::new("ctrl-shift-i", ToggleDevTools, None)]);
+    cx.bind_keys([
+        KeyBinding::new("f12", ToggleDevTools, None),
+        KeyBinding::new("ctrl-shift-i", ToggleDevTools, None),
+    ]);
     cx.on_action(|_: &ToggleDevTools, cx| open(cx));
-    cx.set_global(Host { session: None, window: None });
+    cx.set_global(Host {
+        session: None,
+        window: None,
+    });
     recorder().set_enabled(AppSettings::developer_mode(cx));
 }
 
@@ -47,9 +53,14 @@ pub fn open(cx: &mut App) {
     // Looked up rather than updated: from inside its own key handling the
     // window can't be updated, and that isn't a reason to open another.
     if let Some(handle) = window
-        && cx.windows().iter().any(|open| open.window_id() == handle.window_id())
+        && cx
+            .windows()
+            .iter()
+            .any(|open| open.window_id() == handle.window_id())
     {
-        handle.update(cx, |_, window, _| window.activate_window()).ok();
+        handle
+            .update(cx, |_, window, _| window.activate_window())
+            .ok();
         return;
     }
     let Some(session) = session else { return };
@@ -78,7 +89,9 @@ pub fn developer_mode_changed(cx: &mut App) {
     let on = AppSettings::developer_mode(cx);
     recorder().set_enabled(on);
     if !on && let Some(handle) = cx.global_mut::<Host>().window.take() {
-        handle.update(cx, |_, window, _| window.remove_window()).ok();
+        handle
+            .update(cx, |_, window, _| window.remove_window())
+            .ok();
     }
 }
 
@@ -92,7 +105,13 @@ enum Tab {
 }
 
 impl Tab {
-    const ALL: [Self; 5] = [Self::Console, Self::Gateway, Self::Api, Self::State, Self::Performance];
+    const ALL: [Self; 5] = [
+        Self::Console,
+        Self::Gateway,
+        Self::Api,
+        Self::State,
+        Self::Performance,
+    ];
 
     fn title(self) -> &'static str {
         match self {
@@ -130,7 +149,9 @@ impl DevTools {
         // times a second instead of redrawing for every gateway event.
         let poll = cx.spawn_in(window, async move |this, cx| {
             loop {
-                cx.background_executor().timer(Duration::from_millis(200)).await;
+                cx.background_executor()
+                    .timer(Duration::from_millis(200))
+                    .await;
                 if this.update(cx, |this, cx| this.poll(cx)).is_err() {
                     break;
                 }
@@ -189,12 +210,17 @@ impl Render for DevTools {
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(if selected { c.text } else { c.text_muted })
                 .border_b_2()
-                .border_color(if selected { c.accent } else { transparent_black() })
+                .border_color(if selected {
+                    c.accent
+                } else {
+                    transparent_black()
+                })
                 .hover(move |style| style.text_color(c.text))
                 .on_click(cx.listener(move |this, _, window, cx| {
                     this.tab = tab;
                     if tab == Tab::Console {
-                        this.console.update(cx, |console, cx| console.focus(window, cx));
+                        this.console
+                            .update(cx, |console, cx| console.focus(window, cx));
                     }
                     cx.notify();
                 }))
@@ -271,7 +297,11 @@ fn first_lines(text: &str, max: usize) -> String {
     out
 }
 
-fn small_button(id: impl Into<ElementId>, label: impl Into<SharedString>, cx: &App) -> Stateful<Div> {
+fn small_button(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    cx: &App,
+) -> Stateful<Div> {
     let c = cx.colors();
     div()
         .id(id)
@@ -297,7 +327,9 @@ fn sync_list(list: &ListState, old: &[u64], new: &[u64]) {
         None => None,
     };
     match dropped {
-        Some(dropped) if old.len() - dropped <= new.len() && old[dropped..] == new[..old.len() - dropped] => {
+        Some(dropped)
+            if old.len() - dropped <= new.len() && old[dropped..] == new[..old.len() - dropped] =>
+        {
             if dropped > 0 {
                 list.splice(0..dropped, 0);
             }
@@ -318,7 +350,10 @@ mod tests {
     #[test]
     fn cuts_long_text_to_lines() {
         assert_eq!(first_lines("a\nb\nc", 5), "a\nb\nc");
-        assert_eq!(first_lines("a\nb\nc", 2), "a\nb\n… 1 more lines. Copy it to see them all.");
+        assert_eq!(
+            first_lines("a\nb\nc", 2),
+            "a\nb\n… 1 more lines. Copy it to see them all."
+        );
     }
 
     #[test]

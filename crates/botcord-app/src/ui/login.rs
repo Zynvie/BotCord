@@ -11,7 +11,6 @@ use crate::{
     theme::ActiveColors,
 };
 
-
 /// Asks for a bot token. Shown whenever no bot is logged in.
 pub struct LoginView {
     session: Entity<SessionModel>,
@@ -34,7 +33,11 @@ impl LoginView {
             }),
             cx.observe(&session, |_, _, cx| cx.notify()),
         ];
-        Self { session, token, _subscriptions: subscriptions }
+        Self {
+            session,
+            token,
+            _subscriptions: subscriptions,
+        }
     }
 
     /// True until the person has typed or pasted anything.
@@ -44,7 +47,8 @@ impl LoginView {
 
     fn submit(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
         let token = self.token.read(cx).value();
-        self.session.update(cx, |session, cx| session.log_in(&token, cx));
+        self.session
+            .update(cx, |session, cx| session.log_in(&token, cx));
     }
 }
 
@@ -143,6 +147,10 @@ impl RenderOnce for ConnectingScreen {
             .justify_center()
             .gap_4()
             .child(svg().path(LOGO).w(px(72.)).h(px(55.)).text_color(c.text))
-            .child(div().text_color(c.text_muted).child("Connecting to Discord…"))
+            .child(
+                div()
+                    .text_color(c.text_muted)
+                    .child("Connecting to Discord…"),
+            )
     }
 }

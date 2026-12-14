@@ -67,7 +67,11 @@ impl Tooltip {
                 .flex()
                 .items_center()
                 .gap_2()
-                .child(Icon::new(icon).size(px(16.)).text_color(cx.colors().text_muted))
+                .child(
+                    Icon::new(icon)
+                        .size(px(16.))
+                        .text_color(cx.colors().text_muted),
+                )
                 .child(text.clone())
         })
     }
@@ -92,7 +96,11 @@ impl Tooltip {
 
 pub trait TooltipExt: IntoElement + Sized {
     fn with_tooltip(self, id: impl Into<ElementId>, tooltip: Tooltip) -> WithTooltip {
-        WithTooltip { id: id.into(), element: self.into_any_element(), tooltip }
+        WithTooltip {
+            id: id.into(),
+            element: self.into_any_element(),
+            tooltip,
+        }
     }
 }
 
@@ -120,7 +128,12 @@ struct State {
 impl RenderOnce for WithTooltip {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let state = window.use_keyed_state(self.id.clone(), cx, |_, _| State::default());
-        let Tooltip { content, side, delay, gap } = self.tooltip;
+        let Tooltip {
+            content,
+            side,
+            delay,
+            gap,
+        } = self.tooltip;
         let (open, opened, bounds, tooltip_size) = {
             let state = state.read(cx);
             (state.open, state.opened, state.bounds, state.size)
@@ -148,7 +161,12 @@ impl RenderOnce for WithTooltip {
                 move |hovered, _, cx| set_hovered(&state, *hovered, delay, cx)
             })
             .when(open, |this| {
-                let side = fitting_side(side, bounds, tooltip_size + Size::new(gap, gap), window.viewport_size());
+                let side = fitting_side(
+                    side,
+                    bounds,
+                    tooltip_size + Size::new(gap, gap),
+                    window.viewport_size(),
+                );
                 let c = cx.colors();
                 let card = div()
                     .max_w(px(320.))
@@ -166,7 +184,12 @@ impl RenderOnce for WithTooltip {
                     Side::Left => (ARROW_RIGHT, size(px(6.), px(12.))),
                     Side::Right => (ARROW_LEFT, size(px(6.), px(12.))),
                 };
-                let arrow = svg().path(arrow).flex_none().w(arrow_size.width).h(arrow_size.height).text_color(c.tooltip);
+                let arrow = svg()
+                    .path(arrow)
+                    .flex_none()
+                    .w(arrow_size.width)
+                    .h(arrow_size.height)
+                    .text_color(c.tooltip);
                 let measure = {
                     let state = state.clone();
                     canvas(
@@ -209,15 +232,26 @@ impl RenderOnce for WithTooltip {
                     Side::Right => (Anchor::RightCenter, Anchor::LeftCenter, point(gap, px(0.))),
                 };
                 this.child(
-                    deferred(anchored().attach(bounds, corner).anchor(anchor).offset(offset).child(tooltip))
-                        .with_priority(10),
+                    deferred(
+                        anchored()
+                            .attach(bounds, corner)
+                            .anchor(anchor)
+                            .offset(offset)
+                            .child(tooltip),
+                    )
+                    .with_priority(10),
                 )
             })
     }
 }
 
 /// `side`, or the opposite side when the tooltip only fits there.
-fn fitting_side(side: Side, target: Bounds<Pixels>, needed: Size<Pixels>, window: Size<Pixels>) -> Side {
+fn fitting_side(
+    side: Side,
+    target: Bounds<Pixels>,
+    needed: Size<Pixels>,
+    window: Size<Pixels>,
+) -> Side {
     let room = |side: Side| match side {
         Side::Top => target.top() - needed.height,
         Side::Bottom => window.height - target.bottom() - needed.height,
@@ -230,7 +264,11 @@ fn fitting_side(side: Side, target: Bounds<Pixels>, needed: Size<Pixels>, window
         Side::Left => Side::Right,
         Side::Right => Side::Left,
     };
-    if room(side) < px(0.) && room(opposite) >= px(0.) { opposite } else { side }
+    if room(side) < px(0.) && room(opposite) >= px(0.) {
+        opposite
+    } else {
+        side
+    }
 }
 
 fn set_hovered(state: &Entity<State>, hovered: bool, delay: Duration, cx: &mut App) {
@@ -277,11 +315,26 @@ mod tests {
         let tooltip = size(px(200.), px(40.));
         let at = |x: f32, y: f32| Bounds::new(point(px(x), px(y)), size(px(48.), px(48.)));
 
-        assert_eq!(fitting_side(Side::Right, at(10., 300.), tooltip, window), Side::Right);
-        assert_eq!(fitting_side(Side::Right, at(900., 300.), tooltip, window), Side::Left);
-        assert_eq!(fitting_side(Side::Top, at(500., 10.), tooltip, window), Side::Bottom);
-        assert_eq!(fitting_side(Side::Bottom, at(500., 790.), tooltip, window), Side::Top);
+        assert_eq!(
+            fitting_side(Side::Right, at(10., 300.), tooltip, window),
+            Side::Right
+        );
+        assert_eq!(
+            fitting_side(Side::Right, at(900., 300.), tooltip, window),
+            Side::Left
+        );
+        assert_eq!(
+            fitting_side(Side::Top, at(500., 10.), tooltip, window),
+            Side::Bottom
+        );
+        assert_eq!(
+            fitting_side(Side::Bottom, at(500., 790.), tooltip, window),
+            Side::Top
+        );
         // Too wide for either side: stay where it was asked for.
-        assert_eq!(fitting_side(Side::Left, at(500., 300.), size(px(900.), px(40.)), window), Side::Left);
+        assert_eq!(
+            fitting_side(Side::Left, at(500., 300.), size(px(900.), px(40.)), window),
+            Side::Left
+        );
     }
 }

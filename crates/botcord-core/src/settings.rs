@@ -65,7 +65,11 @@ mod tests {
         let path = dir.join("settings.toml");
         assert_eq!(Settings::load_from(&path).unwrap(), Settings::default());
 
-        Settings { developer_mode: true }.save_to(&path).unwrap();
+        Settings {
+            developer_mode: true,
+        }
+        .save_to(&path)
+        .unwrap();
         assert!(Settings::load_from(&path).unwrap().developer_mode);
 
         fs::write(&path, "future_setting = 3\n").unwrap();

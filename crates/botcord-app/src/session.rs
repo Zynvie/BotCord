@@ -9,7 +9,10 @@ use std::{
 use botcord_core::{
     accounts::{self, Accounts, SavedAccount},
     guilds,
-    session::{self, Api, BotUser, Cache, EventReceiver, LoginError, PrivilegedIntents, Session, SessionEvent},
+    session::{
+        self, Api, BotUser, Cache, EventReceiver, LoginError, PrivilegedIntents, Session,
+        SessionEvent,
+    },
 };
 use gpui_kit::*;
 
@@ -149,7 +152,11 @@ impl SessionModel {
                 }
             };
 
-            let saved = SavedAccount { id: user.id, name: user.name.clone(), avatar: user.avatar.clone() };
+            let saved = SavedAccount {
+                id: user.id,
+                name: user.name.clone(),
+                avatar: user.avatar.clone(),
+            };
             let save_token = token.clone();
             let stored = session::runtime()
                 .spawn_blocking(move || -> Result<(), accounts::AccountsError> {
@@ -161,8 +168,12 @@ impl SessionModel {
                 .await;
             match stored {
                 Ok(Ok(())) => {}
-                Ok(Err(error)) => tracing::warn!(%error, "logged in, but could not remember the account"),
-                Err(error) => tracing::warn!(%error, "logged in, but could not remember the account"),
+                Ok(Err(error)) => {
+                    tracing::warn!(%error, "logged in, but could not remember the account")
+                }
+                Err(error) => {
+                    tracing::warn!(%error, "logged in, but could not remember the account")
+                }
             }
 
             this.update(cx, |this, cx| this.connect(token, cx)).ok();
@@ -239,7 +250,8 @@ impl SessionModel {
 
     fn start(&mut self, session: Session, mut events: EventReceiver, cx: &mut Context<Self>) {
         let api = session.api().clone();
-        self.messages.update(cx, |messages, _| messages.reset(Some(api)));
+        self.messages
+            .update(cx, |messages, _| messages.reset(Some(api)));
         self.session = Some(session);
         self.guild_order.clear();
         self.status = Status::Connecting;
@@ -322,7 +334,8 @@ impl SessionModel {
             | Event::MessageDelete(_)
             | Event::MessageDeleteBulk(_) => {
                 // Only the chat shows messages, and it listens to the store.
-                self.messages.update(cx, |messages, cx| messages.handle(&event, cx));
+                self.messages
+                    .update(cx, |messages, cx| messages.handle(&event, cx));
                 return;
             }
             // Only the member list shows these, and it listens for
@@ -339,7 +352,9 @@ impl SessionModel {
 
     fn fail(&mut self, error: LoginError, cx: &mut Context<Self>) {
         self.stop(cx);
-        self.status = Status::LoggedOut { error: Some(error.to_string().into()) };
+        self.status = Status::LoggedOut {
+            error: Some(error.to_string().into()),
+        };
         cx.notify();
     }
 }
@@ -357,7 +372,9 @@ fn members_changed(event: &Event, intents: PrivilegedIntents) -> Option<Id<Guild
         Event::RoleUpdate(role) => Some(role.guild_id),
         Event::RoleDelete(role) => Some(role.guild_id),
         // Without Server Members, the list is everyone who has talked.
-        Event::MessageCreate(message) if !intents.members && message.member.is_some() => message.guild_id,
+        Event::MessageCreate(message) if !intents.members && message.member.is_some() => {
+            message.guild_id
+        }
         _ => None,
     }
 }

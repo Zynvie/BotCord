@@ -1,15 +1,31 @@
-//! Text with inline links.
+//! Text with inline links and clickable mentions.
 //!
 //! GPUI's own `InteractiveText` maps the mouse to a character without taking
 //! centred or right-aligned text into account, so its links react in the
 //! wrong place there. [`RichText`] does that mapping itself.
 
-use std::ops::Range;
+use std::{ops::Range, rc::Rc};
 
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::theme::ActiveColors;
+
+/// What clicking a piece of text does.
+pub type Action = Rc<dyn Fn(&ClickEvent, &mut Window, &mut App)>;
+
+enum Target {
+    Url(SharedString),
+    Action(Action),
+}
+
+/// A piece that reacts to the mouse.
+struct Clickable {
+    range: Range<usize>,
+    target: Target,
+    /// `None` for a link: link colour, underlined while hovered.
+    styles: Option<(HighlightStyle, HighlightStyle)>,
+}
 
 /// A paragraph built from plain pieces and links, e.g.
 /// `RichText::new("hint").text("See the ").link("docs", URL).text(".")`.
@@ -17,14 +33,39 @@ use crate::theme::ActiveColors;
 pub struct RichText {
     id: ElementId,
     text: String,
-    links: Vec<(Range<usize>, SharedString)>,
+    links: Vec<Clickable>,
     spans: Vec<(Range<usize>, HighlightStyle)>,
     align: TextAlign,
 }
 
 impl RichText {
     pub fn new(id: impl Into<ElementId>) -> Self {
-        Self { id: id.into(), text: String::new(), links: Vec::new(), spans: Vec::new(), align: TextAlign::Left }
+        Self {
+            id: id.into(),
+            text: String::new(),
+            links: Vec::new(),
+            spans: Vec::new(),
+            align: TextAlign::Left,
+        }
+    }
+
+    /// Text in `style`, or `hover` while the mouse is over it, that runs
+    /// `action` when clicked. Mentions are made of these.
+    pub fn action(
+        mut self,
+        text: &str,
+        style: HighlightStyle,
+        hover: HighlightStyle,
+        action: Action,
+    ) -> Self {
+        let start = self.text.len();
+        self.text.push_str(text);
+        self.links.push(Clickable {
+            range: start..self.text.len(),
+            target: Target::Action(action),
+            styles: Some((style, hover)),
+        });
+        self
     }
 
     pub fn text(mut self, text: &str) -> Self {
@@ -35,7 +76,11 @@ impl RichText {
     pub fn link(mut self, text: &str, url: impl Into<SharedString>) -> Self {
         let start = self.text.len();
         self.text.push_str(text);
-        self.links.push((start..self.text.len(), url.into()));
+        self.links.push(Clickable {
+            range: start..self.text.len(),
+            target: Target::Url(url.into()),
+            styles: None,
+        });
         self
     }
 
@@ -66,11 +111,18 @@ impl RenderOnce for RichText {
         };
 
         let mut highlights = self.spans;
-        for (ix, (range, _)) in self.links.iter().enumerate() {
+        for (ix, Clickable { range, styles, .. }) in self.links.iter().enumerate() {
             let hovered = hovered_link == Some(ix);
+            if let Some((style, hover)) = styles {
+                highlights.push((range.clone(), if hovered { *hover } else { *style }));
+                continue;
+            }
             let style = HighlightStyle {
                 color: Some(link_color),
-                underline: hovered.then(|| UnderlineStyle { thickness: px(1.), ..Default::default() }),
+                underline: hovered.then(|| UnderlineStyle {
+                    thickness: px(1.),
+                    ..Default::default()
+                }),
                 ..Default::default()
             };
             // GPUI draws an underline that carries on past a line wrap from the
@@ -88,7 +140,10 @@ impl RenderOnce for RichText {
             };
             let mut start = range.start;
             let mut n = 0;
-            for &wrap in wraps.iter().filter(|&&wrap| hovered && range.start < wrap && wrap < range.end) {
+            for &wrap in wraps
+                .iter()
+                .filter(|&&wrap| hovered && range.start < wrap && wrap < range.end)
+            {
                 highlights.push((start..wrap, piece(n)));
                 start = wrap;
                 n += 1;
@@ -102,8 +157,9 @@ impl RenderOnce for RichText {
         state.update(cx, |state, _| state.layout = Some(layout.clone()));
         let hovered = state;
         let align = self.align;
-        let ranges: Vec<_> = self.links.iter().map(|(range, _)| range.clone()).collect();
-        let urls: Vec<_> = self.links.into_iter().map(|(_, url)| url).collect();
+        let ranges: Vec<_> = self.links.iter().map(|link| link.range.clone()).collect();
+        let targets: Rc<Vec<Target>> =
+            Rc::new(self.links.into_iter().map(|link| link.target).collect());
 
         div()
             .id(self.id)
@@ -129,9 +185,11 @@ impl RenderOnce for RichText {
                     }
                 }
             })
-            .on_click(move |_, _, cx| {
-                if let Some(url) = hovered.read(cx).hovered.and_then(|ix| urls.get(ix)) {
-                    cx.open_url(url);
+            .on_click(move |event, window, cx| {
+                match hovered.read(cx).hovered.and_then(|ix| targets.get(ix)) {
+                    Some(Target::Url(url)) => cx.open_url(url),
+                    Some(Target::Action(action)) => action(event, window, cx),
+                    None => {}
                 }
             })
             .child(text)
@@ -171,7 +229,11 @@ fn wrap_indices(layout: &TextLayout) -> Vec<usize> {
 
 /// The byte index of the character under `position`, if any, for text laid
 /// out with the given alignment.
-fn index_for_position(layout: &TextLayout, position: Point<Pixels>, align: TextAlign) -> Option<usize> {
+fn index_for_position(
+    layout: &TextLayout,
+    position: Point<Pixels>,
+    align: TextAlign,
+) -> Option<usize> {
     let bounds = layout.bounds();
     let line_height = layout.line_height();
     if position.y < bounds.top() {
@@ -191,9 +253,15 @@ fn index_for_position(layout: &TextLayout, position: Point<Pixels>, align: TextA
 
         let row = (((position.y - line_top) / line_height) as usize).min(rows - 1);
         let glyph_x = |boundary: &WrapBoundary| {
-            line.unwrapped_layout.runs[boundary.run_ix].glyphs[boundary.glyph_ix].position.x
+            line.unwrapped_layout.runs[boundary.run_ix].glyphs[boundary.glyph_ix]
+                .position
+                .x
         };
-        let row_start = if row == 0 { px(0.) } else { glyph_x(&line.wrap_boundaries[row - 1]) };
+        let row_start = if row == 0 {
+            px(0.)
+        } else {
+            glyph_x(&line.wrap_boundaries[row - 1])
+        };
         let row_end = line
             .wrap_boundaries
             .get(row)
@@ -205,7 +273,9 @@ fn index_for_position(layout: &TextLayout, position: Point<Pixels>, align: TextA
             TextAlign::Center => (bounds.size.width - row_width) / 2.,
             TextAlign::Right => bounds.size.width - row_width,
         };
-        return layout.index_for_position(point(position.x - shift, position.y)).ok();
+        return layout
+            .index_for_position(point(position.x - shift, position.y))
+            .ok();
     }
     None
 }

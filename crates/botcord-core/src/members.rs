@@ -6,12 +6,12 @@ use std::cmp::Reverse;
 use twilight_model::{
     gateway::presence::{Activity, ActivityType, Status},
     guild::{Member, Permissions},
-    user::User,
-    util::ImageHash,
     id::{
         Id,
         marker::{ChannelMarker, GuildMarker, RoleMarker, UserMarker},
     },
+    user::User,
+    util::ImageHash,
 };
 
 use crate::{
@@ -58,7 +58,10 @@ pub struct MemberEntry {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MemberRow {
     /// A role, "Online", "Offline" or "Members", with how many are under it.
-    Section { name: String, count: usize },
+    Section {
+        name: String,
+        count: usize,
+    },
     Member(MemberEntry),
 }
 
@@ -87,7 +90,10 @@ pub fn member_list(
     channel: Option<Id<ChannelMarker>>,
     presences: bool,
 ) -> Vec<MemberRow> {
-    let Some(user_ids) = cache.guild_members(guild).map(|ids| ids.iter().copied().collect::<Vec<_>>()) else {
+    let Some(user_ids) = cache
+        .guild_members(guild)
+        .map(|ids| ids.iter().copied().collect::<Vec<_>>())
+    else {
         return Vec::new();
     };
     let roles = cache
@@ -115,7 +121,9 @@ pub fn member_list(
             channel.is_none_or(|channel| {
                 permissions
                     .in_channel(*id, channel)
-                    .map_or(true, |permissions| permissions.contains(Permissions::VIEW_CHANNEL))
+                    .map_or(true, |permissions| {
+                        permissions.contains(Permissions::VIEW_CHANNEL)
+                    })
             })
         })
         .filter_map(|id| {
@@ -133,10 +141,19 @@ pub fn member_list(
             let presence = presences.then(|| {
                 cache
                     .presence(guild, id)
-                    .map_or(Presence::Offline, |presence| Presence::from_status(presence.status()))
+                    .map_or(Presence::Offline, |presence| {
+                        Presence::from_status(presence.status())
+                    })
             });
             Some(ListMember {
-                entry: MemberEntry { id, name, avatar_url, color: None, bot: user.bot, presence },
+                entry: MemberEntry {
+                    id,
+                    name,
+                    avatar_url,
+                    color: None,
+                    bot: user.bot,
+                    presence,
+                },
                 roles: member.roles().to_vec(),
             })
         })
@@ -158,16 +175,26 @@ pub fn group_members(members: Vec<ListMember>, roles: &[ListRole]) -> Vec<Member
 
     // One bucket per hoisted role, then the catch-all, then offline.
     let mut buckets: Vec<Vec<MemberEntry>> = vec![Vec::new(); hoisted.len() + 2];
-    for ListMember { mut entry, roles: member_roles } in members {
+    for ListMember {
+        mut entry,
+        roles: member_roles,
+    } in members
+    {
         let has = |role: &ListRole| member_roles.contains(&role.id);
-        entry.color = roles.iter().find(|role| role.color != 0 && has(role)).map(|role| role.color);
+        entry.color = roles
+            .iter()
+            .find(|role| role.color != 0 && has(role))
+            .map(|role| role.color);
         let bucket = if entry.presence == Some(Presence::Offline) {
             if !show_offline {
                 continue;
             }
             hoisted.len() + 1
         } else {
-            hoisted.iter().position(|role| has(role)).unwrap_or(hoisted.len())
+            hoisted
+                .iter()
+                .position(|role| has(role))
+                .unwrap_or(hoisted.len())
         };
         buckets[bucket].push(entry);
     }
@@ -183,7 +210,10 @@ pub fn group_members(members: Vec<ListMember>, roles: &[ListRole]) -> Vec<Member
             continue;
         }
         entries.sort_by_cached_key(|entry| (entry.name.to_lowercase(), entry.id));
-        rows.push(MemberRow::Section { name: name.to_owned(), count: entries.len() });
+        rows.push(MemberRow::Section {
+            name: name.to_owned(),
+            count: entries.len(),
+        });
         rows.extend(entries.into_iter().map(MemberRow::Member));
     }
     rows
@@ -258,15 +288,19 @@ pub fn profile(
             roles: member.roles().to_vec(),
             joined: member.joined_at().map(|joined| joined.as_micros()),
         }),
-        None => fetched.and_then(|fetched| fetched.member.as_ref()).map(|member| MemberInfo {
-            nick: member.nick.clone(),
-            avatar: member.avatar,
-            roles: member.roles.clone(),
-            joined: member.joined_at.map(|joined| joined.as_micros()),
-        }),
+        None => fetched
+            .and_then(|fetched| fetched.member.as_ref())
+            .map(|member| MemberInfo {
+                nick: member.nick.clone(),
+                avatar: member.avatar,
+                roles: member.roles.clone(),
+                joined: member.joined_at.map(|joined| joined.as_micros()),
+            }),
     };
     let cached_user = cache.user(user).map(|user| user.clone());
-    let account = cached_user.as_ref().or(fetched.map(|fetched| &fetched.user))?;
+    let account = cached_user
+        .as_ref()
+        .or(fetched.map(|fetched| &fetched.user))?;
     let summary = guilds::guild(cache, guild)?;
     let member_roles = member.as_ref().map_or(&[][..], |member| &member.roles[..]);
     let name = member
@@ -287,7 +321,10 @@ pub fn profile(
 
     let (presence, activity) = if presences {
         match cache.presence(guild, user) {
-            Some(presence) => (Some(Presence::from_status(presence.status())), activity_text(presence.activities())),
+            Some(presence) => (
+                Some(Presence::from_status(presence.status())),
+                activity_text(presence.activities()),
+            ),
             None => (Some(Presence::Offline), None),
         }
     } else {
@@ -296,7 +333,12 @@ pub fn profile(
 
     let mut all_roles: Vec<_> = cache
         .guild_roles(guild)
-        .map(|ids| ids.iter().filter_map(|id| cache.role(*id)).map(|role| role.resource().clone()).collect())
+        .map(|ids| {
+            ids.iter()
+                .filter_map(|id| cache.role(*id))
+                .map(|role| role.resource().clone())
+                .collect()
+        })
         .unwrap_or_default();
     all_roles.sort_by_key(|role| (Reverse(role.position), role.id));
     let chip = |role: &twilight_model::guild::Role| RoleChip {
@@ -304,9 +346,15 @@ pub fn profile(
         name: role.name.clone(),
         color: (role.colors.primary_color != 0).then_some(role.colors.primary_color),
     };
-    let roles = all_roles.iter().filter(|role| member_roles.contains(&role.id)).map(chip).collect();
+    let roles = all_roles
+        .iter()
+        .filter(|role| member_roles.contains(&role.id))
+        .map(chip)
+        .collect();
 
-    let owner = cache.guild(guild).is_some_and(|guild| guild.owner_id() == viewer);
+    let owner = cache
+        .guild(guild)
+        .is_some_and(|guild| guild.owner_id() == viewer);
     let can_manage = cache
         .permissions()
         .root(viewer, guild)
@@ -315,11 +363,18 @@ pub fn profile(
     let assignable = if can_manage && member.is_some() {
         // Bots can only hand out roles below their own highest one.
         let highest = cache.member(guild, viewer).map_or(0, |me| {
-            all_roles.iter().filter(|role| me.roles().contains(&role.id)).map(|role| role.position).max().unwrap_or(0)
+            all_roles
+                .iter()
+                .filter(|role| me.roles().contains(&role.id))
+                .map(|role| role.position)
+                .max()
+                .unwrap_or(0)
         });
         all_roles
             .iter()
-            .filter(|role| role.id.cast() != guild && !role.managed && !member_roles.contains(&role.id))
+            .filter(|role| {
+                role.id.cast() != guild && !role.managed && !member_roles.contains(&role.id)
+            })
             .filter(|role| owner || role.position < highest)
             .map(chip)
             .collect()
@@ -341,21 +396,36 @@ pub fn profile(
         joined: member.as_ref().and_then(|member| member.joined),
         guild: summary,
         // The gateway never sends these; only a fetched account has them.
-        banner_url: fetched.and_then(|fetched| fetched.user.banner).map(|hash| banner_url(user, hash, 600)),
+        banner_url: fetched
+            .and_then(|fetched| fetched.user.banner)
+            .map(|hash| banner_url(user, hash, 600)),
         accent_color: fetched.and_then(|fetched| fetched.user.accent_color),
     })
 }
 
 /// A custom status, else the first other activity, the way Discord words it.
 fn activity_text(activities: &[Activity]) -> Option<String> {
-    if let Some(custom) = activities.iter().find(|activity| activity.kind == ActivityType::Custom) {
-        let emoji = custom.emoji.as_ref().filter(|emoji| emoji.id.is_none()).map(|emoji| emoji.name.as_str());
-        let text = [emoji, custom.state.as_deref()].into_iter().flatten().collect::<Vec<_>>().join(" ");
+    if let Some(custom) = activities
+        .iter()
+        .find(|activity| activity.kind == ActivityType::Custom)
+    {
+        let emoji = custom
+            .emoji
+            .as_ref()
+            .filter(|emoji| emoji.id.is_none())
+            .map(|emoji| emoji.name.as_str());
+        let text = [emoji, custom.state.as_deref()]
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>()
+            .join(" ");
         if !text.is_empty() {
             return Some(text);
         }
     }
-    let activity = activities.iter().find(|activity| activity.kind != ActivityType::Custom)?;
+    let activity = activities
+        .iter()
+        .find(|activity| activity.kind != ActivityType::Custom)?;
     let verb = match activity.kind {
         ActivityType::Playing => "Playing",
         ActivityType::Streaming => "Streaming",
@@ -372,7 +442,13 @@ mod tests {
     use super::*;
 
     fn role(id: u64, name: &str, position: i64, color: u32, hoist: bool) -> ListRole {
-        ListRole { id: Id::new(id), name: name.into(), position, color, hoist }
+        ListRole {
+            id: Id::new(id),
+            name: name.into(),
+            position,
+            color,
+            hoist,
+        }
     }
 
     fn member(id: u64, name: &str, roles: &[u64], presence: Option<Presence>) -> ListMember {
@@ -437,7 +513,10 @@ mod tests {
             }))
             .unwrap()
         };
-        assert_eq!(activity_text(&[activity(ActivityType::Playing, "/help", None)]).as_deref(), Some("Playing /help"));
+        assert_eq!(
+            activity_text(&[activity(ActivityType::Playing, "/help", None)]).as_deref(),
+            Some("Playing /help")
+        );
         assert_eq!(
             activity_text(&[
                 activity(ActivityType::Listening, "Spotify", None),
@@ -452,7 +531,14 @@ mod tests {
     #[test]
     fn without_presences_everyone_is_listed_as_members() {
         let roles = [role(1, "Staff", 1, 0, true)];
-        let members = vec![member(10, "b", &[], None), member(11, "a", &[1], None), member(12, "c", &[], None)];
-        assert_eq!(layout(&group_members(members, &roles)), ["Staff 1", "  a None", "Members 2", "  b None", "  c None"]);
+        let members = vec![
+            member(10, "b", &[], None),
+            member(11, "a", &[1], None),
+            member(12, "c", &[], None),
+        ];
+        assert_eq!(
+            layout(&group_members(members, &roles)),
+            ["Staff 1", "  a None", "Members 2", "  b None", "  c None"]
+        );
     }
 }

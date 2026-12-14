@@ -49,25 +49,34 @@ pub struct ConsoleTab {
 
 impl ConsoleTab {
     pub fn new(session: Entity<SessionModel>, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let input = cx.new(|cx| InputState::new(window, cx).placeholder("Type a command, like GET /users/@me, or help"));
+        let input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("Type a command, like GET /users/@me, or help")
+        });
         let filter = cx.new(|cx| InputState::new(window, cx).placeholder("Filter"));
-        let subscriptions = vec![
-            cx.subscribe_in(&input, window, |this, _, event: &InputEvent, window, cx| match event {
-                InputEvent::PressEnter { .. } => this.submit(window, cx),
-                InputEvent::Change => {
-                    let text = this.input.read(cx).value();
-                    if this.confirming.as_deref().is_some_and(|confirming| confirming != text.trim()) {
-                        this.confirming = None;
+        let subscriptions =
+            vec![
+                cx.subscribe_in(&input, window, |this, _, event: &InputEvent, window, cx| {
+                    match event {
+                        InputEvent::PressEnter { .. } => this.submit(window, cx),
+                        InputEvent::Change => {
+                            let text = this.input.read(cx).value();
+                            if this
+                                .confirming
+                                .as_deref()
+                                .is_some_and(|confirming| confirming != text.trim())
+                            {
+                                this.confirming = None;
+                            }
+                        }
+                        _ => {}
                     }
-                }
-                _ => {}
-            }),
-            cx.subscribe(&filter, |this, _, event: &InputEvent, cx| {
-                if let InputEvent::Change = event {
-                    this.sync(cx);
-                }
-            }),
-        ];
+                }),
+                cx.subscribe(&filter, |this, _, event: &InputEvent, cx| {
+                    if let InputEvent::Change = event {
+                        this.sync(cx);
+                    }
+                }),
+            ];
         let list = ListState::new(0, ListAlignment::Bottom, px(400.));
         list.set_follow_mode(FollowMode::Tail);
         let mut this = Self {
@@ -83,7 +92,10 @@ impl ConsoleTab {
             _subscriptions: subscriptions,
         };
         if recorder().snapshot().console().is_empty() {
-            recorder().console(ConsoleKind::Hint, "Type help to see what you can do here.".into());
+            recorder().console(
+                ConsoleKind::Hint,
+                "Type help to see what you can do here.".into(),
+            );
         }
         this.sync(cx);
         this
@@ -148,7 +160,8 @@ impl ConsoleTab {
             "help" | "?" => recorder().console(ConsoleKind::Hint, HELP.into()),
             "clear" | "cls" => recorder().clear_console(),
             "cache" => {
-                let ids: Result<Vec<u64>, _> = rest.split_whitespace().map(str::parse::<u64>).collect();
+                let ids: Result<Vec<u64>, _> =
+                    rest.split_whitespace().map(str::parse::<u64>).collect();
                 let answer = match ids {
                     Ok(ids) if !ids.is_empty() => match self.session.read(cx).cache() {
                         Some(cache) => {
@@ -156,7 +169,11 @@ impl ConsoleTab {
                             if found.is_empty() {
                                 Err("The cache has nothing with those IDs.".to_owned())
                             } else {
-                                Ok(found.into_iter().map(|(title, json)| format!("{title}\n{json}")).collect::<Vec<_>>().join("\n\n"))
+                                Ok(found
+                                    .into_iter()
+                                    .map(|(title, json)| format!("{title}\n{json}"))
+                                    .collect::<Vec<_>>()
+                                    .join("\n\n"))
                             }
                         }
                         None => Err("Not logged in.".to_owned()),
@@ -179,22 +196,32 @@ impl ConsoleTab {
         if self.history.last() != Some(&line) {
             self.history.push(line);
         }
-        self.input.update(cx, |input, cx| input.set_value("", window, cx));
+        self.input
+            .update(cx, |input, cx| input.set_value("", window, cx));
     }
 
     fn request(&mut self, method: RawMethod, rest: &str, cx: &mut Context<Self>) {
         let (path, body) = match rest.split_once(char::is_whitespace) {
-            Some((path, body)) => (path.to_owned(), Some(body.trim().to_owned()).filter(|body| !body.is_empty())),
+            Some((path, body)) => (
+                path.to_owned(),
+                Some(body.trim().to_owned()).filter(|body| !body.is_empty()),
+            ),
             None => (rest.to_owned(), None),
         };
         if path.is_empty() {
-            recorder().console(ConsoleKind::Output { ok: false }, format!("Give a path, like: {} /users/@me", method.name()));
+            recorder().console(
+                ConsoleKind::Output { ok: false },
+                format!("Give a path, like: {} /users/@me", method.name()),
+            );
             return;
         }
         if let Some(body) = &body
             && let Err(error) = serde_json::from_str::<serde_json::Value>(body)
         {
-            recorder().console(ConsoleKind::Output { ok: false }, format!("The body isn't valid JSON: {error}"));
+            recorder().console(
+                ConsoleKind::Output { ok: false },
+                format!("The body isn't valid JSON: {error}"),
+            );
             return;
         }
         let Some(api) = self.session.read(cx).api() else {
@@ -209,15 +236,23 @@ impl ConsoleTab {
             match answer {
                 Ok(Ok(response)) => {
                     let ok = response.status < 400;
-                    let mut text = format!("{} {} · {elapsed} ms", response.status, reason(response.status));
+                    let mut text = format!(
+                        "{} {} · {elapsed} ms",
+                        response.status,
+                        reason(response.status)
+                    );
                     if !response.body.is_empty() {
                         text.push('\n');
                         text.push_str(&pretty_json(&response.body));
                     }
                     recorder().console(ConsoleKind::Output { ok }, text);
                 }
-                Ok(Err(error)) => recorder().console(ConsoleKind::Output { ok: false }, error.to_string()),
-                Err(error) => recorder().console(ConsoleKind::Output { ok: false }, error.to_string()),
+                Ok(Err(error)) => {
+                    recorder().console(ConsoleKind::Output { ok: false }, error.to_string())
+                }
+                Err(error) => {
+                    recorder().console(ConsoleKind::Output { ok: false }, error.to_string())
+                }
             }
         })
         .detach();
@@ -236,7 +271,8 @@ impl ConsoleTab {
         };
         self.history_at = at;
         let text = at.map(|at| self.history[at].clone()).unwrap_or_default();
-        self.input.update(cx, |input, cx| input.set_value(text, window, cx));
+        self.input
+            .update(cx, |input, cx| input.set_value(text, window, cx));
     }
 }
 
@@ -249,7 +285,9 @@ impl Render for ConsoleTab {
         let count = ids.len();
 
         let rows = list(self.list.clone(), move |ix, _window, cx| {
-            let Some(id) = ids.get(ix).copied() else { return div().into_any_element() };
+            let Some(id) = ids.get(ix).copied() else {
+                return div().into_any_element();
+            };
             let snapshot = recorder().snapshot();
             let entries = snapshot.console();
             let Ok(found) = entries.binary_search_by_key(&id, |entry| entry.id) else {
@@ -276,9 +314,22 @@ impl Render for ConsoleTab {
                     .border_b_1()
                     .border_color(c.border)
                     .font_family(crate::assets::UI_FONT)
-                    .child(div().w(px(260.)).child(Input::new(&self.filter).cleanable(true)))
-                    .child(div().flex_1().text_size(px(12.)).text_color(c.text_muted).child(format!("{count} lines")))
-                    .child(small_button("console-clear", "Clear", cx).on_click(|_, _, _| recorder().clear_console())),
+                    .child(
+                        div()
+                            .w(px(260.))
+                            .child(Input::new(&self.filter).cleanable(true)),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .text_size(px(12.))
+                            .text_color(c.text_muted)
+                            .child(format!("{count} lines")),
+                    )
+                    .child(
+                        small_button("console-clear", "Clear", cx)
+                            .on_click(|_, _, _| recorder().clear_console()),
+                    ),
             )
             .child(div().flex_1().min_h_0().py(px(4.)).child(rows))
             .child(
@@ -292,27 +343,42 @@ impl Render for ConsoleTab {
                     .py(px(8.))
                     .border_t_1()
                     .border_color(c.border)
-                    .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| match event.keystroke.key.as_str() {
-                        "up" => {
-                            this.browse_history(true, window, cx);
-                            cx.stop_propagation();
+                    .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                        match event.keystroke.key.as_str() {
+                            "up" => {
+                                this.browse_history(true, window, cx);
+                                cx.stop_propagation();
+                            }
+                            "down" => {
+                                this.browse_history(false, window, cx);
+                                cx.stop_propagation();
+                            }
+                            _ => {}
                         }
-                        "down" => {
-                            this.browse_history(false, window, cx);
-                            cx.stop_propagation();
-                        }
-                        _ => {}
                     }))
-                    .child(Icon::new(IconName::ChevronRight).size(px(16.)).text_color(c.accent))
-                    .child(div().flex_1().child(Input::new(&self.input).appearance(false))),
+                    .child(
+                        Icon::new(IconName::ChevronRight)
+                            .size(px(16.))
+                            .text_color(c.accent),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .child(Input::new(&self.input).appearance(false)),
+                    ),
             )
     }
 }
 
-fn render_entry(entry: &botcord_core::devtools::ConsoleEntry, tz: &TimeZone, cx: &App) -> impl IntoElement {
+fn render_entry(
+    entry: &botcord_core::devtools::ConsoleEntry,
+    tz: &TimeZone,
+    cx: &App,
+) -> impl IntoElement {
     let c = cx.colors();
     let warn: Hsla = rgb(0xe6a23c).into();
-    let (badge, color, text_color): (Option<(&str, Hsla)>, Option<String>, Hsla) = match &entry.kind {
+    let (badge, color, text_color): (Option<(&str, Hsla)>, Option<String>, Hsla) = match &entry.kind
+    {
         ConsoleKind::Log { level, target } => {
             let level_color = match level {
                 Level::Error => c.danger,
@@ -325,7 +391,11 @@ fn render_entry(entry: &botcord_core::devtools::ConsoleEntry, tz: &TimeZone, cx:
                 Level::Warn => warn,
                 _ => c.text,
             };
-            (Some((level.name(), level_color)), Some(target.clone()), text)
+            (
+                Some((level.name(), level_color)),
+                Some(target.clone()),
+                text,
+            )
         }
         ConsoleKind::Input => (None, None, c.text),
         ConsoleKind::Output { ok: true } => (None, None, c.text),
@@ -333,13 +403,21 @@ fn render_entry(entry: &botcord_core::devtools::ConsoleEntry, tz: &TimeZone, cx:
         ConsoleKind::Hint => (None, None, c.text_muted),
     };
     let background = match &entry.kind {
-        ConsoleKind::Log { level: Level::Error, .. } => Some(hsla(356. / 360., 0.8, 0.6, 0.08)),
-        ConsoleKind::Log { level: Level::Warn, .. } => Some(hsla(38. / 360., 0.8, 0.55, 0.07)),
+        ConsoleKind::Log {
+            level: Level::Error,
+            ..
+        } => Some(hsla(356. / 360., 0.8, 0.6, 0.08)),
+        ConsoleKind::Log {
+            level: Level::Warn, ..
+        } => Some(hsla(38. / 360., 0.8, 0.55, 0.07)),
         _ => None,
     };
     let full = entry.text.clone();
     let shown = first_lines(&entry.text, MAX_LINES);
-    let copyable = matches!(entry.kind, ConsoleKind::Output { .. } | ConsoleKind::Log { .. });
+    let copyable = matches!(
+        entry.kind,
+        ConsoleKind::Output { .. } | ConsoleKind::Log { .. }
+    );
 
     div()
         .id(SharedString::from(format!("console-{}", entry.id)))
@@ -353,14 +431,32 @@ fn render_entry(entry: &botcord_core::devtools::ConsoleEntry, tz: &TimeZone, cx:
         .line_height(px(18.))
         .when_some(background, |this, background| this.bg(background))
         .hover(move |style| style.bg(c.message_hover))
-        .child(div().flex_none().text_color(c.text_muted).child(clock(entry.at, tz)))
+        .child(
+            div()
+                .flex_none()
+                .text_color(c.text_muted)
+                .child(clock(entry.at, tz)),
+        )
         .child(match &entry.kind {
             ConsoleKind::Input => div().flex_none().w(px(44.)).text_color(c.accent).child("›"),
-            ConsoleKind::Output { .. } => div().flex_none().w(px(44.)).text_color(c.text_muted).child("‹"),
-            ConsoleKind::Hint => div().flex_none().w(px(44.)).text_color(c.text_muted).child("·"),
+            ConsoleKind::Output { .. } => div()
+                .flex_none()
+                .w(px(44.))
+                .text_color(c.text_muted)
+                .child("‹"),
+            ConsoleKind::Hint => div()
+                .flex_none()
+                .w(px(44.))
+                .text_color(c.text_muted)
+                .child("·"),
             ConsoleKind::Log { .. } => {
                 let (name, color) = badge.unwrap_or(("", c.text_muted));
-                div().flex_none().w(px(44.)).text_color(color).font_weight(FontWeight::BOLD).child(name)
+                div()
+                    .flex_none()
+                    .w(px(44.))
+                    .text_color(color)
+                    .font_weight(FontWeight::BOLD)
+                    .child(name)
             }
         })
         .child(
@@ -370,7 +466,9 @@ fn render_entry(entry: &botcord_core::devtools::ConsoleEntry, tz: &TimeZone, cx:
                 .flex()
                 .flex_col()
                 .text_color(text_color)
-                .when_some(color, |this, target| this.child(div().text_color(c.text_muted).child(target)))
+                .when_some(color, |this, target| {
+                    this.child(div().text_color(c.text_muted).child(target))
+                })
                 .child(div().whitespace_normal().child(shown)),
         )
         .when(copyable, |this| {
@@ -386,8 +484,14 @@ fn render_entry(entry: &botcord_core::devtools::ConsoleEntry, tz: &TimeZone, cx:
                     .rounded(px(4.))
                     .bg(c.card)
                     .cursor_pointer()
-                    .on_click(move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(full.clone())))
-                    .child(Icon::new(IconName::Copy).size(px(14.)).text_color(c.text_muted)),
+                    .on_click(move |_, _, cx| {
+                        cx.write_to_clipboard(ClipboardItem::new_string(full.clone()))
+                    })
+                    .child(
+                        Icon::new(IconName::Copy)
+                            .size(px(14.))
+                            .text_color(c.text_muted),
+                    ),
             )
         })
 }

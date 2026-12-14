@@ -22,7 +22,12 @@ pub struct Avatar {
 
 impl Avatar {
     pub fn new(url: impl Into<SharedString>, name: impl Into<SharedString>, seed: u64) -> Self {
-        Self { url: url.into(), name: name.into(), seed, size: px(40.) }
+        Self {
+            url: url.into(),
+            name: name.into(),
+            seed,
+            size: px(40.),
+        }
     }
 
     pub fn size(mut self, size: Pixels) -> Self {
@@ -34,7 +39,13 @@ impl Avatar {
 impl RenderOnce for Avatar {
     fn render(self, _window: &mut Window, _cx: &mut App) -> impl IntoElement {
         let size = self.size;
-        let initial: SharedString = self.name.chars().next().map(|c| c.to_uppercase().collect::<String>()).unwrap_or_default().into();
+        let initial: SharedString = self
+            .name
+            .chars()
+            .next()
+            .map(|c| c.to_uppercase().collect::<String>())
+            .unwrap_or_default()
+            .into();
         let color = fallback_color(self.seed);
         let fallback = move || {
             div()

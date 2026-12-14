@@ -10,7 +10,9 @@ pub struct TitleBar {
 
 impl TitleBar {
     pub fn new(title: impl Into<SharedString>) -> Self {
-        Self { title: title.into() }
+        Self {
+            title: title.into(),
+        }
     }
 }
 

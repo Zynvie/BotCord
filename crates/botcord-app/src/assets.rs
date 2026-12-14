@@ -31,8 +31,12 @@ pub struct Assets;
 impl AssetSource for Assets {
     fn load(&self, path: &str) -> Result<Option<Cow<'static, [u8]>>> {
         match path {
-            APP_ICON => Ok(Some(Cow::Borrowed(include_bytes!("../../../assets/icon-256.png")))),
-            LOGO => Ok(Some(Cow::Borrowed(include_bytes!("../../../assets/discord.svg")))),
+            APP_ICON => Ok(Some(Cow::Borrowed(include_bytes!(
+                "../../../assets/icon-256.png"
+            )))),
+            LOGO => Ok(Some(Cow::Borrowed(include_bytes!(
+                "../../../assets/discord.svg"
+            )))),
             ARROW_UP => Ok(Some(arrow("0 0 12 6", "M0 6H12L6 0Z"))),
             ARROW_DOWN => Ok(Some(arrow("0 0 12 6", "M0 0H12L6 6Z"))),
             ARROW_LEFT => Ok(Some(arrow("0 0 6 12", "M6 0V12L0 6Z"))),
@@ -47,7 +51,9 @@ impl AssetSource for Assets {
 }
 
 fn arrow(view_box: &str, path: &str) -> Cow<'static, [u8]> {
-    let svg = format!(r#"<svg viewBox="{view_box}" xmlns="http://www.w3.org/2000/svg"><path d="{path}"/></svg>"#);
+    let svg = format!(
+        r#"<svg viewBox="{view_box}" xmlns="http://www.w3.org/2000/svg"><path d="{path}"/></svg>"#
+    );
     Cow::Owned(svg.into_bytes())
 }
 

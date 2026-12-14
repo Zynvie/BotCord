@@ -43,11 +43,16 @@ impl Level {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ConsoleKind {
-    Log { level: Level, target: String },
+    Log {
+        level: Level,
+        target: String,
+    },
     /// A command typed into the console.
     Input,
     /// What a command answered.
-    Output { ok: bool },
+    Output {
+        ok: bool,
+    },
     /// Help, or a question like "press Enter again".
     Hint,
 }
@@ -219,7 +224,10 @@ impl Recorder {
         if self.enabled.swap(enabled, Ordering::Relaxed) != enabled && !enabled {
             let mut buffers = self.lock();
             let secrets = std::mem::take(&mut buffers.secrets);
-            *buffers = Buffers { secrets, ..Buffers::default() };
+            *buffers = Buffers {
+                secrets,
+                ..Buffers::default()
+            };
             self.changed();
         }
     }
@@ -259,7 +267,13 @@ impl Recorder {
     }
 
     pub fn log(&self, level: Level, target: &str, message: String) {
-        self.console(ConsoleKind::Log { level, target: target.to_owned() }, message);
+        self.console(
+            ConsoleKind::Log {
+                level,
+                target: target.to_owned(),
+            },
+            message,
+        );
     }
 
     pub fn console(&self, kind: ConsoleKind, text: String) {
@@ -268,7 +282,12 @@ impl Recorder {
         }
         let mut buffers = self.lock();
         let text = scrub(&buffers.secrets, text);
-        let entry = ConsoleEntry { id: self.id(), at: Timestamp::now(), kind, text };
+        let entry = ConsoleEntry {
+            id: self.id(),
+            at: Timestamp::now(),
+            kind,
+            text,
+        };
         push(&mut buffers.console, entry, MAX_LOGS);
         drop(buffers);
         self.changed();
@@ -318,7 +337,13 @@ impl Recorder {
 
     /// Records a request starting; finish it with [`Recorder::api_finished`].
     /// `None` while turned off.
-    pub fn api_started(&self, source: ApiSource, method: &str, path: &str, body: Option<&str>) -> Option<u64> {
+    pub fn api_started(
+        &self,
+        source: ApiSource,
+        method: &str,
+        path: &str,
+        body: Option<&str>,
+    ) -> Option<u64> {
         if !self.is_enabled() {
             return None;
         }
@@ -369,7 +394,13 @@ impl Recorder {
         self.changed();
     }
 
-    fn gateway_entry(&self, secrets: &[String], direction: Direction, header: Header, json: &str) -> GatewayEntry {
+    fn gateway_entry(
+        &self,
+        secrets: &[String],
+        direction: Direction,
+        header: Header,
+        json: &str,
+    ) -> GatewayEntry {
         GatewayEntry {
             id: self.id(),
             at: Timestamp::now(),
@@ -391,7 +422,9 @@ impl Recorder {
     }
 
     fn lock(&self) -> MutexGuard<'_, Buffers> {
-        self.buffers.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+        self.buffers
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 }
 
@@ -442,7 +475,11 @@ impl Header {
         }
         // Serde skips `d` without building it.
         match serde_json::from_str::<Raw>(json) {
-            Ok(raw) => Self { op: raw.op, name: raw.t.map(str::to_owned), seq: raw.s },
+            Ok(raw) => Self {
+                op: raw.op,
+                name: raw.t.map(str::to_owned),
+                seq: raw.s,
+            },
             Err(_) => Self::default(),
         }
     }
@@ -465,8 +502,14 @@ mod tests {
     fn reads_headers_and_scrubs_the_token() {
         let recorder = fresh();
         recorder.add_secret("secret.token.value");
-        recorder.received(r#"{"op":0,"t":"MESSAGE_CREATE","s":42,"d":{"content":"secret.token.value"}}"#, None);
-        recorder.received(r#"{"op":11,"t":null,"s":null,"d":null}"#, Some(Duration::from_millis(40)));
+        recorder.received(
+            r#"{"op":0,"t":"MESSAGE_CREATE","s":42,"d":{"content":"secret.token.value"}}"#,
+            None,
+        );
+        recorder.received(
+            r#"{"op":11,"t":null,"s":null,"d":null}"#,
+            Some(Duration::from_millis(40)),
+        );
 
         let snapshot = recorder.snapshot();
         let entries: Vec<_> = snapshot.gateway().iter().collect();
@@ -483,7 +526,11 @@ mod tests {
         recorder.log(Level::Info, "test", "kept".into());
         recorder.set_enabled(false);
         recorder.log(Level::Info, "test", "dropped".into());
-        assert!(recorder.api_started(ApiSource::App, "GET", "users/@me", None).is_none());
+        assert!(
+            recorder
+                .api_started(ApiSource::App, "GET", "users/@me", None)
+                .is_none()
+        );
         assert!(recorder.snapshot().console().is_empty());
     }
 

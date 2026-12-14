@@ -11,7 +11,10 @@ pub struct ScrollList {
 
 impl ScrollList {
     pub fn new(id: impl Into<ElementId>, content: Div) -> Self {
-        Self { id: id.into(), content }
+        Self {
+            id: id.into(),
+            content,
+        }
     }
 }
 
@@ -23,7 +26,11 @@ impl RenderOnce for ScrollList {
             .read(cx)
             .clone();
         let hovered = window.use_keyed_state((id.clone(), "hovered"), cx, |_, _| false);
-        let mode = if *hovered.read(cx) { ScrollbarMode::Always } else { ScrollbarMode::Scrolling };
+        let mode = if *hovered.read(cx) {
+            ScrollbarMode::Always
+        } else {
+            ScrollbarMode::Scrolling
+        };
 
         div()
             .id(id.clone())

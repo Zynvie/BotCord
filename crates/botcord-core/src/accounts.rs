@@ -110,9 +110,21 @@ mod tests {
         let path = dir.join("accounts.toml");
 
         let mut accounts = Accounts::default();
-        accounts.set_current(SavedAccount { id: 1, name: "One".into(), avatar: None });
-        accounts.set_current(SavedAccount { id: 2, name: "Two".into(), avatar: Some("abc".into()) });
-        accounts.set_current(SavedAccount { id: 1, name: "One renamed".into(), avatar: None });
+        accounts.set_current(SavedAccount {
+            id: 1,
+            name: "One".into(),
+            avatar: None,
+        });
+        accounts.set_current(SavedAccount {
+            id: 2,
+            name: "Two".into(),
+            avatar: Some("abc".into()),
+        });
+        accounts.set_current(SavedAccount {
+            id: 1,
+            name: "One renamed".into(),
+            avatar: None,
+        });
         accounts.save_to(&path).unwrap();
 
         let loaded = Accounts::load_from(&path).unwrap();

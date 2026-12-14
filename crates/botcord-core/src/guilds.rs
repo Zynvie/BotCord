@@ -25,7 +25,9 @@ pub fn guild(cache: &Cache, id: Id<GuildMarker>) -> Option<GuildSummary> {
     Some(GuildSummary {
         id,
         name: guild.name().to_owned(),
-        icon_url: guild.icon().map(|icon| crate::messages::guild_icon_url(id, *icon, 96)),
+        icon_url: guild
+            .icon()
+            .map(|icon| crate::messages::guild_icon_url(id, *icon, 96)),
     })
 }
 
@@ -51,7 +53,10 @@ pub struct SidebarChannel {
 impl SidebarChannel {
     /// Voice and stage channels go below text channels in each category.
     pub fn is_voice(&self) -> bool {
-        matches!(self.kind, ChannelType::GuildVoice | ChannelType::GuildStageVoice)
+        matches!(
+            self.kind,
+            ChannelType::GuildVoice | ChannelType::GuildStageVoice
+        )
     }
 
     /// Whether it has a chat to show. Voice channels and forums don't yet.
@@ -76,9 +81,12 @@ pub struct ChannelGroup {
 
 /// Whether `viewer` may post in a channel.
 pub fn can_send(cache: &Cache, channel: Id<ChannelMarker>, viewer: Id<UserMarker>) -> bool {
-    cache.permissions().in_channel(viewer, channel).is_ok_and(|permissions| {
-        permissions.contains(Permissions::VIEW_CHANNEL | Permissions::SEND_MESSAGES)
-    })
+    cache
+        .permissions()
+        .in_channel(viewer, channel)
+        .is_ok_and(|permissions| {
+            permissions.contains(Permissions::VIEW_CHANNEL | Permissions::SEND_MESSAGES)
+        })
 }
 
 /// The channels `viewer` can see in a server, grouped by category in
@@ -128,7 +136,9 @@ pub fn group_channels(
         others
             .iter()
             .filter(|channel| {
-                let parent = channel.parent.filter(|parent| categories.iter().any(|c| c.id == *parent));
+                let parent = channel
+                    .parent
+                    .filter(|parent| categories.iter().any(|c| c.id == *parent));
                 parent == category
             })
             .cloned()
@@ -138,12 +148,18 @@ pub fn group_channels(
     let mut groups = Vec::new();
     let top = in_category(None, &others);
     if !top.is_empty() {
-        groups.push(ChannelGroup { category: None, channels: top });
+        groups.push(ChannelGroup {
+            category: None,
+            channels: top,
+        });
     }
     for category in &categories {
         let channels = in_category(Some(category.id), &others);
         if !channels.is_empty() || can_view(category.id) {
-            groups.push(ChannelGroup { category: Some(category.clone()), channels });
+            groups.push(ChannelGroup {
+                category: Some(category.clone()),
+                channels,
+            });
         }
     }
     groups
@@ -153,7 +169,13 @@ pub fn group_channels(
 mod tests {
     use super::*;
 
-    fn channel(id: u64, name: &str, kind: ChannelType, position: i32, parent: Option<u64>) -> SidebarChannel {
+    fn channel(
+        id: u64,
+        name: &str,
+        kind: ChannelType,
+        position: i32,
+        parent: Option<u64>,
+    ) -> SidebarChannel {
         SidebarChannel {
             id: Id::new(id),
             name: name.into(),
@@ -201,7 +223,10 @@ mod tests {
             names(&groups),
             vec![
                 (None, vec!["orphan".into(), "welcome".into()]),
-                (Some("Text".into()), vec!["rules".into(), "general".into(), "music".into()]),
+                (
+                    Some("Text".into()),
+                    vec!["rules".into(), "general".into(), "music".into()]
+                ),
                 (Some("Voice".into()), vec!["lounge".into()]),
             ]
         );
@@ -219,7 +244,10 @@ mod tests {
         let groups = group_channels(channels, |id| id == Id::new(3) || id == Id::new(4));
         assert_eq!(
             names(&groups),
-            vec![(None, vec!["general".into()]), (Some("Empty".into()), vec![])]
+            vec![
+                (None, vec!["general".into()]),
+                (Some("Empty".into()), vec![])
+            ]
         );
     }
 }
