@@ -576,11 +576,15 @@ impl ProfilePopout {
                 )
             });
 
+        // Beside the avatar, a little above the banner's edge, with two
+        // thought dots toward it, as in Discord. The avatar's pull upwards
+        // carries this box up with it, so it counts from the avatar's top.
         let bubble = profile.custom_status.clone().map(|activity| {
+            let dot = |size: f32, left: f32, top: f32| div().absolute().left(px(left)).top(px(top)).size(px(size)).rounded_full().bg(c.selected);
             div()
                 .absolute()
-                .left(px(120.))
-                .top(px(-14.))
+                .left(px(118.))
+                .top(px(AVATAR_SIZE / 2. + AVATAR_RING - 20.))
                 .right(px(16.))
                 .px_3()
                 .py_2()
@@ -588,6 +592,8 @@ impl ProfilePopout {
                 .bg(c.selected)
                 .text_size(px(13.))
                 .line_height(px(18.))
+                .child(dot(8., -1., -17.))
+                .child(dot(16., 19., -10.))
                 .child(div().line_clamp(3).child(activity))
         });
 
