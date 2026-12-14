@@ -30,6 +30,11 @@ use crate::{
 
 /// Space between the left edge and the message text, which the avatar sits in.
 const GUTTER: Pixels = px(72.);
+/// The message box's height with one line in it: the user panel's.
+const COMPOSER_HEIGHT: Pixels = px(56.);
+/// Puts one line of text in the middle of the box, on top of the
+/// textarea's own padding.
+const COMPOSER_TEXT_PADDING: Pixels = px(9.);
 /// How close to the top the list has to be before older messages load.
 const LOAD_OLDER_WITHIN_ROWS: usize = 5;
 
@@ -193,45 +198,52 @@ impl ChatView {
             div()
                 .absolute()
                 .right_3()
-                .bottom(px(-18.))
+                .bottom(px(4.))
                 .text_size(px(12.))
                 .text_color(if remaining < 0 { c.danger } else { c.text_muted })
                 .child(remaining.to_string())
         });
 
         let field = if can_send {
-            div().flex_1().min_w_0().py(px(11.)).child(Textarea::new(&self.composer).appearance(false))
+            div().flex_1().min_w_0().py(COMPOSER_TEXT_PADDING).child(Textarea::new(&self.composer).appearance(false))
         } else {
             let text = if self.channel.is_some() {
                 "You do not have permission to send messages in this channel."
             } else {
                 "Message"
             };
-            div().flex_1().min_w_0().py(px(13.)).text_color(c.text_muted).child(text)
+            div()
+                .flex_1()
+                .min_w_0()
+                .h(COMPOSER_HEIGHT - px(2.))
+                .flex()
+                .items_center()
+                .text_color(c.text_muted)
+                .child(text)
         };
 
-        div().flex_none().px_4().pb_6().child(
+        // Bottom edge and height line up with the user panel on the left.
+        div().flex_none().px_4().pb(px(8.)).child(
             div()
                 .relative()
-                .min_h(px(48.))
-                .px_3()
+                .min_h(COMPOSER_HEIGHT)
+                .pr_3()
                 .flex()
                 .items_start()
-                .gap_3()
                 .rounded(px(10.))
                 .bg(c.input)
-                .when(remaining < 0, |this| this.border_1().border_color(c.danger))
+                .border_1()
+                .border_color(if remaining < 0 { c.danger } else { c.border })
                 .child(
+                    // Stays level with the first line as the box grows.
                     div()
-                        .mt(px(10.))
-                        .size(px(28.))
+                        .h(COMPOSER_HEIGHT - px(2.))
+                        .w(px(52.))
                         .flex_none()
-                        .rounded_full()
-                        .bg(c.selected)
                         .flex()
                         .items_center()
                         .justify_center()
-                        .child(Icon::new(IconName::Plus).size(px(14.)).text_color(c.text)),
+                        .child(Icon::new(IconName::Plus).size(px(22.)).text_color(c.text_muted)),
                 )
                 .child(field)
                 .children(counter),
