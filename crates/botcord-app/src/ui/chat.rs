@@ -993,10 +993,12 @@ fn intro(channel_name: &SharedString, cx: &App) -> impl IntoElement {
 fn day_divider(day: Date, cx: &App) -> impl IntoElement {
     let c = cx.colors();
     let line = || div().flex_1().h(px(1.)).bg(c.border);
+    // The message under it brings its own gap, so the divider pulls it up a
+    // little and keeps the space either side even.
     div()
         .mx_4()
-        .mt_6()
-        .mb_2()
+        .mt(px(10.))
+        .mb(px(-6.))
         .flex()
         .items_center()
         .gap_2()
