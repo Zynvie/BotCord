@@ -60,6 +60,18 @@ pub struct ChatMessage {
     /// The names of the people it mentions, as Discord sent them, for when
     /// the cache doesn't know them.
     pub mentions: Vec<(Id<UserMarker>, String)>,
+    /// Whether it pings everyone, with @everyone or @here.
+    pub mention_everyone: bool,
+    pub mention_roles: Vec<Id<RoleMarker>>,
+}
+
+impl ChatMessage {
+    /// Whether it pings `user`, who has `roles`.
+    pub fn pings(&self, user: Id<UserMarker>, roles: &[Id<RoleMarker>]) -> bool {
+        self.mention_everyone
+            || self.mentions.iter().any(|(id, _)| *id == user)
+            || self.mention_roles.iter().any(|role| roles.contains(role))
+    }
 }
 
 /// The message a reply answers.
@@ -247,6 +259,8 @@ impl ChatMessage {
                 })
                 .collect(),
             mentions: mention_names(message),
+            mention_everyone: message.mention_everyone,
+            mention_roles: message.mention_roles.clone(),
         }
     }
 
@@ -717,6 +731,8 @@ mod tests {
             embeds: Vec::new(),
             stickers: Vec::new(),
             reactions: Vec::new(),
+            mention_everyone: false,
+            mention_roles: Vec::new(),
             mentions: Vec::new(),
         }
     }

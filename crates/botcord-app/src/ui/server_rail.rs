@@ -55,8 +55,10 @@ impl RenderOnce for ServerRail {
             .children(servers.into_iter().map(|server| {
                 let id = server.id;
                 let session = self.session.clone();
+                let (unread, mentions) = self.session.read(cx).guild_unread(id);
                 ServerTile::new(format!("guild-{id}"), window, cx)
                     .tooltip(server.name.clone())
+                    .unread(unread, mentions)
                     .on_click(move |cx| session.update(cx, |session, cx| session.select_guild(id, cx)))
                     .render(selected == Some(id), c.card, c.accent, cx)
                     .font_weight(FontWeight::SEMIBOLD)
@@ -85,17 +87,26 @@ struct ServerTile {
     hovered: Entity<bool>,
     tooltip: Option<Tooltip>,
     on_click: Option<ClickHandler>,
+    unread: bool,
+    mentions: u32,
 }
 
 impl ServerTile {
     fn new(id: impl Into<SharedString>, window: &mut Window, cx: &mut App) -> Self {
         let id = id.into();
         let hovered = window.use_keyed_state(SharedString::from(format!("{id}-hovered")), cx, |_, _| false);
-        Self { id, hovered, tooltip: None, on_click: None }
+        Self { id, hovered, tooltip: None, on_click: None, unread: false, mentions: 0 }
     }
 
     fn tooltip(mut self, text: impl Into<SharedString>) -> Self {
         self.tooltip = Some(Tooltip::text(text).side(Side::Right).gap(px(14.)));
+        self
+    }
+
+    /// Something new in the server: a short pill, and a count of mentions.
+    fn unread(mut self, unread: bool, mentions: u32) -> Self {
+        self.unread = unread || mentions > 0;
+        self.mentions = mentions;
         self
     }
 
@@ -113,6 +124,8 @@ impl ServerTile {
             40.
         } else if hovered {
             20.
+        } else if self.unread {
+            8.
         } else {
             0.
         };
@@ -155,7 +168,8 @@ impl ServerTile {
             })
             .when_some(on_click, |tile, on_click| tile.on_click(move |_, _, cx| on_click(cx)));
 
-        TileContent { id: self.id, tooltip, active, idle_bg, active_bg, pill, tile }
+        let badge = (self.mentions > 0).then(|| div().absolute().right(px(8.)).bottom(px(-4.)).child(mention_badge(self.mentions, cx)).into_any_element());
+        TileContent { id: self.id, tooltip, active, idle_bg, active_bg, pill, tile, badge }
     }
 }
 
@@ -168,6 +182,7 @@ struct TileContent {
     active_bg: Hsla,
     pill: SpringAnimationElement<Div>,
     tile: Stateful<Div>,
+    badge: Option<AnyElement>,
 }
 
 impl TileContent {
@@ -205,6 +220,7 @@ impl TileContent {
             .justify_center()
             .child(self.pill)
             .child(tile)
+            .children(self.badge)
     }
 
     fn font_weight(mut self, weight: FontWeight) -> Self {
@@ -242,4 +258,25 @@ fn mix(from: Hsla, to: Hsla, t: f32) -> Hsla {
     let (a, b) = (from.to_rgb(), to.to_rgb());
     let lerp = |x: f32, y: f32| x + (y - x) * t;
     Rgba { r: lerp(a.r, b.r), g: lerp(a.g, b.g), b: lerp(a.b, b.b), a: lerp(a.a, b.a) }.into()
+}
+
+/// A red count of mentions, ringed in the color behind it like Discord's.
+fn mention_badge(count: u32, cx: &App) -> impl IntoElement + use<> {
+    let c = cx.colors();
+    let text = if count > 99 { "99+".to_string() } else { count.to_string() };
+    div()
+        .h(px(22.))
+        .min_w(px(22.))
+        .px(px(6.))
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded_full()
+        .border(px(3.))
+        .border_color(c.base)
+        .bg(c.danger)
+        .text_color(white())
+        .text_size(px(12.))
+        .font_weight(FontWeight::BOLD)
+        .child(text)
 }

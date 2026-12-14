@@ -96,6 +96,19 @@ pub fn can_react(cache: &Cache, channel: Id<ChannelMarker>, viewer: Id<UserMarke
     })
 }
 
+/// Whether a message pings `viewer`: by name, with @everyone or @here, or
+/// through one of its roles.
+pub fn mentions(cache: &Cache, message: &twilight_model::channel::Message, viewer: Id<UserMarker>) -> bool {
+    if message.mention_everyone || message.mentions.iter().any(|user| user.id == viewer) {
+        return true;
+    }
+    if message.mention_roles.is_empty() {
+        return false;
+    }
+    let Some(guild) = message.guild_id else { return false };
+    cache.member(guild, viewer).is_some_and(|member| member.roles().iter().any(|role| message.mention_roles.contains(role)))
+}
+
 /// The channels `viewer` can see in a server, grouped by category in
 /// Discord's order.
 pub fn sidebar(cache: &Cache, guild: Id<GuildMarker>, viewer: Id<UserMarker>) -> Vec<ChannelGroup> {

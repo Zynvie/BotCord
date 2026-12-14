@@ -4,12 +4,14 @@
 use std::{
     collections::{HashMap, HashSet},
     sync::Arc,
+    time::Duration,
 };
 
 use botcord_core::{
     accounts::{self, Accounts, SavedAccount},
     guilds,
     session::{self, Api, BotUser, Cache, EventReceiver, LoginError, PrivilegedIntents, Session, SessionEvent},
+    unread::{self, Unreads},
 };
 use gpui_kit::*;
 
@@ -51,6 +53,13 @@ pub struct SessionModel {
     pub intents: PrivilegedIntents,
     /// Servers whose full member list was asked for on this connection.
     requested_members: HashSet<Id<GuildMarker>>,
+    /// Which channels have something new, kept per bot.
+    pub unread: Unreads,
+    /// The open channel and the last message read in it before it opened,
+    /// for the "NEW" line in the chat.
+    pub new_since: Option<(Id<ChannelMarker>, u64)>,
+    /// Writes `unread` to disk a moment after it last changed.
+    save_unread: Option<Task<()>>,
 }
 
 impl EventEmitter<MembersChanged> for SessionModel {}
@@ -70,6 +79,9 @@ impl SessionModel {
             messages: cx.new(|_| MessageStore::default()),
             intents: PrivilegedIntents::ALL,
             requested_members: HashSet::new(),
+            unread: Unreads::default(),
+            new_since: None,
+            save_unread: None,
         };
 
         if let Some(source) = source {
@@ -186,6 +198,7 @@ impl SessionModel {
     pub fn select_guild(&mut self, guild: Id<GuildMarker>, cx: &mut Context<Self>) {
         self.selected_guild = Some(guild);
         self.load_members(guild);
+        self.read_open(cx);
         cx.notify();
     }
 
@@ -221,8 +234,43 @@ impl SessionModel {
     pub fn select_channel(&mut self, channel: Id<ChannelMarker>, cx: &mut Context<Self>) {
         if let Some(guild) = self.selected_guild {
             self.selected_channels.insert(guild, channel);
+            self.read_open(cx);
             cx.notify();
         }
+    }
+
+    /// Marks the open channel read. What was new in it keeps its "NEW" line
+    /// until another channel opens.
+    fn read_open(&mut self, cx: &mut Context<Self>) {
+        let Some(channel) = self.selected_channel() else { return };
+        if self.new_since.is_some_and(|(open, _)| open != channel) {
+            self.new_since = None;
+        }
+        if let Some(before) = self.unread.mark_read(channel.get()) {
+            self.new_since = Some((channel, before));
+            self.save_unread_later(cx);
+        }
+    }
+
+    fn save_unread_later(&mut self, cx: &mut Context<Self>) {
+        self.save_unread = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(Duration::from_secs(2)).await;
+            let Ok(snapshot) = this.update(cx, |this, _| this.unread.snapshot()) else { return };
+            match session::runtime().spawn_blocking(move || unread::save(snapshot)).await {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => tracing::warn!(%error, "could not save which channels were read"),
+                Err(error) => tracing::warn!(%error, "could not save which channels were read"),
+            }
+        }));
+    }
+
+    /// Whether a server has channels with something new, and how many times
+    /// the bot was mentioned in them.
+    pub fn guild_unread(&self, guild: Id<GuildMarker>) -> (bool, u32) {
+        let (Some(viewer), Some(cache)) = (self.viewer(), self.cache()) else { return (false, 0) };
+        guilds::sidebar(cache, guild, viewer).into_iter().flat_map(|group| group.channels).fold((false, 0), |(unread, mentions), channel| {
+            (unread || self.unread.is_unread(channel.id.get()), mentions + self.unread.mentions(channel.id.get()))
+        })
     }
 
     pub fn toggle_category(&mut self, category: Id<ChannelMarker>, cx: &mut Context<Self>) {
@@ -297,9 +345,20 @@ impl SessionModel {
                 // A new connection: whatever was asked for before is gone.
                 self.requested_members.clear();
                 self.guild_order = ready.guilds.iter().map(|guild| guild.id).collect();
+                if self.viewer() != Some(ready.user.id) {
+                    self.unread = Unreads::load(ready.user.id.get());
+                    self.new_since = None;
+                }
                 self.status = Status::Ready(BotUser::from(&ready.user));
             }
             Event::GuildCreate(guild) => {
+                if let twilight_model::gateway::payload::incoming::GuildCreate::Available(guild) = &**guild {
+                    for channel in &guild.channels {
+                        if let Some(latest) = channel.last_message_id {
+                            self.unread.connected(channel.id.get(), latest.get());
+                        }
+                    }
+                }
                 if !self.guild_order.contains(&guild.id()) {
                     self.guild_order.push(guild.id());
                 }
@@ -308,6 +367,7 @@ impl SessionModel {
                 }
                 if self.selected_guild == Some(guild.id()) {
                     self.load_members(guild.id());
+                    self.read_open(cx);
                 }
             }
             Event::GuildDelete(guild) if !guild.unavailable.unwrap_or(false) => {
@@ -317,8 +377,18 @@ impl SessionModel {
                     self.selected_guild = self.guild_order.first().copied();
                 }
             }
-            Event::MessageCreate(_)
-            | Event::MessageUpdate(_)
+            Event::MessageCreate(message) => {
+                let open = self.selected_channel() == Some(message.channel_id);
+                let mentions = me.zip(self.cache()).is_some_and(|(me, cache)| guilds::mentions(cache, message, me));
+                let changed = self.unread.arrived(message.channel_id.get(), message.id.get(), message.author.id.get(), mentions, open);
+                self.messages.update(cx, |messages, cx| messages.handle(&event, me, cx));
+                if changed {
+                    self.save_unread_later(cx);
+                    cx.notify();
+                }
+                return;
+            }
+            Event::MessageUpdate(_)
             | Event::MessageDelete(_)
             | Event::MessageDeleteBulk(_)
             | Event::ReactionAdd(_)

@@ -54,10 +54,12 @@ impl RenderOnce for ChannelSidebar {
             }
             for channel in group.channels {
                 let is_selected = selected_channel == Some(channel.id);
-                if is_collapsed && !is_selected {
+                let unread = (model.unread.is_unread(channel.id.get()), model.unread.mentions(channel.id.get()));
+                // Like Discord, a closed category still shows what's new in it.
+                if is_collapsed && !is_selected && !unread.0 && unread.1 == 0 {
                     continue;
                 }
-                rows.push(channel_row(channel, is_selected, self.session.clone(), cx).into_any_element());
+                rows.push(channel_row(channel, is_selected, unread, self.session.clone(), cx).into_any_element());
             }
         }
 
@@ -118,12 +120,16 @@ fn category_row(category: &SidebarChannel, collapsed: bool, session: Entity<Sess
         .child(div().truncate().child(category.name.clone()))
 }
 
-fn channel_row(channel: SidebarChannel, selected: bool, session: Entity<SessionModel>, cx: &App) -> impl IntoElement {
+/// `unread` is whether there's something new, and how many times it pings
+/// the bot.
+fn channel_row(channel: SidebarChannel, selected: bool, (unread, mentions): (bool, u32), session: Entity<SessionModel>, cx: &App) -> impl IntoElement {
     let c = cx.colors();
     let id = channel.id;
     let can_open = !channel.is_voice();
+    let unread = !selected && (unread || mentions > 0);
     div()
         .id(ElementId::Name(format!("channel-{id}").into()))
+        .relative()
         .flex()
         .items_center()
         .gap_2()
@@ -133,12 +139,33 @@ fn channel_row(channel: SidebarChannel, selected: bool, session: Entity<SessionM
         .cursor_pointer()
         // Same weight either way, or the name reflows when it's selected.
         .font_weight(FontWeight::MEDIUM)
-        .text_color(if selected { c.text } else { c.text_muted })
+        .text_color(if selected || unread { c.text } else { c.text_muted })
         .when(selected, |row| row.bg(c.selected))
         .when(!selected, |row| row.hover(|style| style.bg(c.hover).text_color(c.text)))
         .when(can_open, |row| {
             row.on_click(move |_, _, cx| session.update(cx, |session, cx| session.select_channel(id, cx)))
         })
         .child(Icon::new(channel_icon(channel.kind)).size(px(18.)).text_color(c.text_muted))
-        .child(div().truncate().child(channel.name))
+        .child(div().flex_1().truncate().child(channel.name))
+        // At the sidebar's edge, past the row's own padding.
+        .when(unread, |row| row.child(div().absolute().left(px(-8.)).top(px(12.)).w(px(4.)).h(px(8.)).rounded_r(px(4.)).bg(c.text)))
+        .when(mentions > 0 && !selected, |row| row.child(mention_count(mentions, cx)))
+}
+
+fn mention_count(count: u32, cx: &App) -> impl IntoElement {
+    let c = cx.colors();
+    div()
+        .flex_none()
+        .h(px(16.))
+        .min_w(px(16.))
+        .px(px(5.))
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded_full()
+        .bg(c.danger)
+        .text_color(white())
+        .text_size(px(12.))
+        .font_weight(FontWeight::BOLD)
+        .child(if count > 99 { "99+".to_string() } else { count.to_string() })
 }

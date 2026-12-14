@@ -21,3 +21,4 @@ pub mod members;
 pub mod messages;
 pub mod session;
 pub mod settings;
+pub mod unread;

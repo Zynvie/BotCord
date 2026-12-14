@@ -201,6 +201,8 @@ impl MessageStore {
             embeds: Vec::new(),
             stickers: stickers.clone(),
             reactions: Vec::new(),
+            mention_everyone: false,
+            mention_roles: Vec::new(),
             mentions: Vec::new(),
         };
         let reply = reply.map(|(reply, _)| reply);
@@ -576,6 +578,8 @@ mod tests {
             embeds: Vec::new(),
             stickers: Vec::new(),
             reactions: Vec::new(),
+            mention_everyone: false,
+            mention_roles: Vec::new(),
             mentions: Vec::new(),
         }
     }

@@ -27,7 +27,7 @@ use twilight_model::{
     channel::ChannelType,
     id::{
         Id,
-        marker::{ChannelMarker, GuildMarker, MessageMarker, UserMarker},
+        marker::{ChannelMarker, GuildMarker, MessageMarker, RoleMarker, UserMarker},
     },
 };
 
@@ -100,7 +100,10 @@ struct Editing {
 enum Row {
     /// "Welcome to #channel!", above the first message.
     Intro,
-    Day(Date),
+    /// `new` when the first unread message is also the first of the day.
+    Day { day: Date, new: bool },
+    /// "NEW" above the first message that arrived since the channel was last read.
+    New,
     Message { message: Rc<ChatMessage>, group_start: bool, state: SendState },
 }
 
@@ -117,6 +120,7 @@ enum SendState {
 enum RowKey {
     Intro,
     Day(Date),
+    New,
     Message(Id<MessageMarker>),
 }
 
@@ -124,7 +128,8 @@ impl Row {
     fn key(&self) -> RowKey {
         match self {
             Row::Intro => RowKey::Intro,
-            Row::Day(day) => RowKey::Day(*day),
+            Row::Day { day, .. } => RowKey::Day(*day),
+            Row::New => RowKey::New,
             Row::Message { message, .. } => RowKey::Message(message.id),
         }
     }
@@ -273,9 +278,11 @@ impl ChatView {
         let open = open_channel(model);
         let content_intent = model.intents.message_content;
         let guild = model.selected_guild;
+        let new_since = model.new_since;
         self.messages.update(cx, |messages, cx| {
             messages.set_context(content_intent, guild, cx);
             messages.show(open.clone(), cx);
+            messages.set_new_since(new_since, cx);
         });
         let open = open.filter(SidebarChannel::can_open);
         let channel = open.as_ref().map(|channel| channel.id);
@@ -933,6 +940,8 @@ pub(super) struct MessagesView {
     replying: Option<Id<MessageMarker>>,
     /// A message lit up for a moment after jumping to it.
     flash: Option<Id<MessageMarker>>,
+    /// Where unread messages started in the open channel, as the session says.
+    new_since: Option<(Id<ChannelMarker>, u64)>,
     _subscription: Subscription,
 }
 
@@ -963,6 +972,7 @@ impl MessagesView {
             editing: None,
             replying: None,
             flash: None,
+            new_since: None,
             _subscription: subscription,
         }
     }
@@ -996,6 +1006,17 @@ impl MessagesView {
             self.sync(id, cx);
         }
         cx.notify();
+    }
+
+    /// Moves the "NEW" line, rebuilding the channels it was or is now in.
+    fn set_new_since(&mut self, new_since: Option<(Id<ChannelMarker>, u64)>, cx: &mut Context<Self>) {
+        if self.new_since == new_since {
+            return;
+        }
+        let old = std::mem::replace(&mut self.new_since, new_since);
+        for (channel, _) in old.into_iter().chain(new_since) {
+            self.sync(channel, cx);
+        }
     }
 
     fn set_context(&mut self, content_intent: bool, guild: Option<Id<GuildMarker>>, cx: &mut Context<Self>) {
@@ -1145,7 +1166,8 @@ impl MessagesView {
             cx.notify();
             return;
         }
-        let rows: Rc<[Row]> = build_rows(history, &self.tz).into();
+        let new_since = self.new_since.filter(|(open, _)| *open == channel).map(|(_, since)| since);
+        let rows: Rc<[Row]> = build_rows(history, &self.tz, new_since).into();
 
         let Some(list) = self.lists.get_mut(&channel) else {
             let count = rows.len();
@@ -1246,9 +1268,14 @@ impl MessagesView {
             ),
             _ => (false, false, false),
         };
+        let bot_roles = match (model.cache(), bot, self.guild) {
+            (Some(cache), Some(bot), Some(guild)) => cache.member(guild, bot).map(|member| member.roles().to_vec()).unwrap_or_default(),
+            _ => Vec::new(),
+        };
         let action_error = history.action_error.clone();
         let channel_name: SharedString = channel.name.clone().into();
         let context = RowContext {
+            bot_roles,
             store: self.store.clone(),
             now: messages::now_micros(),
             tz: self.tz.clone(),
@@ -1286,7 +1313,8 @@ impl MessagesView {
                     }
                     match &rows[ix] {
                         Row::Intro => intro(&channel_name, cx).into_any_element(),
-                        Row::Day(day) => day_divider(*day, cx).into_any_element(),
+                        Row::Day { day, new } => day_divider(*day, *new, cx).into_any_element(),
+                        Row::New => new_divider(cx).into_any_element(),
                         Row::Message { message, group_start, state } => {
                             attachments::prepare(message, &context, cx);
                             stickers::prepare(message, &context, cx);
@@ -1408,19 +1436,28 @@ impl Render for ChatView {
 
 /// The rows for a history: day dividers between days, and each message
 /// marked as starting a group or continuing the one above.
-fn build_rows(history: &History, tz: &TimeZone) -> Vec<Row> {
+/// `new_since` is the last message read before the channel opened; what
+/// came after it gets a "NEW" line.
+fn build_rows(history: &History, tz: &TimeZone, new_since: Option<u64>) -> Vec<Row> {
     let mut rows = Vec::with_capacity(history.messages.len() + 8);
     if history.reached_start {
         rows.push(Row::Intro);
     }
     let mut previous: Option<&ChatMessage> = None;
+    let mut new_shown = false;
     for message in &history.messages {
         let day = messages::local_day(message.timestamp, tz);
         let new_day = previous.is_none_or(|previous| messages::local_day(previous.timestamp, tz) != day);
+        // Only once something read is above it: with nothing older loaded,
+        // there's no telling where the new part starts.
+        let new = !new_shown && previous.is_some() && new_since.is_some_and(|since| message.id.get() > since);
+        new_shown |= new;
         if new_day {
-            rows.push(Row::Day(day));
+            rows.push(Row::Day { day, new });
+        } else if new {
+            rows.push(Row::New);
         }
-        let group_start = previous.is_none_or(|previous| !messages::continues_group(previous, message, tz));
+        let group_start = new || previous.is_none_or(|previous| !messages::continues_group(previous, message, tz));
         rows.push(Row::Message { message: Rc::new(message.clone()), group_start, state: SendState::Sent });
         previous = Some(message);
     }
@@ -1428,7 +1465,7 @@ fn build_rows(history: &History, tz: &TimeZone) -> Vec<Row> {
         let message = &pending.message;
         let day = messages::local_day(message.timestamp, tz);
         if previous.is_none_or(|previous| messages::local_day(previous.timestamp, tz) != day) {
-            rows.push(Row::Day(day));
+            rows.push(Row::Day { day, new: false });
         }
         let group_start = previous.is_none_or(|previous| !messages::continues_group(previous, message, tz));
         let state = match &pending.error {
@@ -1481,9 +1518,10 @@ fn intro(channel_name: &SharedString, cx: &App) -> impl IntoElement {
         .child(div().text_color(c.text_muted).child(format!("This is the start of the #{channel_name} channel.")))
 }
 
-fn day_divider(day: Date, cx: &App) -> impl IntoElement {
+fn day_divider(day: Date, new: bool, cx: &App) -> impl IntoElement {
     let c = cx.colors();
-    let line = || div().flex_1().h(px(1.)).bg(c.border);
+    let line_color = if new { c.danger } else { c.border };
+    let line = || div().flex_1().h(px(1.)).bg(line_color);
     // The message under it brings its own gap, so the divider pulls it up a
     // little and keeps the space either side even.
     div()
@@ -1502,6 +1540,28 @@ fn day_divider(day: Date, cx: &App) -> impl IntoElement {
                 .child(messages::format_day(day)),
         )
         .child(line())
+        .when(new, |row| row.child(new_tag(cx)))
+}
+
+/// A red line with "NEW" on its right, where unread messages start.
+fn new_divider(cx: &App) -> impl IntoElement {
+    let c = cx.colors();
+    div().mx_4().mt(px(10.)).mb(px(-6.)).flex().items_center().child(div().flex_1().h(px(1.)).bg(c.danger)).child(new_tag(cx))
+}
+
+fn new_tag(cx: &App) -> impl IntoElement {
+    let c = cx.colors();
+    div()
+        .px(px(4.))
+        .h(px(13.))
+        .flex()
+        .items_center()
+        .rounded_r(px(4.))
+        .bg(c.danger)
+        .text_color(white())
+        .text_size(px(10.))
+        .font_weight(FontWeight::BOLD)
+        .child("NEW")
 }
 
 /// What every message row needs to know besides its message.
@@ -1519,6 +1579,8 @@ pub(super) struct RowContext {
     pub(super) view: WeakEntity<MessagesView>,
     /// The bot's own user.
     bot: Option<Id<UserMarker>>,
+    /// Its roles in this server, for spotting messages that ping it.
+    bot_roles: Vec<Id<RoleMarker>>,
     can_send: bool,
     /// Whether the bot may delete other people's messages here.
     can_manage: bool,
@@ -1548,6 +1610,9 @@ fn message_row(
     // The message being answered, or one just jumped to, is lit up with a
     // bar on its left like in Discord.
     let marked = context.replying == Some(message.id) || context.flash == Some(message.id);
+    // Ones that ping the bot are yellow, as Discord does for mentions of you.
+    let pinged = !marked && context.bot.is_some_and(|bot| message.pings(bot, &context.bot_roles));
+    let ping = hsla(42. / 360., 0.9, 0.55, 1.);
     let row = div()
         .id(("message", id))
         .group("message")
@@ -1555,8 +1620,15 @@ fn message_row(
         .pl(GUTTER)
         .pr_12()
         .py(px(2.))
-        .map(|this| if marked || editing.is_some() { this.bg(c.accent.opacity(0.08)) } else { this.hover(|this| this.bg(c.message_hover)) })
-        .when(marked, |this| this.child(div().absolute().left_0().top_0().bottom_0().w(px(2.)).bg(c.accent)));
+        .map(|this| if marked || editing.is_some() {
+            this.bg(c.accent.opacity(0.08))
+        } else if pinged {
+            this.bg(ping.opacity(0.08)).hover(|this| this.bg(ping.opacity(0.12)))
+        } else {
+            this.hover(|this| this.bg(c.message_hover))
+        })
+        .when(marked, |this| this.child(div().absolute().left_0().top_0().bottom_0().w(px(2.)).bg(c.accent)))
+        .when(pinged, |this| this.child(div().absolute().left_0().top_0().bottom_0().w(px(2.)).bg(ping)));
     // Added last so it's drawn over the message.
     let tools = if *state == SendState::Sent && editing.is_none() { toolbar(message, context, cx) } else { None };
 
