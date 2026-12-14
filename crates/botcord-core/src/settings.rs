@@ -27,6 +27,8 @@ pub struct Settings {
     pub member_list_width: Option<u32>,
     /// How wide the profile panel beside DMs is, if it was resized.
     pub dm_profile_width: Option<u32>,
+    /// Turns desktop notifications for mentions and DMs off.
+    pub disable_notifications: bool,
     /// How zoomed in the app is, in percent, if not 100%.
     pub zoom: Option<u32>,
 }
@@ -83,7 +85,7 @@ mod tests {
         let path = dir.join("settings.toml");
         assert_eq!(Settings::load_from(&path).unwrap(), Settings::default());
 
-        let settings = Settings { developer_mode: true, hide_dm_profile: true, trusted_domains: vec!["example.com".into()], recent_emoji: vec!["👍".into()], skin_tone: 2,
+        let settings = Settings { developer_mode: true, hide_dm_profile: true, disable_notifications: true, trusted_domains: vec!["example.com".into()], recent_emoji: vec!["👍".into()], skin_tone: 2,
             sidebar_width: Some(300), side_panel_width: Some(520), member_list_width: Some(260), dm_profile_width: Some(360), zoom: Some(125) };
         settings.save_to(&path).unwrap();
         assert_eq!(Settings::load_from(&path).unwrap(), settings);

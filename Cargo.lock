@@ -840,6 +840,7 @@ dependencies = [
  "libloading",
  "memory-stats",
  "miniz_oxide 0.8.9",
+ "notify-rust",
  "serde",
  "serde_json",
  "tracing",

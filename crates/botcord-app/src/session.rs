@@ -13,6 +13,8 @@ use botcord_core::{
     dms::{self, DmChannel, Dms},
     guilds::{self, SidebarChannel},
     messages::{Author, ChatMessage},
+    mutes::{self, Mutes},
+    notices,
     places::{self, Place, Places},
     presence::BotPresence,
     threads::{self, Thread},
@@ -22,13 +24,17 @@ use botcord_core::{
 };
 use gpui_kit::*;
 
-use crate::messages::{MessageStore, Outgoing};
+use crate::{
+    messages::{MessageStore, Outgoing},
+    notifications,
+    settings::AppSettings,
+};
 use twilight_model::{
     channel::{Channel, ChannelType},
     gateway::event::Event,
     id::{
         Id,
-        marker::{ChannelMarker, GuildMarker, TagMarker, UserMarker},
+        marker::{ChannelMarker, GuildMarker, MessageMarker, TagMarker, UserMarker},
     },
 };
 
@@ -69,6 +75,10 @@ pub struct SessionModel {
     requested_members: HashSet<Id<GuildMarker>>,
     /// Which channels have something new, kept per bot.
     pub unread: Unreads,
+    /// Servers and channels that don't notify, kept per bot.
+    pub mutes: Mutes,
+    /// A message to scroll to and highlight once its channel shows.
+    pub jump_to: Option<(Id<ChannelMarker>, Id<MessageMarker>)>,
     /// The open channel and the last message read in it before it opened,
     /// for the "NEW" line in the chat.
     pub new_since: Option<(Id<ChannelMarker>, u64)>,
@@ -138,6 +148,8 @@ impl SessionModel {
             intents: PrivilegedIntents::ALL,
             requested_members: HashSet::new(),
             unread: Unreads::default(),
+            mutes: Mutes::default(),
+            jump_to: None,
             new_since: None,
             save_unread: None,
             typing: HashMap::new(),
@@ -507,7 +519,7 @@ impl SessionModel {
         self.dms
             .list()
             .iter()
-            .filter(|dm| self.unread.is_unread(dm.channel))
+            .filter(|dm| self.unread.is_unread(dm.channel) && !self.mutes.channel(dm.channel))
             .map(|dm| (dm, self.unread.mentions(dm.channel)))
             .collect()
     }
@@ -750,10 +762,14 @@ impl SessionModel {
         self.save_unread = Some(cx.spawn(async move |this, cx| {
             cx.background_executor().timer(Duration::from_secs(2)).await;
             let Ok((read, dms, places)) = this.update(cx, |this, _| (this.unread.snapshot(), this.dms.snapshot(), this.places())) else { return };
+            let mutes = places.as_ref().map(|(bot, _)| (*bot, this.update(cx, |this, _| this.mutes.clone()).unwrap_or_default()));
             let saved = session::runtime()
                 .spawn_blocking(move || {
                     unread::save(read)?;
                     dms::save(dms)?;
+                    if let Some(mutes) = mutes {
+                        mutes::save(mutes)?;
+                    }
                     match places {
                         Some(places) => places::save(places),
                         None => Ok(()),
@@ -778,11 +794,102 @@ impl SessionModel {
 
     /// Whether a server has channels with something new, and how many times
     /// the bot was mentioned in them.
+    /// A muted server shows no pill, though its mentions still count.
     pub fn guild_unread(&self, guild: Id<GuildMarker>) -> (bool, u32) {
         let (Some(viewer), Some(cache)) = (self.viewer(), self.cache()) else { return (false, 0) };
+        let muted = self.mutes.guild(guild.get());
         guilds::sidebar(cache, guild, viewer).into_iter().flat_map(|group| group.channels).fold((false, 0), |(unread, mentions), channel| {
-            (unread || self.unread.is_unread(channel.id.get()), mentions + self.unread.mentions(channel.id.get()))
+            let (new, pings) = self.channel_unread(channel.id);
+            (unread || (new && !muted), mentions + pings)
         })
+    }
+
+    /// Whether a channel, thread or DM has something new, and how many
+    /// times it pinged the bot. A muted one shows only its mentions.
+    pub fn channel_unread(&self, channel: Id<ChannelMarker>) -> (bool, u32) {
+        let id = channel.get();
+        (self.unread.is_unread(id) && !self.mutes.channel(id), self.unread.mentions(id))
+    }
+
+    /// Mentions waiting everywhere, for the window title.
+    pub fn total_mentions(&self) -> u32 {
+        self.unread.total_mentions()
+    }
+
+    /// Whether a message in `channel` stays quiet: it, its server or, for a
+    /// thread, its channel is muted.
+    pub fn is_muted(&self, guild: Option<Id<GuildMarker>>, channel: Id<ChannelMarker>) -> bool {
+        let parent = self.cache().and_then(|cache| cache.channel(channel).and_then(|channel| channel.parent_id));
+        guild.is_some_and(|guild| self.mutes.guild(guild.get()))
+            || self.mutes.channel(channel.get())
+            || parent.is_some_and(|parent| threads_parent_muted(&self.mutes, self.thread(channel).is_some(), parent))
+    }
+
+    pub fn set_guild_muted(&mut self, guild: Id<GuildMarker>, muted: bool, cx: &mut Context<Self>) {
+        self.mutes.set_guild(guild.get(), muted);
+        self.save_later(cx);
+        cx.notify();
+    }
+
+    pub fn set_channel_muted(&mut self, channel: Id<ChannelMarker>, muted: bool, cx: &mut Context<Self>) {
+        self.mutes.set_channel(channel.get(), muted);
+        self.save_later(cx);
+        cx.notify();
+    }
+
+    /// Marks a channel, thread or DM read.
+    pub fn mark_read(&mut self, channel: Id<ChannelMarker>, cx: &mut Context<Self>) {
+        if self.unread.mark_read(channel.get()).is_some() {
+            self.save_later(cx);
+            cx.notify();
+        }
+    }
+
+    /// Marks every channel and thread in a server read.
+    pub fn mark_guild_read(&mut self, guild: Id<GuildMarker>, cx: &mut Context<Self>) {
+        let (Some(viewer), Some(cache)) = (self.viewer(), self.cache().cloned()) else { return };
+        let mut channels: Vec<_> = guilds::sidebar(&cache, guild, viewer).into_iter().flat_map(|group| group.channels).map(|channel| channel.id).collect();
+        channels.extend(cache.guild_channels(guild).map(|ids| ids.iter().copied().collect::<Vec<_>>()).unwrap_or_default());
+        let mut changed = false;
+        for channel in channels {
+            changed |= self.unread.mark_read(channel.get()).is_some();
+        }
+        if changed {
+            self.save_later(cx);
+            cx.notify();
+        }
+    }
+
+    /// Opens a channel, thread or DM, wherever it is, and scrolls to
+    /// `message` if given.
+    pub fn go_to(&mut self, guild: Option<Id<GuildMarker>>, channel: Id<ChannelMarker>, message: Option<Id<MessageMarker>>, cx: &mut Context<Self>) {
+        self.jump_to = message.map(|message| (channel, message));
+        match guild {
+            None => self.open_dm(channel, cx),
+            Some(guild) => {
+                if self.selected_guild != Some(guild) || self.home {
+                    self.select_guild(guild, cx);
+                }
+                if self.thread(channel).is_some() {
+                    self.open_thread(channel, cx);
+                } else {
+                    self.select_channel(channel, cx);
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    /// Shows a desktop notification for a message that pings the bot, unless
+    /// it's muted, notifications are off or it's open in front of them.
+    fn notify(&self, message: &twilight_model::channel::Message, open: bool, cx: &mut Context<Self>) {
+        if !AppSettings::notifications(cx) || self.is_muted(message.guild_id, message.channel_id) || (open && cx.active_window().is_some()) {
+            return;
+        }
+        let Some(cache) = self.cache() else { return };
+        let notice = notices::notice(cache, message);
+        let target = notifications::Target { guild: message.guild_id, channel: message.channel_id, message: message.id };
+        notifications::show(notice, Some(target), cx);
     }
 
     /// The names of the people typing in a channel.
@@ -917,6 +1024,7 @@ impl SessionModel {
                 if self.viewer() != Some(ready.user.id) {
                     self.unread = Unreads::load(ready.user.id.get());
                     self.dms = Dms::load(ready.user.id.get());
+                    self.mutes = Mutes::load(ready.user.id.get());
                     self.new_since = None;
                     // Back where this bot was left, as far as it still exists.
                     let places = Places::load(ready.user.id.get());
@@ -998,6 +1106,9 @@ impl SessionModel {
                 // Every message in a DM pings, as in Discord.
                 let mentions = dm || me.zip(self.cache()).is_some_and(|(me, cache)| guilds::mentions(cache, message, me));
                 let changed = listed | self.unread.arrived(message.channel_id.get(), message.id.get(), message.author.id.get(), mentions, open);
+                if mentions && Some(message.author.id) != me {
+                    self.notify(message, open, cx);
+                }
                 self.messages.update(cx, |messages, cx| messages.handle(&event, me, cx));
                 if changed {
                     self.save_later(cx);
@@ -1057,6 +1168,11 @@ fn members_changed(event: &Event, intents: PrivilegedIntents) -> Option<Id<Guild
 
 /// Removes the token from the keyring and stops logging in on startup.
 /// Gives a future for when it's done; it happens whether or not that's awaited.
+/// A thread is quiet when its channel is muted.
+fn threads_parent_muted(mutes: &Mutes, thread: bool, parent: Id<ChannelMarker>) -> bool {
+    thread && mutes.channel(parent.get())
+}
+
 fn forget_account(id: u64) -> impl Future<Output = ()> + Send + 'static {
     let done = session::runtime().spawn_blocking(move || {
         if let Err(error) = accounts::delete_token(id) {

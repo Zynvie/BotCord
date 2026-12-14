@@ -76,6 +76,8 @@ pub struct AppShell {
     resize: Option<Resize>,
     /// The last press on a column edge, to tell a double click.
     last_press: Option<(Column, std::time::Instant)>,
+    /// The mention count in the window's title.
+    title_mentions: u32,
 }
 
 /// A drag of a column's edge: which column, and where it started.
@@ -110,13 +112,14 @@ impl AppShell {
         let dm_profile = cx.new(|cx| dm_profile::DmProfile::new(session.clone(), cx));
         let settings = cx.new(|cx| settings::SettingsModal::new(session.clone(), window, cx));
         devtools::set_session(session.clone(), cx);
+        crate::notifications::init(session.clone(), window.window_handle(), cx);
         cx.subscribe(&settings, |_, _, _: &settings::OpenDevTools, cx| devtools::open(cx)).detach();
         cx.observe(&session, |_, _, cx| cx.notify()).detach();
         cx.subscribe_in(&profile, window, |this, _, profile::Mention(user), window, cx| {
             this.chat.update(cx, |chat, cx| chat.insert_mention(*user, window, cx));
         })
         .detach();
-        Self { session, login, chat, thread, members, dm_profile, profile, bot_profile, menu, settings, delete, moderation, viewer, links, new_dm, add_account, manage_accounts, resize: None, last_press: None }
+        Self { session, login, chat, thread, members, dm_profile, profile, bot_profile, menu, settings, delete, moderation, viewer, links, new_dm, add_account, manage_accounts, resize: None, last_press: None, title_mentions: 0 }
     }
 }
 
@@ -126,6 +129,13 @@ impl Render for AppShell {
         let radii = window_corner_radii(window, cx);
         // Normally done by GPUI Kit's Root, which this window doesn't use.
         window.set_rem_size(cx.theme().font_size * crate::zoom::factor());
+        // Mentions waiting show in the taskbar, like Discord's "(3) Discord".
+        let mentions = self.session.read(cx).total_mentions();
+        if mentions != self.title_mentions {
+            self.title_mentions = mentions;
+            let name = botcord_core::APP_NAME;
+            window.set_window_title(&if mentions > 0 { format!("({mentions}) {name}") } else { name.to_owned() });
+        }
         let side_handles = [Column::SidePanel, Column::Members, Column::DmProfile].map(|column| self.resize_handle(column, cx).left(px(-4.)));
         let [thread_handle, members_handle, profile_handle] = side_handles;
         let sidebar_handle = self.resize_handle(Column::Sidebar, cx).right(px(-4.)).into_any_element();

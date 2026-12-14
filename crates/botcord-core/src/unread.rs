@@ -102,6 +102,11 @@ impl Unreads {
     pub fn mentions(&self, channel: u64) -> u32 {
         self.states.get(&channel).map_or(0, |state| state.mentions)
     }
+
+    /// Mentions waiting in every channel.
+    pub fn total_mentions(&self) -> u32 {
+        self.states.values().map(|state| state.mentions).sum()
+    }
 }
 
 fn path(bot: u64) -> Option<PathBuf> {

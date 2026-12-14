@@ -8,7 +8,7 @@ use crate::zoom::px;
 use twilight_model::{channel::ChannelType, id::Id};
 
 use botcord_core::{dms::DmChannel, members::{self, Presence}};
-use twilight_model::id::marker::{ChannelMarker, UserMarker};
+use twilight_model::id::marker::{ChannelMarker, GuildMarker, UserMarker};
 
 use super::{
     LEFT_COLUMN_BOTTOM_SPACE,
@@ -74,7 +74,8 @@ impl RenderOnce for ChannelSidebar {
             }
             for channel in group.channels {
                 let is_selected = selected_channel == Some(channel.id);
-                let unread = (model.unread.is_unread(channel.id.get()), model.unread.mentions(channel.id.get()));
+                let unread = model.channel_unread(channel.id);
+                let muted = model.mutes.channel(channel.id.get());
                 // Like Discord, a closed category still shows what's new in it.
                 if is_collapsed && !is_selected && !unread.0 && unread.1 == 0 {
                     continue;
@@ -88,11 +89,11 @@ impl RenderOnce for ChannelSidebar {
                         .collect(),
                     _ => Vec::new(),
                 };
-                rows.push(channel_row(channel, is_selected, unread, self.session.clone(), cx).into_any_element());
+                rows.push(channel_row(channel, is_selected, unread, muted, self.session.clone(), cx).into_any_element());
                 let count = threads.len();
                 for (ix, thread) in threads.into_iter().enumerate() {
                     let open = model.open_thread == Some(thread.id);
-                    let unread = (model.unread.is_unread(thread.id.get()), model.unread.mentions(thread.id.get()));
+                    let unread = model.channel_unread(thread.id);
                     if is_collapsed && !open && !unread.0 && unread.1 == 0 {
                         continue;
                     }
@@ -151,7 +152,7 @@ fn dm_sidebar(session: Entity<SessionModel>, cx: &App) -> impl IntoElement + use
                 None => (Vec::new(), None),
             };
             let subtitle = if servers.is_empty() { dm.username.clone() } else { servers.join(", ") };
-            let unread = (model.unread.is_unread(dm.channel), model.unread.mentions(dm.channel));
+            let unread = model.channel_unread(Id::new(dm.channel));
             dm_row(dm, subtitle, presence, selected == Some(channel), unread, session.clone(), cx).into_any_element()
         })
         .collect();
@@ -265,7 +266,13 @@ fn dm_row(
         .on_mouse_down(MouseButton::Right, move |event, window, cx| {
             let session = menu_session.clone();
             let close = session.clone();
-            let extra = vec![MenuItem::action("Close DM", move |_, cx| close.update(cx, |session, cx| session.close_dm(channel, cx))).icon(IconName::X)];
+            let muted = close.read(cx).mutes.channel(channel.get());
+            let mute = close.clone();
+            let extra = vec![
+                MenuItem::action(if muted { "Unmute DM" } else { "Mute DM" }, move |_, cx| mute.update(cx, |session, cx| session.set_channel_muted(channel, !muted, cx)))
+                    .icon(if muted { IconName::Bell } else { IconName::BellOff }),
+                MenuItem::action("Close DM", move |_, cx| close.update(cx, |session, cx| session.close_dm(channel, cx))).icon(IconName::X),
+            ];
             let at = point(event.position.x + px(16.), event.position.y - px(20.));
             let menu = UserMenu { session, profile: profile::popout(cx), guild: None, user, at, side: profile::Side::Right };
             context_menu::open(menu.items(extra, cx), event.position, window, cx);
@@ -358,9 +365,11 @@ fn category_row(category: &SidebarChannel, collapsed: bool, session: Entity<Sess
 
 /// `unread` is whether there's something new, and how many times it pings
 /// the bot.
-fn channel_row(channel: SidebarChannel, selected: bool, (unread, mentions): (bool, u32), session: Entity<SessionModel>, cx: &App) -> impl IntoElement {
+fn channel_row(channel: SidebarChannel, selected: bool, (unread, mentions): (bool, u32), muted: bool, session: Entity<SessionModel>, cx: &App) -> impl IntoElement {
     let c = cx.colors();
     let id = channel.id;
+    let guild = session.read(cx).selected_guild;
+    let menu_session = session.clone();
     let can_open = !channel.is_voice();
     let unread = !selected && (unread || mentions > 0);
     div()
@@ -375,11 +384,17 @@ fn channel_row(channel: SidebarChannel, selected: bool, (unread, mentions): (boo
         .cursor_pointer()
         // Same weight either way, or the name reflows when it's selected.
         .font_weight(FontWeight::MEDIUM)
-        .text_color(if selected || unread { c.text } else { c.text_muted })
+        // Muted ones fade back, like Discord's.
+        .text_color(if selected || unread { c.text } else if muted { c.text_muted.opacity(0.5) } else { c.text_muted })
         .when(selected, |row| row.bg(c.selected))
-        .when(!selected, |row| row.hover(|style| style.bg(c.hover).text_color(c.text)))
+        .when(!selected, |row| row.hover(|style| style.bg(c.hover).text_color(if muted { c.text_muted } else { c.text })))
         .when(can_open, |row| {
             row.on_click(move |_, _, cx| session.update(cx, |session, cx| session.select_channel(id, cx)))
+        })
+        .on_mouse_down(MouseButton::Right, move |event, window, cx| {
+            cx.stop_propagation();
+            let items = channel_menu(&menu_session, guild, id, cx);
+            context_menu::open(items, event.position, window, cx);
         })
         .child(Icon::new(channel_icon(channel.kind)).size(px(18.)).text_color(c.text_muted))
         .child(div().flex_1().truncate().child(channel.name))
@@ -420,11 +435,43 @@ fn thread_row(thread: Thread, open: bool, last: bool, (unread, mentions): (bool,
                 .text_color(if open || unread { c.text } else { c.text_muted })
                 .when(open, |row| row.bg(c.selected))
                 .when(!open, |row| row.hover(|style| style.bg(c.hover).text_color(c.text)))
+                .on_mouse_down(MouseButton::Right, {
+                    let session = session.clone();
+                    move |event, window, cx| {
+                        cx.stop_propagation();
+                        let guild = session.read(cx).selected_guild;
+                        let items = channel_menu(&session, guild, id, cx);
+                        context_menu::open(items, event.position, window, cx);
+                    }
+                })
                 .on_click(move |_, _, cx| session.update(cx, |session, cx| session.open_thread(id, cx)))
                 .child(div().flex_1().truncate().child(thread.name))
                 .when(mentions > 0 && !open, |row| row.child(mention_count(mentions, cx))),
         )
         .when(unread, |row| row.child(div().absolute().left(px(-8.)).top(px(10.)).w(px(4.)).h(px(8.)).rounded_r(px(4.)).bg(c.text)))
+}
+
+/// Right-clicking a channel or thread: mark it read, mute it, copy it.
+pub fn channel_menu(session: &Entity<SessionModel>, guild: Option<Id<GuildMarker>>, channel: Id<ChannelMarker>, cx: &App) -> Vec<MenuItem> {
+    let muted = session.read(cx).mutes.channel(channel.get());
+    let unread = session.read(cx).unread.is_unread(channel.get()) || session.read(cx).unread.mentions(channel.get()) > 0;
+    let mut items = Vec::new();
+    if unread {
+        let session = session.clone();
+        items.push(MenuItem::action("Mark As Read", move |_, cx| session.update(cx, |session, cx| session.mark_read(channel, cx))).icon(IconName::Check));
+        items.push(MenuItem::Separator);
+    }
+    let mute = session.clone();
+    items.push(
+        MenuItem::action(if muted { "Unmute Channel" } else { "Mute Channel" }, move |_, cx| mute.update(cx, |session, cx| session.set_channel_muted(channel, !muted, cx)))
+            .icon(if muted { IconName::Bell } else { IconName::BellOff }),
+    );
+    items.push(MenuItem::Separator);
+    if let Some(guild) = guild {
+        items.push(MenuItem::copy("Copy Link", format!("https://discord.com/channels/{guild}/{channel}")).icon(IconName::Link));
+    }
+    items.push(MenuItem::copy("Copy Channel ID", channel.to_string()).icon(IconName::IdCard));
+    items
 }
 
 fn mention_count(count: u32, cx: &App) -> impl IntoElement {

@@ -5,6 +5,7 @@ use crate::zoom::px;
 
 use super::{
     LEFT_COLUMN_BOTTOM_SPACE,
+    context_menu::{self, MenuItem},
     scroll_list::ScrollList,
     tooltip::{Side, Tooltip, TooltipExt as _},
 };
@@ -59,6 +60,13 @@ impl RenderOnce for ServerRail {
                 .tooltip(name)
                 .unread(true, mentions)
                 .on_click(move |cx| session.update(cx, |session, cx| session.open_dm(twilight_model::id::Id::new(channel), cx)))
+                .on_menu({
+                    let session = self.session.clone();
+                    move |at, window, cx| {
+                        let items = super::channel_sidebar::channel_menu(&session, None, twilight_model::id::Id::new(channel), cx);
+                        context_menu::open(items, at, window, cx);
+                    }
+                })
                 .render(false, c.card, c.accent, cx)
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_size(px(15.))
@@ -84,6 +92,13 @@ impl RenderOnce for ServerRail {
                     .tooltip(server.name.clone())
                     .unread(unread, mentions)
                     .on_click(move |cx| session.update(cx, |session, cx| session.select_guild(id, cx)))
+                    .on_menu({
+                        let session = self.session.clone();
+                        move |at, window, cx| {
+                            let items = server_menu(&session, id, cx);
+                            context_menu::open(items, at, window, cx);
+                        }
+                    })
                     .render(!home_open && selected == Some(id), c.card, c.accent, cx)
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_size(px(15.))
@@ -101,7 +116,29 @@ impl RenderOnce for ServerRail {
     }
 }
 
+/// Right-clicking a server: mark it read, mute it, copy its ID.
+fn server_menu(session: &Entity<SessionModel>, guild: twilight_model::id::Id<twilight_model::id::marker::GuildMarker>, cx: &App) -> Vec<MenuItem> {
+    let model = session.read(cx);
+    let (unread, mentions) = model.guild_unread(guild);
+    let muted = model.mutes.guild(guild.get());
+    let mut items = Vec::new();
+    if unread || mentions > 0 {
+        let session = session.clone();
+        items.push(MenuItem::action("Mark As Read", move |_, cx| session.update(cx, |session, cx| session.mark_guild_read(guild, cx))).icon(gpui_kit::assets::IconName::Check));
+        items.push(MenuItem::Separator);
+    }
+    let mute = session.clone();
+    items.push(
+        MenuItem::action(if muted { "Unmute Server" } else { "Mute Server" }, move |_, cx| mute.update(cx, |session, cx| session.set_guild_muted(guild, !muted, cx)))
+            .icon(if muted { gpui_kit::assets::IconName::Bell } else { gpui_kit::assets::IconName::BellOff }),
+    );
+    items.push(MenuItem::Separator);
+    items.push(MenuItem::copy("Copy Server ID", guild.to_string()).icon(gpui_kit::assets::IconName::IdCard));
+    items
+}
+
 type ClickHandler = Box<dyn Fn(&mut App)>;
+type MenuHandler = Box<dyn Fn(Point<Pixels>, &mut Window, &mut App)>;
 
 /// One round button in the server bar. It turns into a rounded square and
 /// grows a pill on its left when hovered or selected, springing between the
@@ -111,6 +148,7 @@ struct ServerTile {
     hovered: Entity<bool>,
     tooltip: Option<Tooltip>,
     on_click: Option<ClickHandler>,
+    on_menu: Option<MenuHandler>,
     unread: bool,
     mentions: u32,
 }
@@ -119,7 +157,7 @@ impl ServerTile {
     fn new(id: impl Into<SharedString>, window: &mut Window, cx: &mut App) -> Self {
         let id = id.into();
         let hovered = window.use_keyed_state(SharedString::from(format!("{id}-hovered")), cx, |_, _| false);
-        Self { id, hovered, tooltip: None, on_click: None, unread: false, mentions: 0 }
+        Self { id, hovered, tooltip: None, on_click: None, on_menu: None, unread: false, mentions: 0 }
     }
 
     fn tooltip(mut self, text: impl Into<SharedString>) -> Self {
@@ -136,6 +174,12 @@ impl ServerTile {
 
     fn on_click(mut self, handler: impl Fn(&mut App) + 'static) -> Self {
         self.on_click = Some(Box::new(handler));
+        self
+    }
+
+    /// What right-clicking it does, given where.
+    fn on_menu(mut self, handler: impl Fn(Point<Pixels>, &mut Window, &mut App) + 'static) -> Self {
+        self.on_menu = Some(Box::new(handler));
         self
     }
 
@@ -156,6 +200,7 @@ impl ServerTile {
         let hovered_state = self.hovered.clone();
         let tooltip = self.tooltip;
         let on_click = self.on_click;
+        let on_menu = self.on_menu;
 
         let pill = div()
             .absolute()
@@ -190,7 +235,13 @@ impl ServerTile {
                     }
                 })
             })
-            .when_some(on_click, |tile, on_click| tile.on_click(move |_, _, cx| on_click(cx)));
+            .when_some(on_click, |tile, on_click| tile.on_click(move |_, _, cx| on_click(cx)))
+            .when_some(on_menu, |tile, on_menu| {
+                tile.on_mouse_down(MouseButton::Right, move |event, window, cx| {
+                    cx.stop_propagation();
+                    on_menu(event.position, window, cx);
+                })
+            });
 
         let badge = (self.mentions > 0).then(|| div().absolute().right(px(8.)).bottom(px(-4.)).child(mention_badge(self.mentions, cx)).into_any_element());
         TileContent { id: self.id, tooltip, active, idle_bg, active_bg, pill, tile, badge }

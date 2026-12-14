@@ -32,17 +32,19 @@ const RADIUS: f32 = 12.;
 enum Section {
     MyBot,
     Appearance,
+    Notifications,
     Advanced,
     About,
 }
 
 impl Section {
-    const ALL: [Self; 4] = [Self::MyBot, Self::Appearance, Self::Advanced, Self::About];
+    const ALL: [Self; 5] = [Self::MyBot, Self::Appearance, Self::Notifications, Self::Advanced, Self::About];
 
     fn title(self) -> &'static str {
         match self {
             Self::MyBot => "My Bot",
             Self::Appearance => "Appearance",
+            Self::Notifications => "Notifications",
             Self::Advanced => "Advanced",
             Self::About => "About BotCord",
         }
@@ -52,6 +54,7 @@ impl Section {
         match self {
             Self::MyBot => IconName::Bot,
             Self::Appearance => IconName::Palette,
+            Self::Notifications => IconName::Bell,
             Self::Advanced => IconName::CodeXml,
             Self::About => IconName::Info,
         }
@@ -62,6 +65,7 @@ impl Section {
         match self {
             Self::MyBot => "account profile username user id intents presence members message content",
             Self::Appearance => "zoom scale size interface bigger smaller",
+            Self::Notifications => "desktop notification mention ping dm mute alert",
             Self::Advanced => "developer mode devtools console gateway api debug",
             Self::About => "version build platform github source",
         }
@@ -248,7 +252,7 @@ impl SettingsModal {
             items.push(label("Bot Settings").into_any_element());
             items.push(self.nav_item(Section::MyBot, cx).into_any_element());
         }
-        let app_sections = [Section::Appearance, Section::Advanced, Section::About];
+        let app_sections = [Section::Appearance, Section::Notifications, Section::Advanced, Section::About];
         if app_sections.into_iter().any(shown) {
             items.push(label("App Settings").into_any_element());
         }
@@ -338,6 +342,7 @@ impl SettingsModal {
         let content = match self.section {
             Section::MyBot => self.render_my_bot(user, cx).into_any_element(),
             Section::Appearance => self.render_appearance(cx).into_any_element(),
+            Section::Notifications => render_notifications(cx).into_any_element(),
             Section::Advanced => self.render_advanced(cx).into_any_element(),
             Section::About => render_about(cx).into_any_element(),
         };
@@ -828,6 +833,78 @@ impl SettingsModal {
                 )
             })
     }
+}
+
+/// Turning desktop notifications on or off, and trying one.
+fn render_notifications(cx: &mut App) -> impl IntoElement {
+    let c = cx.colors();
+    let on = AppSettings::notifications(cx);
+    div()
+        .flex()
+        .flex_col()
+        .child(
+            div()
+                .flex()
+                .justify_between()
+                .items_start()
+                .gap(px(24.))
+                .pb(px(20.))
+                .border_b_1()
+                .border_color(c.border)
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .child(div().text_size(px(16.)).font_weight(FontWeight::MEDIUM).child("Enable Desktop Notifications"))
+                        .child(
+                            div()
+                                .mt(px(6.))
+                                .text_size(px(14.))
+                                .line_height(px(20.))
+                                .text_color(c.text_muted)
+                                .child(
+                                    "Shows a notification when the bot is mentioned or gets a DM, unless you're already looking at that channel. \
+                                     Clicking it opens the message. Servers, channels and DMs can be muted from their right-click menu.",
+                                ),
+                        ),
+                )
+                .child(
+                    Switch::new("desktop-notifications")
+                        .checked(on)
+                        .color(c.success)
+                        .accessibility_label("Enable Desktop Notifications")
+                        .on_click(|checked, _, cx| AppSettings::set_notifications(*checked, cx)),
+                ),
+        )
+        .child(
+            div()
+                .mt(px(20.))
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(24.))
+                .child(div().text_size(px(14.)).text_color(c.text_muted).child("Check that notifications show up on this computer."))
+                .child(
+                    div()
+                        .id("settings-test-notification")
+                        .h(px(32.))
+                        .px(px(16.))
+                        .rounded(px(4.))
+                        .bg(c.accent)
+                        .hover(|style| style.bg(rgb(0x7d84ef)))
+                        .cursor_pointer()
+                        .flex()
+                        .flex_none()
+                        .items_center()
+                        .text_size(px(14.))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(white())
+                        .child("Send a Test Notification")
+                        .on_click(|_, _, cx| crate::notifications::test(cx)),
+                ),
+        )
 }
 
 fn render_about(cx: &App) -> impl IntoElement {

@@ -4,6 +4,7 @@ mod assets;
 mod log;
 mod lottie;
 mod messages;
+mod notifications;
 mod session;
 mod settings;
 mod theme;

@@ -122,6 +122,17 @@ impl AppSettings {
         Self::save(cx);
     }
 
+    /// Whether mentions and DMs show desktop notifications.
+    pub fn notifications(cx: &App) -> bool {
+        !cx.global::<Self>().saved.disable_notifications
+    }
+
+    pub fn set_notifications(on: bool, cx: &mut App) {
+        cx.global_mut::<Self>().saved.disable_notifications = !on;
+        Self::save(cx);
+        cx.refresh_windows();
+    }
+
     /// Whether the profile panel shows beside DMs.
     pub fn dm_profile(cx: &App) -> bool {
         !cx.global::<Self>().saved.hide_dm_profile
