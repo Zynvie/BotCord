@@ -21,6 +21,9 @@ impl Global for Links {}
 /// Opens `url` in the browser, after asking unless its site is trusted.
 /// Every link in the app goes through here.
 pub fn open_link(url: &str, window: &mut Window, cx: &mut App) {
+    if go_to_link(url, cx) {
+        return;
+    }
     let Some(domain) = host(url).map(|range| url[range].to_lowercase()) else {
         // Not a web address: nothing to show the person, so nothing opens.
         tracing::warn!(url, "not opening a link that isn't a web address");
@@ -34,6 +37,26 @@ pub fn open_link(url: &str, window: &mut Window, cx: &mut App) {
         Some(modal) => modal.update(cx, |modal, cx| modal.show(url, domain, window, cx)),
         None => cx.open_url(url),
     }
+}
+
+/// Opens a link to a channel or message the bot can see in BotCord itself,
+/// as Discord does. Says whether it did.
+fn go_to_link(url: &str, cx: &mut App) -> bool {
+    let Some((guild, channel, message)) = botcord_core::guilds::parse_link(url) else { return false };
+    let Some(session) = cx.try_global::<crate::session::AppSession>().map(|session| session.0.clone()) else { return false };
+    let model = session.read(cx);
+    let channel = twilight_model::id::Id::new(channel);
+    let known = match guild {
+        None => model.is_dm(channel),
+        Some(guild) => model.cache().and_then(|cache| cache.channel(channel)).is_some_and(|found| found.guild_id.map(|id| id.get()) == Some(guild)),
+    };
+    if !known {
+        return false;
+    }
+    let guild = guild.map(twilight_model::id::Id::new);
+    let message = message.map(twilight_model::id::Id::new);
+    session.update(cx, |session, cx| session.go_to(guild, channel, message, cx));
+    true
 }
 
 fn is_discord(domain: &str) -> bool {

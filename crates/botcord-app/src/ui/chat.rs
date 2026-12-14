@@ -206,6 +206,8 @@ pub struct ChatView {
     forum: Option<Entity<super::forum::ForumView>>,
     /// The thread list under the header's threads button.
     thread_list: Option<Entity<super::thread_list::ThreadList>>,
+    /// Pinned messages, under the header's pin button.
+    pins: Entity<super::pins::PinsList>,
     /// Whether the list is away from the newest messages, for the bar on
     /// top of the message box.
     scrolled_up: bool,
@@ -244,7 +246,12 @@ impl ChatView {
             ),
             Pane::Side => (None, None),
         };
+        let pins = cx.new(|cx| super::pins::PinsList::new(session.clone(), cx));
         let subscriptions = vec![
+            cx.subscribe(&pins, |this, _, super::pins::JumpToPin(channel, message), cx| {
+                let (channel, message) = (*channel, *message);
+                this.messages.update(cx, |messages, cx| messages.seek(channel, message, cx));
+            }),
             cx.subscribe_in(&thread_name, window, |this, _, event: &InputEvent, window, cx| match event {
                 InputEvent::PressEnter { .. } => this.create_thread(window, cx),
                 InputEvent::Change => cx.notify(),
@@ -337,6 +344,7 @@ impl ChatView {
             create_error: None,
             forum,
             thread_list,
+            pins,
             scrolled_up: false,
             _subscriptions: subscriptions,
         };
@@ -524,6 +532,13 @@ impl ChatView {
             self.post_tags.retain(|picked| *picked != tag);
         }
         cx.notify();
+    }
+
+    fn toggle_pins(&mut self, cx: &mut Context<Self>) {
+        let Some(channel) = self.channel else { return };
+        let model = self.session.read(cx);
+        let guild = if model.home { None } else { model.selected_guild };
+        self.pins.update(cx, |pins, cx| pins.toggle(channel, guild, cx));
     }
 
     fn toggle_thread_list(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1794,6 +1809,14 @@ impl Render for ChatView {
                             .child(div().min_w_0().truncate().text_size(px(13.)).text_color(c.text_muted).child(topic))
                     })
                     .child(div().flex_1())
+                    .when(!is_forum, |header| {
+                        let open = self.pins.read(cx).is_open();
+                        header.child(
+                            header_button("show-pins", IconName::Pin, open, cx)
+                                .on_click(cx.listener(|this, _, _, cx| this.toggle_pins(cx)))
+                                .with_tooltip("show-pins-tip", Tooltip::text("Pinned Messages")),
+                        )
+                    })
                     .when(has_threads, |header| {
                         header.child(
                             header_button("show-threads", IconName::MessagesSquare, list_open, cx)
@@ -1857,6 +1880,7 @@ impl Render for ChatView {
             .when(show_composer, |this| this.child(self.render_composer(cx)))
             .child(self.emoji_picker.clone())
             .when_some(self.thread_list.clone(), |this, list| this.child(list))
+            .child(self.pins.clone())
             .when(can_drop, |this| {
                 // Files dragged over the chat light it up, and go in the
                 // message box when dropped.
@@ -1891,6 +1915,11 @@ impl ChatView {
             .child(Icon::new(IconName::MessageSquareText).size(px(20.)).text_color(c.text_muted))
             .child(div().min_w_0().truncate().font_weight(FontWeight::SEMIBOLD).child(channel.name.clone()))
             .child(div().flex_1())
+            .child(
+                header_button("show-thread-pins", IconName::Pin, self.pins.read(cx).is_open(), cx)
+                    .on_click(cx.listener(|this, _, _, cx| this.toggle_pins(cx)))
+                    .with_tooltip("show-thread-pins-tip", Tooltip::text("Pinned Messages")),
+            )
             .child(
                 div()
                     .id("join-thread")

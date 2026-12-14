@@ -48,6 +48,11 @@ pub enum Status {
     Ready(BotUser),
 }
 
+/// The session, for things anywhere in the app that act on it, like links.
+pub struct AppSession(pub Entity<SessionModel>);
+
+impl Global for AppSession {}
+
 /// Someone joined, left, changed or went on- or offline in a server.
 pub struct MembersChanged(pub Id<GuildMarker>);
 

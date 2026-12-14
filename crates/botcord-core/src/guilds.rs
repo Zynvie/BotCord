@@ -199,6 +199,30 @@ pub fn mentions(cache: &Cache, message: &twilight_model::channel::Message, viewe
     cache.member(guild, viewer).is_some_and(|member| member.roles().iter().any(|role| message.mention_roles.contains(role)))
 }
 
+/// Where a Discord link to a channel or message leads: the server (`None`
+/// for DMs), the channel and maybe the message.
+pub fn parse_link(url: &str) -> Option<(Option<u64>, u64, Option<u64>)> {
+    let rest = url.strip_prefix("https://").or_else(|| url.strip_prefix("http://"))?;
+    let (host, path) = rest.split_once('/')?;
+    let host = host.to_ascii_lowercase();
+    let host = host.strip_prefix("ptb.").or_else(|| host.strip_prefix("canary.")).unwrap_or(&host);
+    if host != "discord.com" && host != "discordapp.com" {
+        return None;
+    }
+    let path = path.split(['?', '#']).next()?.trim_end_matches('/');
+    let mut parts = path.strip_prefix("channels/")?.split('/');
+    let guild = match parts.next()? {
+        "@me" => None,
+        id => Some(id.parse().ok().filter(|id| *id > 0)?),
+    };
+    let channel = parts.next()?.parse().ok().filter(|id| *id > 0)?;
+    let message = match parts.next() {
+        Some(id) => Some(id.parse().ok().filter(|id| *id > 0)?),
+        None => None,
+    };
+    parts.next().is_none().then_some((guild, channel, message))
+}
+
 /// The channels `viewer` can see in a server, grouped by category in
 /// Discord's order.
 pub fn sidebar(cache: &Cache, guild: Id<GuildMarker>, viewer: Id<UserMarker>) -> Vec<ChannelGroup> {
@@ -287,6 +311,15 @@ pub fn group_channels(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reads_discord_links() {
+        assert_eq!(parse_link("https://discord.com/channels/1/2/3"), Some((Some(1), 2, Some(3))));
+        assert_eq!(parse_link("https://ptb.discord.com/channels/@me/2"), Some((None, 2, None)));
+        assert_eq!(parse_link("https://discord.com/channels/1/2/"), Some((Some(1), 2, None)));
+        assert_eq!(parse_link("https://discord.com/invite/abc"), None);
+        assert_eq!(parse_link("https://example.com/channels/1/2"), None);
+    }
 
     fn channel(id: u64, name: &str, kind: ChannelType, position: i32, parent: Option<u64>) -> SidebarChannel {
         SidebarChannel {

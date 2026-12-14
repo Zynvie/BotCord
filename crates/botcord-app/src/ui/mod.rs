@@ -22,6 +22,7 @@ mod moderation_modal;
 mod dm_profile;
 mod forum;
 mod thread_list;
+mod pins;
 mod new_dm;
 pub mod profile;
 pub mod rich_text;
@@ -112,6 +113,7 @@ impl AppShell {
         let dm_profile = cx.new(|cx| dm_profile::DmProfile::new(session.clone(), cx));
         let settings = cx.new(|cx| settings::SettingsModal::new(session.clone(), window, cx));
         devtools::set_session(session.clone(), cx);
+        cx.set_global(crate::session::AppSession(session.clone()));
         crate::notifications::init(session.clone(), window.window_handle(), cx);
         cx.subscribe(&settings, |_, _, _: &settings::OpenDevTools, cx| devtools::open(cx)).detach();
         cx.observe(&session, |_, _, cx| cx.notify()).detach();
