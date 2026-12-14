@@ -7,20 +7,18 @@ use gpui_kit::*;
 
 use super::avatar::Avatar;
 use super::tooltip::{Side, Tooltip, TooltipExt as _};
-use crate::{session::SessionModel, theme::ActiveColors};
+use crate::theme::ActiveColors;
 
 /// The logged-in bot, floating at the bottom of the server bar and channel sidebar.
 #[derive(IntoElement)]
 pub struct UserPanel {
     pub user: BotUser,
-    pub session: Entity<SessionModel>,
     pub settings: Entity<super::settings::SettingsModal>,
 }
 
 impl RenderOnce for UserPanel {
     fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
         let c = cx.colors();
-        let session = self.session;
         let settings = self.settings;
 
         div()
@@ -53,11 +51,6 @@ impl RenderOnce for UserPanel {
                             .child(self.user.name),
                     )
                     .child(div().text_size(px(12.)).text_color(c.text_muted).child("Online")),
-            )
-            .child(
-                icon_button("log-out", IconName::LogOut, c.hover, c.text_muted)
-                    .on_click(move |_, _, cx| session.update(cx, |session, cx| session.log_out(cx)))
-                    .with_tooltip("log-out-tooltip", button_tooltip("Log Out")),
             )
             .child(
                 icon_button("settings", IconName::Settings, c.hover, c.text_muted)

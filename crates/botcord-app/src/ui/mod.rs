@@ -151,7 +151,7 @@ fn main_layout(
                 .h_full()
                 .child(server_rail::ServerRail { session: session.clone() })
                 .child(channel_sidebar::ChannelSidebar { session: session.clone() })
-                .child(user_panel::UserPanel { user, session: session.clone(), settings }),
+                .child(user_panel::UserPanel { user, settings }),
         )
         .child(chat)
         .children(side)
