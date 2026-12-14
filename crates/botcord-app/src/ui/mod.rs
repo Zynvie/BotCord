@@ -31,6 +31,7 @@ pub mod rich_text;
 pub mod scroll_list;
 pub mod tooltip;
 mod server_rail;
+mod server_settings;
 pub mod settings;
 mod title_bar;
 mod user_panel;
@@ -68,6 +69,7 @@ pub struct AppShell {
     bot_profile: Entity<bot_profile::BotProfile>,
     menu: Entity<context_menu::ContextMenu>,
     settings: Entity<settings::SettingsModal>,
+    server_settings: Entity<server_settings::ServerSettings>,
     delete: Entity<delete_modal::DeleteModal>,
     moderation: Entity<moderation_modal::ModerationModal>,
     polls: Entity<polls::PollModal>,
@@ -118,6 +120,7 @@ impl AppShell {
         let members = cx.new(|cx| member_list::MemberList::new(session.clone(), profile.clone(), cx));
         let dm_profile = cx.new(|cx| dm_profile::DmProfile::new(session.clone(), cx));
         let settings = cx.new(|cx| settings::SettingsModal::new(session.clone(), window, cx));
+        let server_settings = cx.new(|cx| server_settings::ServerSettings::new(session.clone(), window, cx));
         devtools::set_session(session.clone(), cx);
         cx.set_global(crate::session::AppSession(session.clone()));
         crate::notifications::init(session.clone(), window.window_handle(), cx);
@@ -127,7 +130,7 @@ impl AppShell {
             this.chat.update(cx, |chat, cx| chat.insert_mention(*user, window, cx));
         })
         .detach();
-        Self { session, login, chat, thread, members, dm_profile, profile, bot_profile, menu, settings, delete, moderation, polls, reactions, viewer, links, new_dm, add_account, manage_accounts, resize: None, last_press: None, title_mentions: 0 }
+        Self { session, login, chat, thread, members, dm_profile, profile, bot_profile, menu, settings, server_settings, delete, moderation, polls, reactions, viewer, links, new_dm, add_account, manage_accounts, resize: None, last_press: None, title_mentions: 0 }
     }
 }
 
@@ -200,6 +203,7 @@ impl Render for AppShell {
                         .min_h_0()
                         .child(body)
                         .child(self.settings.clone())
+                        .child(self.server_settings.clone())
                         .child(self.delete.clone())
                         .child(self.viewer.clone())
                         .child(self.links.clone())

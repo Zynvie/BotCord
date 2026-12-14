@@ -25,6 +25,7 @@ pub mod notices;
 pub mod places;
 pub mod polls;
 pub mod presence;
+pub mod server_settings;
 pub mod session;
 pub mod settings;
 pub mod threads;

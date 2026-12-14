@@ -116,12 +116,15 @@ impl RenderOnce for ServerRail {
     }
 }
 
-/// Right-clicking a server: mark it read, mute it, copy its ID.
-fn server_menu(session: &Entity<SessionModel>, guild: twilight_model::id::Id<twilight_model::id::marker::GuildMarker>, cx: &App) -> Vec<MenuItem> {
+/// Right-clicking a server: its settings, mark it read, mute it, copy its ID.
+pub(super) fn server_menu(session: &Entity<SessionModel>, guild: twilight_model::id::Id<twilight_model::id::marker::GuildMarker>, cx: &App) -> Vec<MenuItem> {
     let model = session.read(cx);
     let (unread, mentions) = model.guild_unread(guild);
     let muted = model.mutes.guild(guild.get());
-    let mut items = Vec::new();
+    let mut items = vec![
+        MenuItem::action("Server Settings", move |window, cx| super::server_settings::open(guild, window, cx)).icon(gpui_kit::assets::IconName::Settings),
+        MenuItem::Separator,
+    ];
     if unread || mentions > 0 {
         let session = session.clone();
         items.push(MenuItem::action("Mark As Read", move |_, cx| session.update(cx, |session, cx| session.mark_guild_read(guild, cx))).icon(gpui_kit::assets::IconName::Check));

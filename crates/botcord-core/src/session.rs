@@ -424,6 +424,14 @@ pub trait Api: Send + Sync + 'static {
     /// The first 100 people who picked an answer.
     fn poll_voters(&self, channel: Id<ChannelMarker>, message: Id<MessageMarker>, answer: u8) -> ApiFuture<Vec<User>>;
 
+    /// A request the app makes itself, for server settings: the JSON body
+    /// goes as is, and `reason` shows in the audit log. An error status is
+    /// an answer here too; [`crate::server_settings`] reads it.
+    fn request(&self, method: RawMethod, path: String, body: Option<String>, reason: Option<String>) -> ApiFuture<RawResponse> {
+        let _ = reason;
+        self.raw(method, path, body)
+    }
+
     /// Any request, for the DevTools console. The token is added without
     /// ever being shown; an error status is an answer, not an [`ApiError`].
     fn raw(&self, method: RawMethod, path: String, body: Option<String>) -> ApiFuture<RawResponse> {
@@ -810,12 +818,21 @@ impl Api for HttpApi {
     }
 
     fn raw(&self, method: RawMethod, path: String, body: Option<String>) -> ApiFuture<RawResponse> {
+        self.request(method, path, body, None)
+    }
+
+    fn request(&self, method: RawMethod, path: String, body: Option<String>, reason: Option<String>) -> ApiFuture<RawResponse> {
         let client = self.0.clone();
         Box::pin(async move {
             let mut request = RequestBuilder::raw(method.twilight(), api_path(&path));
             if let Some(body) = body {
                 // Twilight marks a body as JSON itself.
                 request = request.body(body.into_bytes());
+            }
+            if let Some(reason) = reason.filter(|reason| !reason.trim().is_empty())
+                && let Ok(value) = http::HeaderValue::from_str(&audit_reason(&reason))
+            {
+                request = request.headers(std::iter::once((http::HeaderName::from_static("x-audit-log-reason"), value)));
             }
             let request = request.build().map_err(|error| ApiError::Rejected(error_chain(&error)))?;
             match client.request::<EmptyBody>(request).await {
@@ -1077,12 +1094,33 @@ impl Api for RecordingApi {
         })
     }
 
+    fn request(&self, method: RawMethod, path: String, body: Option<String>, reason: Option<String>) -> ApiFuture<RawResponse> {
+        let call = self.0.request(method, path.clone(), body.clone(), reason);
+        record(ApiSource::App, method.name(), api_path(&path), body.as_deref(), call, |response| {
+            (Some(response.status), Some(response.body.clone()))
+        })
+    }
+
     fn raw(&self, method: RawMethod, path: String, body: Option<String>) -> ApiFuture<RawResponse> {
         let call = self.0.raw(method, path.clone(), body.clone());
         record(ApiSource::Console, method.name(), api_path(&path), body.as_deref(), call, |response| {
             (Some(response.status), Some(response.body.clone()))
         })
     }
+}
+
+/// Discord wants the audit log reason percent-encoded, as it may hold any
+/// text and headers can't.
+fn audit_reason(reason: &str) -> String {
+    let mut out = String::new();
+    for byte in reason.trim().bytes().take(512) {
+        if byte.is_ascii_alphanumeric() || b"-_.~ ".contains(&byte) {
+            out.push(if byte == b' ' { ' ' } else { byte as char });
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
 }
 
 fn model_error(error: twilight_http::response::DeserializeBodyError) -> ApiError {
@@ -1423,6 +1461,12 @@ mod tests {
         // Everything else in the message can still mention people.
         assert_eq!(quiet.parse.len(), 3);
         assert!(ReplyTo { message: Id::new(1), ping: true }.allowed_mentions().replied_user);
+    }
+
+    #[test]
+    fn encodes_audit_log_reasons() {
+        assert_eq!(super::audit_reason(" spam in #general "), "spam in %23general");
+        assert_eq!(super::audit_reason("çay"), "%C3%A7ay");
     }
 
     #[test]

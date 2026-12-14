@@ -8,6 +8,7 @@ repository.workspace = true
 
 [dependencies]
 dirs.workspace = true
+http = "1"
 futures-util = { version = "0.3", default-features = false }
 jiff = "0.2"
 keyring = "4"

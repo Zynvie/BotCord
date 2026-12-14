@@ -113,17 +113,29 @@ impl RenderOnce for ChannelSidebar {
             .border_color(c.border)
             .rounded_tl(px(10.))
             .child(
+                // Like Discord, the server's name opens its menu.
                 div()
+                    .id("server-header")
                     .h(px(48.))
                     .flex_none()
                     .flex()
                     .items_center()
+                    .gap_2()
                     .px_4()
                     .border_b_1()
                     .border_color(c.border)
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_size(px(15.))
-                    .child(div().truncate().child(title.unwrap_or_else(|| "No server selected".into()))),
+                    .when_some(model.selected_guild, |this, guild| {
+                        let session = self.session.clone();
+                        this.cursor_pointer().hover(move |style| style.bg(c.hover)).on_click(move |event, window, cx| {
+                            let items = super::server_rail::server_menu(&session, guild, cx);
+                            let at = event.position() + point(px(0.), px(12.));
+                            context_menu::open(items, at, window, cx);
+                        })
+                    })
+                    .child(div().flex_1().truncate().child(title.unwrap_or_else(|| "No server selected".into())))
+                    .when(model.selected_guild.is_some(), |this| this.child(Icon::new(IconName::ChevronDown).size(px(16.)))),
             )
             .child(
                 // Ends above the floating user panel instead of scrolling behind it.
