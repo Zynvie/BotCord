@@ -281,6 +281,17 @@ pub fn replace_names(text: &str, custom: impl Fn(&str) -> Option<String>) -> Str
     out
 }
 
+/// The `:name` being typed at the end of `before` (the text before the
+/// cursor), for suggesting emoji: where its colon is and what follows it.
+/// Like Discord, it needs two characters and has to start a word.
+pub fn typed_name(before: &str) -> Option<(usize, &str)> {
+    let colon = before.rfind(':')?;
+    let query = &before[colon + 1..];
+    let starts_word = before[..colon].chars().next_back().is_none_or(char::is_whitespace);
+    let valid = query.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-' || c == '+');
+    (starts_word && valid && query.len() >= 2).then_some((colon, query))
+}
+
 /// The name of an emoji's Twemoji picture: its code points in hex joined by
 /// `-`, without the emoji variation selector unless it's a joined sequence.
 pub fn twemoji_name(text: &str) -> String {
@@ -290,7 +301,7 @@ pub fn twemoji_name(text: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{Category, Piece, by_name, entry, replace_names, search, split, twemoji_name};
+    use super::{Category, Piece, by_name, entry, replace_names, search, split, twemoji_name, typed_name};
 
     #[test]
     fn replaces_names() {
@@ -322,6 +333,16 @@ mod tests {
         assert_eq!(split("© 1"), vec![Piece::Text("© 1")]);
         assert_eq!(split("©️1️⃣"), vec![Piece::Emoji("©️"), Piece::Emoji("1️⃣")]);
         assert_eq!(split("❤"), vec![Piece::Emoji("❤")]);
+    }
+
+    #[test]
+    fn finds_typed_names() {
+        assert_eq!(typed_name("hi :jo"), Some((3, "jo")));
+        assert_eq!(typed_name(":thumbs_up"), Some((0, "thumbs_up")));
+        assert_eq!(typed_name("hi :j"), None);
+        assert_eq!(typed_name("hi :jo "), None);
+        assert_eq!(typed_name("12:30"), None);
+        assert_eq!(typed_name(":joy: :sm"), Some((6, "sm")));
     }
 
     #[test]

@@ -18,7 +18,7 @@ use botcord_core::{
 };
 use gpui_kit::assets::IconName;
 use gpui_kit::component::Icon;
-use gpui_kit::component::input::{InputEvent, MoveUp, Paste, Textarea, TextareaState};
+use gpui_kit::component::input::{Enter, Escape, IndentInline, InputEvent, MoveDown, MoveUp, Paste, Textarea, TextareaState};
 use gpui_kit::component::message_scroller::{MessageScroller, MessageScrollerState};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -50,9 +50,12 @@ use crate::{
     assets,
     messages::{History, HistoryChanged, LoadStatus, MessageStore},
     session::{SessionModel, Status},
+    settings::AppSettings,
     theme::ActiveColors,
 };
 
+/// The most emoji suggested for a `:name` being typed.
+const SUGGESTIONS: usize = 10;
 /// Space between the left edge and the message text, which the avatar sits in.
 const GUTTER: Pixels = px(72.);
 /// The message box's height with one line in it: the user panel's.
@@ -159,7 +162,17 @@ pub struct ChatView {
     /// Set while a paste with no files is sent on to the message box.
     typing_paste: bool,
     emoji_picker: Entity<EmojiPicker>,
+    /// Emoji for the `:name` being typed, offered over the message box.
+    suggesting: Option<Suggesting>,
     _subscriptions: Vec<Subscription>,
+}
+
+struct Suggesting {
+    /// Where the colon is in the message box.
+    start: usize,
+    query: SharedString,
+    items: Vec<emoji_picker::Item>,
+    selected: usize,
 }
 
 impl ChatView {
@@ -195,7 +208,7 @@ impl ChatView {
             cx.subscribe_in(&composer, window, |this, _, event: &InputEvent, window, cx| match event {
                 InputEvent::PressEnter { shift: false, .. } => this.submit(window, cx),
                 // For the character counter.
-                InputEvent::Change => cx.notify(),
+                InputEvent::Change => this.suggest(cx),
                 _ => {}
             }),
             cx.subscribe_in(&messages, window, |this, _, action: &MessageAction, window, cx| match action {
@@ -223,6 +236,7 @@ impl ChatView {
             _upload_error_timer: None,
             typing_paste: false,
             emoji_picker,
+            suggesting: None,
             _subscriptions: subscriptions,
         };
         this.follow_selection(window, cx);
@@ -517,9 +531,147 @@ impl ChatView {
         }
     }
 
+    /// Offers emoji for a `:name` typed just before the cursor.
+    fn suggest(&mut self, cx: &mut Context<Self>) {
+        cx.notify();
+        let composer = self.composer.read(cx);
+        let text = composer.value();
+        let before = &text[..composer.cursor().min(text.len())];
+        let Some((start, query)) = emoji::typed_name(before) else {
+            self.suggesting = None;
+            return;
+        };
+        if self.suggesting.as_ref().is_some_and(|suggesting| suggesting.start == start && suggesting.query == query) {
+            return;
+        }
+        let query: SharedString = query.to_owned().into();
+        let model = self.session.read(cx);
+        let servers = match (model.cache(), &model.status) {
+            (Some(cache), Status::Ready(user)) => guilds::server_emojis(cache, self.channel, Id::new(user.id), &model.guild_order),
+            _ => Vec::new(),
+        };
+        let items = emoji_picker::suggestions(&servers, &query, AppSettings::skin_tone(cx), SUGGESTIONS);
+        self.suggesting = (!items.is_empty()).then_some(Suggesting { start, query, items, selected: 0 });
+    }
+
+    /// Puts the suggestion in place of the `:name` typed, with a space after.
+    fn accept_suggestion(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(suggesting) = self.suggesting.take() else { return };
+        let Some(item) = suggesting.items.get(ix) else { return };
+        AppSettings::used_emoji(&item.key, cx);
+        let inserted = format!("{} ", item.text);
+        self.composer.update(cx, |composer, cx| {
+            let text = composer.value().to_string();
+            let cursor = composer.cursor().min(text.len());
+            let start = suggesting.start.min(cursor);
+            let value = format!("{}{inserted}{}", &text[..start], &text[cursor..]);
+            composer.set_value(value, window, cx);
+            let end = start + inserted.len();
+            composer.set_selections(vec![(end..end, false)], cx);
+            composer.focus(window, cx);
+        });
+        self.suggesting = None;
+        cx.notify();
+    }
+
+    fn move_suggestion(&mut self, by: isize, cx: &mut Context<Self>) -> bool {
+        let Some(suggesting) = &mut self.suggesting else { return false };
+        let count = suggesting.items.len() as isize;
+        suggesting.selected = (suggesting.selected as isize + by).rem_euclid(count) as usize;
+        cx.notify();
+        true
+    }
+
+    fn suggestion_down(&mut self, _: &MoveDown, _: &mut Window, cx: &mut Context<Self>) {
+        if self.move_suggestion(1, cx) {
+            cx.stop_propagation();
+        }
+    }
+
+    fn suggestion_enter(&mut self, enter: &Enter, window: &mut Window, cx: &mut Context<Self>) {
+        if !enter.shift && !enter.secondary && let Some(selected) = self.suggesting.as_ref().map(|suggesting| suggesting.selected) {
+            self.accept_suggestion(selected, window, cx);
+            cx.stop_propagation();
+        }
+    }
+
+    fn suggestion_tab(&mut self, _: &IndentInline, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(selected) = self.suggesting.as_ref().map(|suggesting| suggesting.selected) {
+            self.accept_suggestion(selected, window, cx);
+            cx.stop_propagation();
+        }
+    }
+
+    fn suggestion_escape(&mut self, _: &Escape, _: &mut Window, cx: &mut Context<Self>) {
+        if self.suggesting.take().is_some() {
+            cx.notify();
+            cx.stop_propagation();
+        }
+    }
+
+    fn render_suggestions(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+        let suggesting = self.suggesting.as_ref()?;
+        let c = cx.colors();
+        let rows = suggesting.items.iter().enumerate().map(|(ix, item)| {
+            let selected = ix == suggesting.selected;
+            div()
+                .id(("emoji-suggestion", ix))
+                .h(px(36.))
+                .px_2()
+                .flex()
+                .items_center()
+                .gap_2()
+                .rounded(px(4.))
+                .cursor_pointer()
+                .when(selected, |this| this.bg(c.selected))
+                .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                    if let Some(suggesting) = this.suggesting.as_mut().filter(|suggesting| *hovered && suggesting.selected != ix) {
+                        suggesting.selected = ix;
+                        cx.notify();
+                    }
+                }))
+                .on_click(cx.listener(move |this, _, window, cx| this.accept_suggestion(ix, window, cx)))
+                .child(emoji_picker::picture(item.picture.clone(), item.text.clone(), px(20.), false))
+                .child(div().flex_1().min_w_0().truncate().text_color(if selected { c.text } else { c.text_muted }).child(item.name.clone()))
+                .when_some(item.from.clone(), |this, from| {
+                    this.child(div().flex_none().max_w(px(200.)).truncate().text_size(px(12.)).text_color(c.text_muted).child(from))
+                })
+        });
+        Some(
+            div()
+                .id("emoji-suggestions")
+                .absolute()
+                .left_0()
+                .right_0()
+                .bottom_full()
+                .mb_2()
+                .p_2()
+                .occlude()
+                .rounded(px(8.))
+                .bg(c.sidebar)
+                .border_1()
+                .border_color(c.border)
+                .shadow_lg()
+                .child(
+                    div()
+                        .px_2()
+                        .pb_2()
+                        .text_size(px(12.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(c.text_muted)
+                        .child(format!("EMOJI MATCHING :{}", suggesting.query)),
+                )
+                .children(rows),
+        )
+    }
+
     /// Up in an empty box edits the bot's last message, as in Discord. It's
     /// caught on its way to the box, which would otherwise take it.
     fn composer_up(&mut self, _: &MoveUp, window: &mut Window, cx: &mut Context<Self>) {
+        if self.move_suggestion(-1, cx) {
+            cx.stop_propagation();
+            return;
+        }
         if !self.composer.read(cx).value().is_empty() {
             return;
         }
@@ -621,6 +773,10 @@ impl ChatView {
                 .py(COMPOSER_TEXT_PADDING)
                 .capture_key_down(cx.listener(Self::composer_key))
                 .capture_action(cx.listener(Self::composer_up))
+                .capture_action(cx.listener(Self::suggestion_down))
+                .capture_action(cx.listener(Self::suggestion_enter))
+                .capture_action(cx.listener(Self::suggestion_tab))
+                .capture_action(cx.listener(Self::suggestion_escape))
                 .capture_action(cx.listener(Self::paste))
                 .child(Textarea::new(&self.composer).appearance(false))
         } else {
@@ -700,10 +856,12 @@ impl ChatView {
                         .with_tooltip("emoji-button-tip", Tooltip::text("Select emoji")),
                 )
         });
+        let suggestions = if can_send { self.render_suggestions(cx) } else { None };
         // Bottom edge and height line up with the user panel on the left.
         div().flex_none().px_4().pb(px(8.)).children(error).children(reply_bar).child(
             div()
                 .relative()
+                .children(suggestions)
                 .min_h(COMPOSER_HEIGHT)
                 .flex()
                 .flex_col()

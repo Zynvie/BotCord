@@ -6,7 +6,7 @@ use std::{cell::Cell, collections::HashMap, rc::Rc};
 
 use botcord_core::{
     emoji::{self, Category},
-    guilds::{self, GuildSummary, ServerEmojis},
+    guilds::{self, GuildSummary, ServerEmoji, ServerEmojis},
     messages,
 };
 use gpui_kit::assets::IconName;
@@ -44,19 +44,19 @@ pub enum PickerEvent {
 
 /// One emoji in the grid.
 #[derive(Clone)]
-struct Item {
+pub(super) struct Item {
     /// What goes in the message box.
-    text: SharedString,
+    pub text: SharedString,
     /// How it's kept in the recent emoji: a Unicode emoji without its skin
     /// tone, or a custom emoji written out.
-    key: SharedString,
+    pub key: SharedString,
     /// Its picture, or `None` to draw the text.
-    picture: Option<SharedString>,
+    pub picture: Option<SharedString>,
     /// The picture moving, for animated custom emoji under the pointer.
     moving: Option<SharedString>,
-    name: SharedString,
+    pub name: SharedString,
     /// The server a custom emoji is from.
-    from: Option<SharedString>,
+    pub from: Option<SharedString>,
     usable: bool,
 }
 
@@ -182,19 +182,8 @@ impl EmojiPicker {
                 .emoji
                 .iter()
                 .map(|emoji| {
-                    let code = emoji.code();
-                    // `:name:` if that's the one it turns into when sent.
-                    let text = if names.get(&emoji.name) == Some(&code) { format!(":{}:", emoji.name) } else { code.clone() };
-                    let item = Item {
-                        text: text.into(),
-                        key: code.clone().into(),
-                        picture: Some(messages::emoji_url(emoji.id, false, 64).into()),
-                        moving: emoji.animated.then(|| messages::emoji_url(emoji.id, true, 64).into()),
-                        name: format!(":{}:", emoji.name).into(),
-                        from: Some(from.clone()),
-                        usable: emoji.usable,
-                    };
-                    by_code.insert(code, item.clone());
+                    let item = custom_item(emoji, &from, &names);
+                    by_code.insert(emoji.code(), item.clone());
                     item
                 })
                 .collect();
@@ -617,7 +606,7 @@ fn emoji_cell(item: &Item, at: (usize, usize), picker: WeakEntity<EmojiPicker>, 
 
 /// An emoji's picture, or its text if there isn't one; gray if it can't
 /// be used.
-fn picture(picture: Option<SharedString>, text: SharedString, side: Pixels, gray: bool) -> AnyElement {
+pub(super) fn picture(picture: Option<SharedString>, text: SharedString, side: Pixels, gray: bool) -> AnyElement {
     match picture {
         Some(picture) => img(picture).size(side).flex_none().object_fit(ObjectFit::Contain).grayscale(gray).into_any_element(),
         None => div().text_size(side * 0.8).child(text).into_any_element(),
@@ -639,6 +628,44 @@ fn server_icon(guild: &GuildSummary, cx: &App) -> impl IntoElement {
             .text_color(c.text)
             .child(guilds::initials(&guild.name)),
     }
+}
+
+fn custom_item(emoji: &ServerEmoji, from: &SharedString, names: &HashMap<String, String>) -> Item {
+    let code = emoji.code();
+    // `:name:` if that's the one it turns into when sent.
+    let text = if names.get(&emoji.name) == Some(&code) { format!(":{}:", emoji.name) } else { code.clone() };
+    Item {
+        text: text.into(),
+        key: code.into(),
+        picture: Some(messages::emoji_url(emoji.id, false, 64).into()),
+        moving: emoji.animated.then(|| messages::emoji_url(emoji.id, true, 64).into()),
+        name: format!(":{}:", emoji.name).into(),
+        from: Some(from.clone()),
+        usable: emoji.usable,
+    }
+}
+
+/// Emoji named like `query`, for the suggestions over the message box:
+/// server emoji that can be used, then Unicode ones, names starting with it
+/// before names containing it.
+pub(super) fn suggestions(servers: &[ServerEmojis], query: &str, tone: u8, limit: usize) -> Vec<Item> {
+    let query = query.to_lowercase();
+    let names = custom_names(servers);
+    let mut custom: Vec<(bool, Item)> = servers
+        .iter()
+        .flat_map(|server| {
+            let from: SharedString = server.guild.name.clone().into();
+            let names = &names;
+            let query = &query;
+            server.emoji.iter().filter(|emoji| emoji.usable).filter_map(move |emoji| {
+                let name = emoji.name.to_lowercase();
+                name.contains(query.as_str()).then(|| (!name.starts_with(query.as_str()), custom_item(emoji, &from, names)))
+            })
+        })
+        .collect();
+    custom.sort_by_key(|(later, _)| *later);
+    let unicode = emoji::search(&query, limit).into_iter().map(|entry| unicode_item(entry, tone)).filter(|item| item.picture.is_some());
+    custom.into_iter().map(|(_, item)| item).chain(unicode).take(limit).collect()
 }
 
 fn unicode_item(entry: &emoji::Emoji, tone: u8) -> Item {
