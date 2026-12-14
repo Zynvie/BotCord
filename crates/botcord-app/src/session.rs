@@ -13,6 +13,7 @@ use botcord_core::{
     dms::{self, DmChannel, Dms},
     guilds::{self, SidebarChannel},
     messages::{Author, ChatMessage},
+    places::{self, Place, Places},
     presence::BotPresence,
     threads::{self, Thread},
     session::{self, Api, BotUser, Cache, EventReceiver, LoginError, PrivilegedIntents, Session, SessionEvent},
@@ -381,6 +382,7 @@ impl SessionModel {
         self.home = false;
         self.load_members(guild);
         self.read_open(cx);
+        self.save_later(cx);
         cx.notify();
     }
 
@@ -403,12 +405,15 @@ impl SessionModel {
             return self.selected_dm;
         }
         let guild = self.selected_guild?;
-        if let Some(channel) = self.selected_channels.get(&guild) {
+        let (Status::Ready(user), Some(cache)) = (&self.status, self.cache()) else {
+            return self.selected_channels.get(&guild).copied();
+        };
+        // One saved last time may have been deleted since.
+        if let Some(channel) = self.selected_channels.get(&guild)
+            && cache.channel(*channel).is_some()
+        {
             return Some(*channel);
         }
-        let (Status::Ready(user), Some(cache)) = (&self.status, self.cache()) else {
-            return None;
-        };
         guilds::sidebar(cache, guild, Id::new(user.id))
             .into_iter()
             .flat_map(|group| group.channels)
@@ -424,6 +429,7 @@ impl SessionModel {
             self.selected_dm = self.dms.list().first().map(|dm| Id::new(dm.channel));
         }
         self.read_open(cx);
+        self.save_later(cx);
         cx.notify();
     }
 
@@ -432,6 +438,7 @@ impl SessionModel {
         self.home = true;
         self.selected_dm = Some(channel);
         self.read_open(cx);
+        self.save_later(cx);
         cx.notify();
     }
 
@@ -513,6 +520,7 @@ impl SessionModel {
             }
             self.selected_channels.insert(guild, channel);
             self.read_open(cx);
+            self.save_later(cx);
             cx.notify();
         }
     }
@@ -736,18 +744,36 @@ impl SessionModel {
         }
     }
 
-    /// Writes what was read, and the DM list, after a moment's quiet.
+    /// Writes what was read, the DM list and where the app is, after a
+    /// moment's quiet.
     fn save_later(&mut self, cx: &mut Context<Self>) {
         self.save_unread = Some(cx.spawn(async move |this, cx| {
             cx.background_executor().timer(Duration::from_secs(2)).await;
-            let Ok((read, dms)) = this.update(cx, |this, _| (this.unread.snapshot(), this.dms.snapshot())) else { return };
-            let saved = session::runtime().spawn_blocking(move || unread::save(read).and_then(|()| dms::save(dms))).await;
+            let Ok((read, dms, places)) = this.update(cx, |this, _| (this.unread.snapshot(), this.dms.snapshot(), this.places())) else { return };
+            let saved = session::runtime()
+                .spawn_blocking(move || {
+                    unread::save(read)?;
+                    dms::save(dms)?;
+                    match places {
+                        Some(places) => places::save(places),
+                        None => Ok(()),
+                    }
+                })
+                .await;
             match saved {
                 Ok(Ok(())) => {}
                 Ok(Err(error)) => tracing::warn!(%error, "could not save read states and DMs"),
                 Err(error) => tracing::warn!(%error, "could not save read states and DMs"),
             }
         }));
+    }
+
+    /// Where the app is, to come back to it next time.
+    fn places(&self) -> Option<(u64, Places)> {
+        let bot = self.viewer()?.get();
+        let mut channels: Vec<_> = self.selected_channels.iter().map(|(guild, channel)| Place { guild: guild.get(), channel: channel.get() }).collect();
+        channels.sort_by_key(|place| place.guild);
+        Some((bot, Places { guild: self.selected_guild.map(Id::get), home: self.home, dm: self.selected_dm.map(Id::get), channels }))
     }
 
     /// Whether a server has channels with something new, and how many times
@@ -891,9 +917,13 @@ impl SessionModel {
                 if self.viewer() != Some(ready.user.id) {
                     self.unread = Unreads::load(ready.user.id.get());
                     self.dms = Dms::load(ready.user.id.get());
-                    self.selected_dm = None;
-                    self.home = false;
                     self.new_since = None;
+                    // Back where this bot was left, as far as it still exists.
+                    let places = Places::load(ready.user.id.get());
+                    self.selected_guild = places.guild.and_then(Id::new_checked).filter(|guild| self.guild_order.contains(guild));
+                    self.selected_channels = places.channels.iter().filter_map(|place| Some((Id::new_checked(place.guild)?, Id::new_checked(place.channel)?))).collect();
+                    self.selected_dm = places.dm.filter(|dm| self.dms.get(*dm).is_some()).and_then(Id::new_checked);
+                    self.home = places.home;
                 }
                 let user = BotUser::from(&ready.user);
                 // The bot may have been renamed or verified since it was saved.

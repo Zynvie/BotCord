@@ -20,6 +20,7 @@ pub mod guilds;
 pub mod markdown;
 pub mod members;
 pub mod messages;
+pub mod places;
 pub mod presence;
 pub mod session;
 pub mod settings;
