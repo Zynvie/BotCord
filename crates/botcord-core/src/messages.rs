@@ -4,7 +4,10 @@ use jiff::{Timestamp, Zoned, civil::Date, tz::TimeZone};
 
 use crate::embeds::{self, Attachment, Embed};
 use twilight_model::{
-    channel::{Message, message::MessageType},
+    channel::{
+        Message,
+        message::{EmojiReactionType, MessageType},
+    },
     id::{
         Id,
         marker::{ChannelMarker, GuildMarker, MessageMarker, RoleMarker, UserMarker},
@@ -53,6 +56,7 @@ pub struct ChatMessage {
     pub attachments: Vec<Attachment>,
     pub embeds: Vec<Embed>,
     pub stickers: Vec<Sticker>,
+    pub reactions: Vec<Reaction>,
     /// The names of the people it mentions, as Discord sent them, for when
     /// the cache doesn't know them.
     pub mentions: Vec<(Id<UserMarker>, String)>,
@@ -120,6 +124,100 @@ fn author(message: &Message) -> Author {
     Author { id: user.id, name, avatar_url, bot: user.bot }
 }
 
+/// An emoji a message was reacted with.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum ReactionEmoji {
+    Unicode(String),
+    /// A server's emoji. The name is empty if the emoji was deleted.
+    Custom { id: u64, name: String, animated: bool },
+}
+
+impl ReactionEmoji {
+    pub fn from_discord(emoji: &EmojiReactionType) -> Self {
+        match emoji {
+            EmojiReactionType::Unicode { name } => ReactionEmoji::Unicode(name.clone()),
+            EmojiReactionType::Custom { id, name, animated } => {
+                ReactionEmoji::Custom { id: id.get(), name: name.clone().unwrap_or_default(), animated: *animated }
+            }
+        }
+    }
+
+    /// A Unicode emoji, or a server emoji written as `<:name:id>`.
+    pub fn parse(text: &str) -> Option<Self> {
+        if let Some(code) = text.strip_prefix('<').and_then(|text| text.strip_suffix('>')) {
+            let (animated, code) = match code.strip_prefix("a:") {
+                Some(code) => (true, code),
+                None => (false, code.strip_prefix(':')?),
+            };
+            let (name, id) = code.split_once(':')?;
+            return Some(ReactionEmoji::Custom { id: id.parse().ok()?, name: name.to_owned(), animated });
+        }
+        (!text.is_empty()).then(|| ReactionEmoji::Unicode(text.to_owned()))
+    }
+
+    /// How it goes in a request's path: the emoji itself, or `name:id`.
+    pub fn path(&self) -> String {
+        match self {
+            ReactionEmoji::Unicode(emoji) => emoji.clone(),
+            ReactionEmoji::Custom { id, name, .. } => format!("{name}:{id}"),
+        }
+    }
+
+    /// Its name as Discord shows it, like `:joy:`.
+    pub fn label(&self) -> String {
+        match self {
+            ReactionEmoji::Unicode(emoji) => match crate::emoji::entry(emoji) {
+                Some(entry) => format!(":{}:", entry.name()),
+                None => emoji.clone(),
+            },
+            ReactionEmoji::Custom { name, .. } if name.is_empty() => ":unknown:".into(),
+            ReactionEmoji::Custom { name, .. } => format!(":{name}:"),
+        }
+    }
+}
+
+/// One emoji's reactions on a message.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Reaction {
+    pub emoji: ReactionEmoji,
+    pub count: u64,
+    /// Whether the bot reacted with it.
+    pub me: bool,
+}
+
+/// Counts one reaction added or taken away. `mine` is whether it's the
+/// bot's own: shown as soon as it's clicked, so the gateway's word on it
+/// afterwards changes nothing.
+pub fn react(reactions: &mut Vec<Reaction>, emoji: &ReactionEmoji, add: bool, mine: bool) {
+    let found = reactions.iter().position(|reaction| reaction.emoji == *emoji);
+    if add {
+        let ix = found.unwrap_or_else(|| {
+            reactions.push(Reaction { emoji: emoji.clone(), count: 0, me: false });
+            reactions.len() - 1
+        });
+        let reaction = &mut reactions[ix];
+        if mine {
+            if reaction.me {
+                return;
+            }
+            reaction.me = true;
+        }
+        reaction.count += 1;
+    } else if let Some(ix) = found {
+        let reaction = &mut reactions[ix];
+        if mine {
+            if !reaction.me {
+                return;
+            }
+            reaction.me = false;
+        }
+        reaction.count = reaction.count.saturating_sub(1);
+        if reaction.count == 0 {
+            reactions.remove(ix);
+        }
+    }
+}
+
 impl ChatMessage {
     pub fn from_message(message: &Message) -> Self {
         let body = match system_text(message.kind) {
@@ -139,6 +237,15 @@ impl ChatMessage {
             attachments: message.attachments.iter().map(Attachment::from_discord).collect(),
             embeds: embeds::embeds(&message.embeds),
             stickers: message.sticker_items.iter().map(Sticker::from_discord).collect(),
+            reactions: message
+                .reactions
+                .iter()
+                .map(|reaction| Reaction {
+                    emoji: ReactionEmoji::from_discord(&reaction.emoji),
+                    count: reaction.count,
+                    me: reaction.me || reaction.me_burst,
+                })
+                .collect(),
             mentions: mention_names(message),
         }
     }
@@ -609,6 +716,7 @@ mod tests {
             attachments: Vec::new(),
             embeds: Vec::new(),
             stickers: Vec::new(),
+            reactions: Vec::new(),
             mentions: Vec::new(),
         }
     }
@@ -721,6 +829,26 @@ mod tests {
         assert_eq!(format_mention_timestamp(seconds, 'F', now, &tz), "Monday, December 14, 2026 at 9:30 AM");
         assert_eq!(format_mention_timestamp(seconds, 'R', now, &tz), "2 hours ago");
         assert_eq!(format_mention_timestamp(seconds + 3 * 86_400, 'R', now, &tz), "in 2 days");
+    }
+
+    #[test]
+    fn counts_reactions() {
+        let joy = ReactionEmoji::Unicode("😂".into());
+        let mut reactions = Vec::new();
+        react(&mut reactions, &joy, true, false);
+        react(&mut reactions, &joy, true, true);
+        // The gateway telling of the bot's own reaction again.
+        react(&mut reactions, &joy, true, true);
+        assert_eq!(reactions, vec![Reaction { emoji: joy.clone(), count: 2, me: true }]);
+        react(&mut reactions, &joy, false, true);
+        react(&mut reactions, &joy, false, false);
+        assert!(reactions.is_empty());
+        assert_eq!(
+            ReactionEmoji::parse("<a:E_Rogue_Sword:945816883838451723>"),
+            Some(ReactionEmoji::Custom { id: 945816883838451723, name: "E_Rogue_Sword".into(), animated: true })
+        );
+        assert_eq!(ReactionEmoji::parse("<:x:1>").unwrap().path(), "x:1");
+        assert_eq!(joy.label(), ":joy:");
     }
 
     #[test]

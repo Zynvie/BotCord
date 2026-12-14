@@ -7,7 +7,7 @@ use std::{cell::Cell, collections::HashMap, rc::Rc};
 use botcord_core::{
     emoji::{self, Category},
     guilds::{self, GuildSummary, ServerEmoji, ServerEmojis},
-    messages::{self, Sticker},
+    messages::{self, ReactionEmoji, Sticker},
 };
 use gpui_kit::assets::IconName;
 use gpui_kit::component::Icon;
@@ -15,7 +15,10 @@ use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::scroll::{Scrollbar, ScrollbarMode};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use twilight_model::id::{Id, marker::ChannelMarker};
+use twilight_model::id::{
+    Id,
+    marker::{ChannelMarker, MessageMarker},
+};
 
 use crate::{
     assets,
@@ -42,6 +45,8 @@ pub enum PickerEvent {
     Picked { text: SharedString, close: bool },
     /// Send this sticker now, with what's in the message box.
     Sticker(Sticker),
+    /// React to a message with this emoji.
+    React { channel: Id<ChannelMarker>, message: Id<MessageMarker>, emoji: ReactionEmoji },
     Closed,
 }
 
@@ -117,6 +122,9 @@ pub struct EmojiPicker {
     /// Views for the stickers shown, dropped when it closes so they stop.
     sticker_views: HashMap<u64, Entity<StickerView>>,
     hovered_sticker: Option<Sticker>,
+    /// The message being reacted to, and where the picker opened for it,
+    /// or `None` when picking for the message box.
+    reacting: Option<(Id<ChannelMarker>, Id<MessageMarker>, Point<Pixels>)>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -159,6 +167,7 @@ impl EmojiPicker {
             stickers: None,
             sticker_views: HashMap::new(),
             hovered_sticker: None,
+            reacting: None,
             _subscriptions: subscriptions,
         }
     }
@@ -179,10 +188,11 @@ impl EmojiPicker {
 
     /// Opens it on `tab`, switches to `tab`, or closes it if `tab` is open.
     pub fn toggle(&mut self, channel: Option<Id<ChannelMarker>>, tab: Tab, window: &mut Window, cx: &mut Context<Self>) {
-        if self.open && self.tab == tab {
+        if self.open && self.tab == tab && self.reacting.is_none() {
             self.close(cx);
             return;
         }
+        self.reacting = None;
         self.tab = tab;
         self.open = true;
         self.channel = channel;
@@ -195,6 +205,13 @@ impl EmojiPicker {
         self.build(cx);
         self.list.scroll_to(ListOffset::default());
         cx.notify();
+    }
+
+    /// Opens it at `at` to pick an emoji to react to a message with.
+    pub fn react_to(&mut self, channel: Id<ChannelMarker>, message: Id<MessageMarker>, at: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
+        self.open = false;
+        self.toggle(Some(channel), Tab::Emoji, window, cx);
+        self.reacting = Some((channel, message, at));
     }
 
     pub fn close(&mut self, cx: &mut Context<Self>) {
@@ -328,7 +345,16 @@ impl EmojiPicker {
             return;
         }
         AppSettings::used_emoji(&item.key, cx);
-        cx.emit(PickerEvent::Picked { text: item.text.clone(), close });
+        if let Some((channel, message, _)) = self.reacting {
+            // A server emoji's key is it written out, a Unicode one's text
+            // has the skin tone in it.
+            let emoji = if item.key.starts_with('<') { &item.key } else { &item.text };
+            if let Some(emoji) = ReactionEmoji::parse(emoji) {
+                cx.emit(PickerEvent::React { channel, message, emoji });
+            }
+        } else {
+            cx.emit(PickerEvent::Picked { text: item.text.clone(), close });
+        }
         if close {
             self.close(cx);
         } else {
@@ -406,7 +432,7 @@ impl Render for EmojiPicker {
                 }
             }))
             .relative()
-            .child(self.render_tabs(cx))
+            .when(self.reacting.is_none(), |this| this.child(self.render_tabs(cx)))
             .child(self.render_top(cx))
             .when(self.tab == Tab::Emoji, |this| {
                 this.child(div().flex_1().min_h_0().flex().child(self.render_rail(cx)).child(self.render_grid(cx)))
@@ -415,15 +441,13 @@ impl Render for EmojiPicker {
             })
             .when(self.tab == Tab::Stickers, |this| this.child(self.render_stickers(cx)).child(self.render_sticker_preview(cx)));
 
-        // Above the button, its right edge level with the message box's.
-        deferred(
-            anchored()
-                .attach(button, Anchor::TopRight)
-                .anchor(Anchor::BottomRight)
-                .offset(point(px(16.), px(-24.)))
-                .snap_to_window_with_margin(px(8.))
-                .child(panel),
-        )
+        // Above the button, its right edge level with the message box's,
+        // or by the message when reacting.
+        let place = match self.reacting {
+            Some((_, _, at)) => anchored().position(at).anchor(Anchor::TopRight).offset(point(px(-8.), px(0.))),
+            None => anchored().attach(button, Anchor::TopRight).anchor(Anchor::BottomRight).offset(point(px(16.), px(-24.))),
+        };
+        deferred(place.snap_to_window_with_margin(px(8.)).child(panel))
         .with_priority(4)
         .into_any_element()
     }

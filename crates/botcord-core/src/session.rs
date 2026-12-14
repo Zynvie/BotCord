@@ -14,11 +14,12 @@ use twilight_gateway::{Event, EventTypeFlags, Intents, Message as GatewayMessage
 use twilight_http::{
     Client,
     error::ErrorType,
-    request::{Method, RequestBuilder},
+    request::{Method, RequestBuilder, channel::reaction::RequestReactionType},
     response::marker::EmptyBody,
 };
 
 use crate::devtools::{ApiSource, recorder};
+use crate::messages::ReactionEmoji;
 use twilight_model::{
     http::attachment::Attachment,
     channel::{
@@ -40,8 +41,12 @@ use twilight_model::{
 };
 
 /// What every bot can ask for.
-/// Server emoji and sticker changes come with `GUILD_EMOJIS_AND_STICKERS`.
-const BASE_INTENTS: Intents = Intents::GUILDS.union(Intents::GUILD_MESSAGES).union(Intents::GUILD_EMOJIS_AND_STICKERS);
+/// Server emoji and sticker changes come with `GUILD_EMOJIS_AND_STICKERS`,
+/// and reactions as they happen with `GUILD_MESSAGE_REACTIONS`.
+const BASE_INTENTS: Intents = Intents::GUILDS
+    .union(Intents::GUILD_MESSAGES)
+    .union(Intents::GUILD_EMOJIS_AND_STICKERS)
+    .union(Intents::GUILD_MESSAGE_REACTIONS);
 
 /// The intents Discord only gives a bot once they're turned on for it in the
 /// Developer Portal. BotCord asks for those it has and works without the rest.
@@ -315,6 +320,9 @@ pub trait Api: Send + Sync + 'static {
     /// Deletes a message: the bot's own, or anyone's with Manage Messages.
     fn delete_message(&self, channel: Id<ChannelMarker>, message: Id<MessageMarker>) -> ApiFuture<()>;
 
+    /// Reacts to a message as the bot, or takes the bot's reaction back.
+    fn react(&self, channel: Id<ChannelMarker>, message: Id<MessageMarker>, emoji: ReactionEmoji, add: bool) -> ApiFuture<()>;
+
     /// Someone's account, with what the gateway leaves out: their banner
     /// and color.
     fn user(&self, user: Id<UserMarker>) -> ApiFuture<User>;
@@ -494,6 +502,24 @@ impl Api for HttpApi {
         })
     }
 
+    fn react(&self, channel: Id<ChannelMarker>, message: Id<MessageMarker>, emoji: ReactionEmoji, add: bool) -> ApiFuture<()> {
+        let client = self.0.clone();
+        Box::pin(async move {
+            let request = match &emoji {
+                ReactionEmoji::Unicode(name) => RequestReactionType::Unicode { name },
+                ReactionEmoji::Custom { id, name, .. } => {
+                    RequestReactionType::Custom { id: Id::new((*id).max(1)), name: (!name.is_empty()).then_some(name.as_str()) }
+                }
+            };
+            if add {
+                client.create_reaction(channel, message, &request).await.map_err(api_error)?;
+            } else {
+                client.delete_current_user_reaction(channel, message, &request).await.map_err(api_error)?;
+            }
+            Ok(())
+        })
+    }
+
     fn user(&self, user: Id<UserMarker>) -> ApiFuture<User> {
         let client = self.0.clone();
         Box::pin(async move { client.user(user).await.map_err(api_error)?.model().await.map_err(model_error) })
@@ -659,6 +685,12 @@ impl Api for RecordingApi {
     fn delete_message(&self, channel: Id<ChannelMarker>, message: Id<MessageMarker>) -> ApiFuture<()> {
         let call = self.0.delete_message(channel, message);
         record(ApiSource::App, "DELETE", format!("channels/{channel}/messages/{message}"), None, call, |()| (Some(204), None))
+    }
+
+    fn react(&self, channel: Id<ChannelMarker>, message: Id<MessageMarker>, emoji: ReactionEmoji, add: bool) -> ApiFuture<()> {
+        let path = format!("channels/{channel}/messages/{message}/reactions/{}/@me", emoji.path());
+        let call = self.0.react(channel, message, emoji, add);
+        record(ApiSource::App, if add { "PUT" } else { "DELETE" }, path, None, call, |()| (Some(204), None))
     }
 
     fn user(&self, user: Id<UserMarker>) -> ApiFuture<User> {

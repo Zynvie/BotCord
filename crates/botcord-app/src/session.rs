@@ -320,9 +320,13 @@ impl SessionModel {
             Event::MessageCreate(_)
             | Event::MessageUpdate(_)
             | Event::MessageDelete(_)
-            | Event::MessageDeleteBulk(_) => {
+            | Event::MessageDeleteBulk(_)
+            | Event::ReactionAdd(_)
+            | Event::ReactionRemove(_)
+            | Event::ReactionRemoveAll(_)
+            | Event::ReactionRemoveEmoji(_) => {
                 // Only the chat shows messages, and it listens to the store.
-                self.messages.update(cx, |messages, cx| messages.handle(&event, cx));
+                self.messages.update(cx, |messages, cx| messages.handle(&event, me, cx));
                 return;
             }
             // Only the member list shows these, and it listens for

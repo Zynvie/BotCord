@@ -86,6 +86,16 @@ pub fn can_manage_messages(cache: &Cache, channel: Id<ChannelMarker>, viewer: Id
     cache.permissions().in_channel(viewer, channel).is_ok_and(|permissions| permissions.contains(Permissions::MANAGE_MESSAGES))
 }
 
+/// Whether `viewer` may add new reactions in a channel. In DMs it always may.
+pub fn can_react(cache: &Cache, channel: Id<ChannelMarker>, viewer: Id<UserMarker>) -> bool {
+    if cache.channel(channel).is_some_and(|channel| channel.guild_id.is_none()) {
+        return true;
+    }
+    cache.permissions().in_channel(viewer, channel).is_ok_and(|permissions| {
+        permissions.contains(Permissions::ADD_REACTIONS | Permissions::READ_MESSAGE_HISTORY)
+    })
+}
+
 /// The channels `viewer` can see in a server, grouped by category in
 /// Discord's order.
 pub fn sidebar(cache: &Cache, guild: Id<GuildMarker>, viewer: Id<UserMarker>) -> Vec<ChannelGroup> {

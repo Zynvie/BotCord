@@ -5,7 +5,7 @@
 use std::{collections::HashMap, sync::Arc};
 
 use botcord_core::{
-    messages::{self, Author, Body, ChatMessage, ReplyPreview, Sticker},
+    messages::{self, Author, Body, ChatMessage, Reaction, ReactionEmoji, ReplyPreview, Sticker},
     embeds::{self, Attachment},
     session::{self, Api, ApiError, ReplyTo, Upload},
 };
@@ -15,7 +15,7 @@ use twilight_model::{
     gateway::event::Event,
     id::{
         Id,
-        marker::{ChannelMarker, MessageMarker},
+        marker::{ChannelMarker, MessageMarker, UserMarker},
     },
 };
 
@@ -68,6 +68,11 @@ pub struct History {
 }
 
 impl History {
+    fn message_mut(&mut self, id: Id<MessageMarker>) -> Option<&mut ChatMessage> {
+        let ix = self.messages.binary_search_by_key(&id, |m| m.id).ok()?;
+        self.messages.get_mut(ix)
+    }
+
     fn new() -> Self {
         Self {
             messages: Vec::new(),
@@ -195,6 +200,7 @@ impl MessageStore {
                 .collect(),
             embeds: Vec::new(),
             stickers: stickers.clone(),
+            reactions: Vec::new(),
             mentions: Vec::new(),
         };
         let reply = reply.map(|(reply, _)| reply);
@@ -327,6 +333,31 @@ impl MessageStore {
         }, cx);
     }
 
+    /// Reacts as the bot, or takes its reaction back, showing it straight
+    /// away and undoing it if Discord says no.
+    pub fn react(&mut self, channel: Id<ChannelMarker>, id: Id<MessageMarker>, emoji: ReactionEmoji, add: bool, cx: &mut Context<Self>) {
+        let Some(api) = self.api.clone() else { return };
+        let Some(history) = self.channels.get_mut(&channel) else { return };
+        let Some(message) = history.message_mut(id) else { return };
+        messages::react(&mut message.reactions, &emoji, add, true);
+        history.action_error = None;
+        cx.emit(HistoryChanged(channel));
+        let request = session::runtime().spawn(api.react(channel, id, emoji.clone(), add));
+        self.after(channel, request, move |history, result| {
+            if let Err(error) = result {
+                tracing::warn!(%error, %channel, "could not react");
+                if let Some(message) = history.message_mut(id) {
+                    messages::react(&mut message.reactions, &emoji, !add, true);
+                }
+                let text = match error {
+                    ApiError::Forbidden => "The bot doesn't have permission to react here.".into(),
+                    error => format!("Couldn't react: {error}"),
+                };
+                history.action_error = Some(text.into());
+            }
+        }, cx);
+    }
+
     pub fn dismiss_error(&mut self, channel: Id<ChannelMarker>, cx: &mut Context<Self>) {
         if let Some(history) = self.channels.get_mut(&channel)
             && history.action_error.take().is_some()
@@ -435,9 +466,48 @@ impl MessageStore {
     }
 
     /// Applies a live event to the channels already open. Messages in other
-    /// channels are fetched when those open.
-    pub fn handle(&mut self, event: &Event, cx: &mut Context<Self>) {
+    /// channels are fetched when those open. `me` is the bot, whose own
+    /// reactions are already shown.
+    pub fn handle(&mut self, event: &Event, me: Option<Id<UserMarker>>, cx: &mut Context<Self>) {
+        let reaction = |history: &mut History, message: Id<MessageMarker>, change: &dyn Fn(&mut Vec<Reaction>)| -> bool {
+            match history.message_mut(message) {
+                Some(message) => {
+                    change(&mut message.reactions);
+                    true
+                }
+                None => false,
+            }
+        };
         let channel = match event {
+            Event::ReactionAdd(_) | Event::ReactionRemove(_) => {
+                let (add, added) = match event {
+                    Event::ReactionAdd(add) => (&add.0, true),
+                    Event::ReactionRemove(remove) => (&remove.0, false),
+                    _ => return,
+                };
+                let Some(history) = self.channels.get_mut(&add.channel_id) else { return };
+                let emoji = ReactionEmoji::from_discord(&add.emoji);
+                let mine = Some(add.user_id) == me;
+                if !reaction(history, add.message_id, &|reactions| messages::react(reactions, &emoji, added, mine)) {
+                    return;
+                }
+                add.channel_id
+            }
+            Event::ReactionRemoveAll(removed) => {
+                let Some(history) = self.channels.get_mut(&removed.channel_id) else { return };
+                if !reaction(history, removed.message_id, &|reactions| reactions.clear()) {
+                    return;
+                }
+                removed.channel_id
+            }
+            Event::ReactionRemoveEmoji(removed) => {
+                let Some(history) = self.channels.get_mut(&removed.channel_id) else { return };
+                let emoji = ReactionEmoji::from_discord(&removed.emoji);
+                if !reaction(history, removed.message_id, &|reactions| reactions.retain(|reaction| reaction.emoji != emoji)) {
+                    return;
+                }
+                removed.channel_id
+            }
             Event::MessageCreate(create) => {
                 let Some(history) = self.channels.get_mut(&create.message.channel_id) else { return };
                 let message = ChatMessage::from_message(&create.message);
@@ -505,6 +575,7 @@ mod tests {
             attachments: Vec::new(),
             embeds: Vec::new(),
             stickers: Vec::new(),
+            reactions: Vec::new(),
             mentions: Vec::new(),
         }
     }

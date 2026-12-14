@@ -13,7 +13,7 @@ use botcord_core::{
     guilds::{self, SidebarChannel},
     members,
     embeds, emoji,
-    messages::{self, Author, Body, ChatMessage, ReplyPreview, Segment, Sticker},
+    messages::{self, Author, Body, ChatMessage, ReactionEmoji, ReplyPreview, Segment, Sticker},
     session::{self, Cache, MAX_UPLOADS, ReplyTo},
 };
 use gpui_kit::assets::IconName;
@@ -74,6 +74,8 @@ const AVATAR_CENTER: Pixels = px(36.);
 enum MessageAction {
     Reply(Rc<ChatMessage>),
     Delete(Rc<ChatMessage>),
+    /// Open the emoji picker at `at` to react to the message.
+    React(Rc<ChatMessage>, Point<Pixels>),
     /// Editing finished, so the message box can have the keyboard back.
     EditEnded,
 }
@@ -203,6 +205,10 @@ impl ChatView {
                     });
                     cx.notify();
                 }
+                PickerEvent::React { channel, message, emoji } => {
+                    let (channel, message, emoji) = (*channel, *message, emoji.clone());
+                    this.store.update(cx, |store, cx| store.react(channel, message, emoji, true, cx));
+                }
                 PickerEvent::Sticker(sticker) => {
                     this.send(vec![sticker.clone()], window, cx);
                     this.composer.update(cx, |composer, cx| composer.focus(window, cx));
@@ -221,6 +227,10 @@ impl ChatView {
                     let message = message.clone();
                     let look = look(&message.author, this.session.read(cx).selected_guild, &this.session, cx);
                     this.delete.update(cx, |delete, cx| delete.show(message, look, window, cx));
+                }
+                MessageAction::React(message, at) => {
+                    let (channel, id, at) = (message.channel_id, message.id, *at);
+                    this.emoji_picker.update(cx, |picker, cx| picker.react_to(channel, id, at, window, cx));
                 }
                 MessageAction::EditEnded => this.composer.update(cx, |composer, cx| composer.focus(window, cx)),
             }),
@@ -1228,11 +1238,13 @@ impl MessagesView {
         let channel_id = channel.id;
         let model = self.session.read(cx);
         let bot = model.viewer();
-        let (can_send, can_manage) = match (model.cache(), bot) {
-            (Some(cache), Some(bot)) => {
-                (guilds::can_send(cache, channel_id, bot), guilds::can_manage_messages(cache, channel_id, bot))
-            }
-            _ => (false, false),
+        let (can_send, can_manage, can_react) = match (model.cache(), bot) {
+            (Some(cache), Some(bot)) => (
+                guilds::can_send(cache, channel_id, bot),
+                guilds::can_manage_messages(cache, channel_id, bot),
+                guilds::can_react(cache, channel_id, bot),
+            ),
+            _ => (false, false, false),
         };
         let action_error = history.action_error.clone();
         let channel_name: SharedString = channel.name.clone().into();
@@ -1248,6 +1260,7 @@ impl MessagesView {
             bot,
             can_send,
             can_manage,
+            can_react,
             editing: self.editing.as_ref().map(|editing| (editing.id, editing.input.clone())),
             replying: self.replying,
             flash: self.flash,
@@ -1509,6 +1522,8 @@ pub(super) struct RowContext {
     can_send: bool,
     /// Whether the bot may delete other people's messages here.
     can_manage: bool,
+    /// Whether the bot may add new reactions here.
+    can_react: bool,
     editing: Option<(Id<MessageMarker>, Entity<TextareaState>)>,
     replying: Option<Id<MessageMarker>>,
     flash: Option<Id<MessageMarker>>,
@@ -1591,7 +1606,8 @@ fn message_row(
         })
         .children(attachments::attachments(message, context, cx))
         .children(message.embeds.iter().enumerate().map(|(ix, embed)| attachments::embed(message, ix, embed, context, cx)))
-    .children(stickers::stickers(message, context, cx));
+    .children(stickers::stickers(message, context, cx))
+    .children(reactions(message, state, context, cx));
     let content = match state {
         SendState::Sent => content,
         SendState::Sending => content.opacity(0.5),
@@ -1685,6 +1701,77 @@ pub fn look(author: &Author, guild: Option<Id<GuildMarker>>, session: &Entity<Se
 type ClickHandler = Box<dyn Fn(&ClickEvent, &mut Window, &mut App)>;
 
 /// The buttons that show at a message's top right while it's hovered.
+/// The emoji a message was reacted with and how many times, like
+/// Discord's: the bot's own lit up, clicking one adds or takes back the
+/// bot's, and a button to add another shows while hovered.
+fn reactions(message: &Rc<ChatMessage>, state: &SendState, context: &RowContext, cx: &App) -> Option<AnyElement> {
+    if message.reactions.is_empty() || *state != SendState::Sent {
+        return None;
+    }
+    let c = cx.colors();
+    let id = message.id.get();
+    let chips = message.reactions.iter().enumerate().map(|(ix, reaction)| {
+        let store = context.store.clone();
+        let (channel, message_id, emoji, me) = (message.channel_id, message.id, reaction.emoji.clone(), reaction.me);
+        let picture: AnyElement = match &reaction.emoji {
+            ReactionEmoji::Unicode(text) => match assets::twemoji(text) {
+                Some(path) => img(path).size(px(16.)).flex_none().into_any_element(),
+                None => div().text_size(px(14.)).child(text.clone()).into_any_element(),
+            },
+            ReactionEmoji::Custom { id, animated, .. } => {
+                img(SharedString::from(messages::emoji_url(*id, *animated, 48))).size(px(16.)).flex_none().object_fit(ObjectFit::Contain).into_any_element()
+            }
+        };
+        let tip = format!("{} reacted by {}", reaction.emoji.label(), if reaction.count == 1 { "1 person".into() } else { format!("{} people", reaction.count) });
+        div()
+            .id(("reaction", id as usize ^ ix.wrapping_mul(0x9e37)))
+            .h(px(24.))
+            .px(px(6.))
+            .flex()
+            .items_center()
+            .gap(px(6.))
+            .rounded(px(8.))
+            .border_1()
+            .cursor_pointer()
+            .text_size(px(14.))
+            .font_weight(FontWeight::SEMIBOLD)
+            .when(me, |this| this.bg(c.accent.opacity(0.15)).border_color(c.accent).text_color(c.link))
+            .when(!me, |this| this.bg(c.hover).border_color(transparent_black()).text_color(c.text_muted).hover(|style| style.border_color(c.border)))
+            .on_click(move |_, _, cx| store.update(cx, |store, cx| store.react(channel, message_id, emoji.clone(), !me, cx)))
+            .child(picture)
+            .child(reaction.count.to_string())
+            .with_tooltip(SharedString::from(format!("reaction-tip-{id}-{ix}")), Tooltip::text(tip))
+            .into_any_element()
+    });
+    let add = context.can_react.then(|| {
+        let (view, message) = (context.view.clone(), message.clone());
+        div()
+            .id(("add-reaction", id as usize))
+            .h(px(24.))
+            .px(px(6.))
+            .flex()
+            .items_center()
+            .rounded(px(8.))
+            .cursor_pointer()
+            .bg(c.hover)
+            .text_color(c.text_muted)
+            .hover(|style| style.text_color(c.text))
+            .invisible()
+            .group_hover("message", |mut style| {
+                style.visibility = Some(Visibility::Visible);
+                style
+            })
+            .on_click(move |event, _, cx| {
+                let (message, at) = (message.clone(), event.position());
+                view.update(cx, |_, cx| cx.emit(MessageAction::React(message, at))).ok();
+            })
+            .child(Icon::new(IconName::FaceSlightlySmilingPlus).size(px(16.)))
+            .with_tooltip(SharedString::from(format!("add-reaction-tip-{id}")), Tooltip::text("Add Reaction"))
+            .into_any_element()
+    });
+    Some(div().flex().flex_wrap().gap_1().children(chips).children(add).into_any_element())
+}
+
 fn toolbar(message: &Rc<ChatMessage>, context: &RowContext, cx: &App) -> Option<impl IntoElement + use<>> {
     let c = cx.colors();
     let own = context.bot == Some(message.author.id);
@@ -1692,7 +1779,8 @@ fn toolbar(message: &Rc<ChatMessage>, context: &RowContext, cx: &App) -> Option<
     let can_reply = is_text && context.can_send;
     let can_edit = own && is_text;
     let can_delete = own || context.can_manage;
-    if !(can_reply || can_edit || can_delete) {
+    let can_react = context.can_react;
+    if !(can_reply || can_edit || can_delete || can_react) {
         return None;
     }
     let id = message.id.get();
@@ -1713,6 +1801,14 @@ fn toolbar(message: &Rc<ChatMessage>, context: &RowContext, cx: &App) -> Option<
     };
     let view = context.view.clone();
     let store = context.store.clone();
+    let react = can_react.then(|| {
+        let (view, message) = (view.clone(), message.clone());
+        button("react", IconName::FaceSlightlySmilingPlus, "Add Reaction", false, Box::new(move |event, _, cx| {
+            let message = message.clone();
+            let at = event.position();
+            view.update(cx, |_, cx| cx.emit(MessageAction::React(message, at))).ok();
+        }))
+    });
     let reply = can_reply.then(|| {
         let (view, message) = (view.clone(), message.clone());
         button("reply", IconName::Reply, "Reply", false, Box::new(move |_, _, cx| {
@@ -1756,6 +1852,7 @@ fn toolbar(message: &Rc<ChatMessage>, context: &RowContext, cx: &App) -> Option<
                 style.visibility = Some(Visibility::Visible);
                 style
             })
+            .children(react)
             .children(reply)
             .children(edit)
             .children(delete),
