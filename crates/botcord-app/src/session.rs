@@ -49,6 +49,8 @@ pub struct SessionModel {
     pub messages: Entity<MessageStore>,
     /// The privileged intents the bot has; it works without them, with less.
     pub intents: PrivilegedIntents,
+    /// Servers whose full member list was asked for on this connection.
+    requested_members: HashSet<Id<GuildMarker>>,
 }
 
 impl EventEmitter<MembersChanged> for SessionModel {}
@@ -67,6 +69,7 @@ impl SessionModel {
             collapsed_categories: HashSet::new(),
             messages: cx.new(|_| MessageStore::default()),
             intents: PrivilegedIntents::ALL,
+            requested_members: HashSet::new(),
         };
 
         if let Some(source) = source {
@@ -169,7 +172,20 @@ impl SessionModel {
 
     pub fn select_guild(&mut self, guild: Id<GuildMarker>, cx: &mut Context<Self>) {
         self.selected_guild = Some(guild);
+        self.load_members(guild);
         cx.notify();
+    }
+
+    /// Asks for a server's whole member list the first time it's opened.
+    /// Doing it for every server up front would hold every member of every
+    /// server the bot is in.
+    fn load_members(&mut self, guild: Id<GuildMarker>) {
+        if self.intents.members
+            && let Some(session) = &self.session
+            && self.requested_members.insert(guild)
+        {
+            session.request_members(guild);
+        }
     }
 
     /// The open channel: the last one picked in this server, or else its
@@ -225,6 +241,7 @@ impl SessionModel {
     }
 
     fn stop(&mut self, cx: &mut Context<Self>) {
+        self.requested_members.clear();
         self.messages.update(cx, |messages, _| messages.reset(None));
         self.session = None;
         self.events = None;
@@ -264,6 +281,8 @@ impl SessionModel {
         };
         match &event {
             Event::Ready(ready) => {
+                // A new connection: whatever was asked for before is gone.
+                self.requested_members.clear();
                 self.guild_order = ready.guilds.iter().map(|guild| guild.id).collect();
                 self.status = Status::Ready(BotUser::from(&ready.user));
             }
@@ -273,6 +292,9 @@ impl SessionModel {
                 }
                 if self.selected_guild.is_none() {
                     self.selected_guild = Some(guild.id());
+                }
+                if self.selected_guild == Some(guild.id()) {
+                    self.load_members(guild.id());
                 }
             }
             Event::GuildDelete(guild) if !guild.unavailable.unwrap_or(false) => {

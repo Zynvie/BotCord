@@ -4,22 +4,22 @@
 use std::{
     future::Future,
     pin::Pin,
-    sync::{Arc, LazyLock},
+    sync::{Arc, LazyLock, Mutex},
 };
 
 use tokio::{runtime::Runtime, sync::mpsc, task::JoinHandle};
 use twilight_cache_inmemory::InMemoryCache;
-use twilight_gateway::{Event, EventTypeFlags, Intents, Shard, ShardId, StreamExt as _};
+use twilight_gateway::{Event, EventTypeFlags, Intents, MessageSender, Shard, ShardId, StreamExt as _};
 use twilight_http::{Client, error::ErrorType};
 use twilight_model::{
     channel::Message,
     gateway::{
         CloseCode,
-        payload::{incoming::GuildCreate, outgoing::RequestGuildMembers},
+        payload::{incoming::PresenceUpdate, outgoing::RequestGuildMembers},
     },
     id::{
         Id,
-        marker::{ChannelMarker, MessageMarker},
+        marker::{ChannelMarker, GuildMarker, MessageMarker},
     },
     oauth::ApplicationFlags,
     user::CurrentUser,
@@ -137,6 +137,17 @@ pub type Cache = InMemoryCache;
 
 /// How many messages to keep per channel.
 const MESSAGES_PER_CHANNEL: usize = 200;
+
+/// Applies a gateway event to the cache. Use this rather than
+/// `cache.update`, which leaves out the presences that come with members.
+pub fn update_cache(cache: &Cache, event: &Event) {
+    cache.update(event);
+    if let Event::MemberChunk(chunk) = event {
+        for presence in &chunk.presences {
+            cache.update(&PresenceUpdate(presence.clone()));
+        }
+    }
+}
 
 pub fn new_cache() -> Arc<Cache> {
     Arc::new(
@@ -268,11 +279,25 @@ fn api_error(error: twilight_http::Error) -> ApiError {
     }
 }
 
+/// Asks for every member of a server; they arrive as member chunks.
+pub type MemberRequests = Arc<dyn Fn(Id<GuildMarker>) + Send + Sync>;
+
+/// The live gateway connection, for sending it commands.
+struct GatewayLink {
+    sender: Option<MessageSender>,
+    intents: Intents,
+}
+
+impl GatewayLink {
+    const CLOSED: Self = Self { sender: None, intents: Intents::empty() };
+}
+
 /// A running connection. Dropping it disconnects.
 pub struct Session {
     cache: Arc<Cache>,
     api: Arc<dyn Api>,
     task: JoinHandle<()>,
+    request_members: MemberRequests,
 }
 
 impl Session {
@@ -288,15 +313,45 @@ impl Session {
         };
         let client = Arc::new(client);
         let api = Arc::new(HttpApi(client.clone()));
-        let task = runtime().spawn(run_gateway(token, client, cache.clone(), events));
-        (Self { cache, api, task }, receiver)
+        let link = Arc::new(Mutex::new(GatewayLink::CLOSED));
+        let request_members: MemberRequests = {
+            let link = link.clone();
+            Arc::new(move |guild| {
+                let link = link.lock().unwrap();
+                // Without Server Members, Discord would close the connection.
+                if let Some(sender) = &link.sender
+                    && link.intents.contains(Intents::GUILD_MEMBERS)
+                {
+                    let presences = link.intents.contains(Intents::GUILD_PRESENCES);
+                    let request = RequestGuildMembers::builder(guild).presences(presences).query("", None);
+                    if let Err(error) = sender.command(&request) {
+                        tracing::warn!(%error, "could not ask for members");
+                    }
+                }
+            })
+        };
+        let task = runtime().spawn(run_gateway(token, client, cache.clone(), events, link));
+        (Self { cache, api, task, request_members }, receiver)
     }
 
     /// A session fed by something other than Discord, for example a
     /// recorded set of events. `task` sends the events and must apply each
     /// to `cache` first; `api` answers requests.
     pub fn from_parts(cache: Arc<Cache>, api: Arc<dyn Api>, task: JoinHandle<()>) -> Self {
-        Self { cache, api, task }
+        Self { cache, api, task, request_members: Arc::new(|_| {}) }
+    }
+
+    /// Answers [`Session::request_members`] some other way.
+    pub fn with_member_requests(mut self, request_members: MemberRequests) -> Self {
+        self.request_members = request_members;
+        self
+    }
+
+    /// Asks Discord for all of a server's members, if the bot has the Server
+    /// Members intent. Servers only come with a few, so call this when one
+    /// is opened rather than for all of them up front.
+    pub fn request_members(&self, guild: Id<GuildMarker>) {
+        (self.request_members)(guild);
     }
 
     pub fn api(&self) -> &Arc<dyn Api> {
@@ -319,6 +374,7 @@ async fn run_gateway(
     client: Arc<Client>,
     cache: Arc<Cache>,
     events: mpsc::UnboundedSender<SessionEvent>,
+    link: Arc<Mutex<GatewayLink>>,
 ) {
     let mut privileged = match privileged_intents(&client).await {
         Ok(privileged) => privileged,
@@ -332,7 +388,7 @@ async fn run_gateway(
         if events.send(SessionEvent::Intents(privileged)).is_err() {
             return;
         }
-        match run_shard(token.clone(), privileged.intents(), &cache, &events).await {
+        match run_shard(token.clone(), privileged.intents(), &cache, &events, &link).await {
             // The flags said yes but Discord said no, perhaps because an
             // intent was turned off a moment ago: carry on without any.
             Some(LoginError::MissingIntents) if privileged != PrivilegedIntents::NONE => {
@@ -366,9 +422,20 @@ async fn run_shard(
     intents: Intents,
     cache: &Cache,
     events: &mpsc::UnboundedSender<SessionEvent>,
+    link: &Mutex<GatewayLink>,
 ) -> Option<LoginError> {
     let mut shard = Shard::new(ShardId::ONE, token, intents);
+    *link.lock().unwrap() = GatewayLink { sender: Some(shard.sender()), intents };
+    let result = next_events(&mut shard, cache, events).await;
+    *link.lock().unwrap() = GatewayLink::CLOSED;
+    result
+}
 
+async fn next_events(
+    shard: &mut Shard,
+    cache: &Cache,
+    events: &mpsc::UnboundedSender<SessionEvent>,
+) -> Option<LoginError> {
     while let Some(item) = shard.next_event(EventTypeFlags::all()).await {
         let event = match item {
             Ok(event) => event,
@@ -384,16 +451,7 @@ async fn run_shard(
             return Some(error);
         }
 
-        cache.update(&event);
-        // Discord only sends a few members with each server; ask for the
-        // rest, which needs the Server Members intent.
-        if let Event::GuildCreate(guild) = &event
-            && let GuildCreate::Available(guild) = guild.as_ref()
-            && intents.contains(Intents::GUILD_MEMBERS)
-        {
-            let presences = intents.contains(Intents::GUILD_PRESENCES);
-            shard.command(&RequestGuildMembers::builder(guild.id).presences(presences).query("", None));
-        }
+        update_cache(cache, &event);
         if events.send(SessionEvent::Gateway(Box::new(event))).is_err() {
             return None;
         }
