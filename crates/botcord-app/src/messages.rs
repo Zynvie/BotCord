@@ -279,6 +279,7 @@ impl MessageStore {
             mention_roles: Vec::new(),
             mentions: Vec::new(),
             thread: None,
+            pinned: false,
         };
         let reply = reply.map(|(reply, _)| reply);
         history.pending.push(Pending { message, content, reply, uploads, stickers, error: None });
@@ -429,6 +430,31 @@ impl MessageStore {
                 let text = match error {
                     ApiError::Forbidden => "The bot doesn't have permission to react here.".into(),
                     error => format!("Couldn't react: {error}"),
+                };
+                history.action_error = Some(text.into());
+            }
+        }, cx);
+    }
+
+    /// Pins or unpins a message. Discord sends no update for it, so it's
+    /// marked here.
+    pub fn pin(&mut self, channel: Id<ChannelMarker>, id: Id<MessageMarker>, pin: bool, cx: &mut Context<Self>) {
+        let Some(api) = self.api.clone() else { return };
+        let Some(history) = self.channels.get_mut(&channel) else { return };
+        let Some(message) = history.message_mut(id) else { return };
+        message.pinned = pin;
+        history.action_error = None;
+        cx.emit(HistoryChanged(channel));
+        let request = session::runtime().spawn(api.pin(channel, id, pin));
+        self.after(channel, request, move |history, result| {
+            if let Err(error) = result {
+                tracing::warn!(%error, %channel, "could not pin a message");
+                if let Some(message) = history.message_mut(id) {
+                    message.pinned = !pin;
+                }
+                let text = match error {
+                    ApiError::Forbidden => "The bot doesn't have permission to pin messages here.".into(),
+                    error => format!("Couldn't {} the message: {error}", if pin { "pin" } else { "unpin" }),
                 };
                 history.action_error = Some(text.into());
             }
@@ -662,6 +688,7 @@ mod tests {
             mention_roles: Vec::new(),
             mentions: Vec::new(),
             thread: None,
+            pinned: false,
         }
     }
 

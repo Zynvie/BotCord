@@ -13,6 +13,8 @@ use twilight_model::id::{
 use super::{
     DEVELOPER_PORTAL,
     avatar::Avatar,
+    context_menu,
+    menus::UserMenu,
     profile::{self, ProfilePopout},
     rich_text::RichText,
 };
@@ -127,11 +129,12 @@ impl Render for MemberList {
         let members_intent = self.shown.is_none_or(|shown| shown.members_intent);
         let rows = self.rows.clone();
         let profile = self.profile.clone();
+        let session = self.session.clone();
         let guild = self.shown.map(|shown| shown.guild);
         let mode = if self.hovered { ScrollbarMode::Always } else { ScrollbarMode::Scrolling };
 
         let list = uniform_list("members", rows.len(), move |range, _, cx| {
-            range.map(|index| member_list_row(&rows[index], index, guild, &profile, cx)).collect()
+            range.map(|index| member_list_row(&rows[index], index, guild, &profile, &session, cx)).collect()
         })
         .size_full()
         .pb_2()
@@ -178,11 +181,12 @@ fn member_list_row(
     index: usize,
     guild: Option<Id<GuildMarker>>,
     profile: &Entity<ProfilePopout>,
+    session: &Entity<SessionModel>,
     cx: &App,
 ) -> AnyElement {
     match row {
         MemberRow::Section { name, count } => section_row(name, *count, cx).into_any_element(),
-        MemberRow::Member(member) => member_row(member, index, guild, profile.clone(), cx).into_any_element(),
+        MemberRow::Member(member) => member_row(member, index, guild, profile.clone(), session.clone(), cx).into_any_element(),
     }
 }
 
@@ -205,6 +209,7 @@ fn member_row(
     index: usize,
     guild: Option<Id<GuildMarker>>,
     profile: Entity<ProfilePopout>,
+    session: Entity<SessionModel>,
     cx: &App,
 ) -> impl IntoElement {
     let c = cx.colors();
@@ -229,12 +234,19 @@ fn member_row(
                 .when(offline, |this| this.opacity(0.35))
                 .hover(|style| style.bg(c.hover).opacity(1.))
                 .when_some(guild, |this, guild| {
+                    // Opens to the left of the list, level with the row.
+                    let beside = |y: Pixels, window: &Window, cx: &App| point(window.viewport_size().width - AppSettings::width(Column::Members, cx) - px(12.), y - px(20.));
+                    let menu_profile = profile.clone();
                     this.on_click(move |event, window, cx| {
-                        // Opens to the left of the list, level with the row.
-                        let at = point(window.viewport_size().width - AppSettings::width(Column::Members, cx) - px(12.), event.position().y - px(20.));
+                        let at = beside(event.position().y, window, cx);
                         profile.update(cx, |profile, cx| {
                             profile.open(Some(guild), user, at, profile::Side::Left, window, cx)
                         });
+                    })
+                    .on_mouse_down(MouseButton::Right, move |event, window, cx| {
+                        let at = beside(event.position.y, window, cx);
+                        let menu = UserMenu { session: session.clone(), profile: Some(menu_profile.clone()), guild: Some(guild), user, at, side: profile::Side::Left };
+                        context_menu::open(menu.items(Vec::new(), cx), event.position, window, cx);
                     })
                 })
                 .child(avatar_with_status(member, cx))

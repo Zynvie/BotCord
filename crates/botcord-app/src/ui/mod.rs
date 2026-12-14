@@ -1,6 +1,9 @@
+mod add_account;
 pub mod avatar;
+mod bot_profile;
 mod channel_sidebar;
 mod chat;
+pub mod context_menu;
 mod attachments;
 mod delete_modal;
 mod emoji_picker;
@@ -13,6 +16,8 @@ mod video_player;
 pub mod devtools;
 mod login;
 mod member_list;
+mod menus;
+mod moderation_modal;
 mod dm_profile;
 mod forum;
 mod thread_list;
@@ -55,11 +60,15 @@ pub struct AppShell {
     members: Entity<member_list::MemberList>,
     dm_profile: Entity<dm_profile::DmProfile>,
     profile: Entity<profile::ProfilePopout>,
+    bot_profile: Entity<bot_profile::BotProfile>,
+    menu: Entity<context_menu::ContextMenu>,
     settings: Entity<settings::SettingsModal>,
     delete: Entity<delete_modal::DeleteModal>,
+    moderation: Entity<moderation_modal::ModerationModal>,
     viewer: Entity<image_viewer::ImageViewer>,
     links: Entity<link_modal::LinkModal>,
     new_dm: Entity<new_dm::NewDmModal>,
+    add_account: Entity<add_account::AddAccountModal>,
     /// A column edge being dragged.
     resize: Option<Resize>,
     /// The last press on a column edge, to tell a double click.
@@ -82,11 +91,15 @@ impl AppShell {
         let session = cx.new(|cx| SessionModel::new(source, cx));
         let login = cx.new(|cx| login::LoginView::new(session.clone(), window, cx));
         let profile = cx.new(|cx| profile::ProfilePopout::new(session.clone(), window, cx));
+        let menu = context_menu::ContextMenu::install(cx);
+        let bot_profile = cx.new(|cx| bot_profile::BotProfile::new(session.clone(), window, cx));
         let store = session.read(cx).messages.clone();
         let delete = cx.new(|cx| delete_modal::DeleteModal::new(store, cx));
         let viewer = cx.new(image_viewer::ImageViewer::new);
         let links = cx.new(link_modal::LinkModal::new);
         let new_dm = cx.new(|cx| new_dm::NewDmModal::new(session.clone(), window, cx));
+        let add_account = cx.new(|cx| add_account::AddAccountModal::new(session.clone(), window, cx));
+        let moderation = cx.new(|cx| moderation_modal::ModerationModal::new(session.clone(), window, cx));
         let chat = cx.new(|cx| chat::ChatView::new(chat::Pane::Main, session.clone(), profile.clone(), delete.clone(), viewer.clone(), window, cx));
         let thread = cx.new(|cx| chat::ChatView::new(chat::Pane::Side, session.clone(), profile.clone(), delete.clone(), viewer.clone(), window, cx));
         let members = cx.new(|cx| member_list::MemberList::new(session.clone(), profile.clone(), cx));
@@ -99,7 +112,7 @@ impl AppShell {
             this.chat.update(cx, |chat, cx| chat.insert_mention(*user, window, cx));
         })
         .detach();
-        Self { session, login, chat, thread, members, dm_profile, profile, settings, delete, viewer, links, new_dm, resize: None, last_press: None }
+        Self { session, login, chat, thread, members, dm_profile, profile, bot_profile, menu, settings, delete, moderation, viewer, links, new_dm, add_account, resize: None, last_press: None }
     }
 }
 
@@ -130,7 +143,7 @@ impl Render for AppShell {
                 } else {
                     None
                 };
-                main_layout(user.clone(), self.session.clone(), self.settings.clone(), self.chat.clone(), side, sidebar_handle).into_any_element()
+                main_layout(user.clone(), self.session.clone(), self.settings.clone(), self.bot_profile.clone(), self.chat.clone(), side, sidebar_handle).into_any_element()
             }
             Status::Connecting if !self.login_was_shown(cx) => login::ConnectingScreen.into_any_element(),
             _ => self.login.clone().into_any_element(),
@@ -162,9 +175,13 @@ impl Render for AppShell {
                         .child(self.viewer.clone())
                         .child(self.links.clone())
                         .child(self.new_dm.clone())
+                        .child(self.moderation.clone())
+                        .child(self.add_account.clone())
                         .when(self.resize.is_some(), |this| this.child(self.resize_overlay(cx))),
                 )
-                .child(self.profile.clone()),
+                .child(self.profile.clone())
+                .child(self.bot_profile.clone())
+                .child(self.menu.clone()),
         )
     }
 }
@@ -289,6 +306,7 @@ fn main_layout(
     user: BotUser,
     session: Entity<SessionModel>,
     settings: Entity<settings::SettingsModal>,
+    bot_profile: Entity<bot_profile::BotProfile>,
     chat: Entity<chat::ChatView>,
     side: Option<AnyElement>,
     handle: AnyElement,
@@ -304,7 +322,7 @@ fn main_layout(
                 .h_full()
                 .child(server_rail::ServerRail { session: session.clone() })
                 .child(channel_sidebar::ChannelSidebar { session: session.clone() })
-                .child(user_panel::UserPanel { user, settings })
+                .child(user_panel::UserPanel { user, settings, session: session.clone(), profile: bot_profile })
                 .child(handle),
         )
         .child(chat)

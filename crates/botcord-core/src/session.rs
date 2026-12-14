@@ -10,15 +10,17 @@ use std::{
 use tokio::{runtime::Runtime, sync::mpsc, task::JoinHandle};
 use twilight_cache_inmemory::InMemoryCache;
 use futures_util::StreamExt as _;
-use twilight_gateway::{Event, EventTypeFlags, Intents, Message as GatewayMessage, MessageSender, Shard, ShardId};
+use twilight_gateway::{ConfigBuilder, Event, EventTypeFlags, Intents, Message as GatewayMessage, MessageSender, Shard, ShardId};
 use twilight_http::{
     Client,
     error::ErrorType,
-    request::{Method, RequestBuilder, channel::reaction::RequestReactionType},
+    request::{AuditLogReason as _, Method, RequestBuilder, channel::reaction::RequestReactionType},
     response::marker::EmptyBody,
 };
 
 use crate::devtools::{ApiSource, recorder};
+use crate::presence::BotPresence;
+use twilight_model::util::Timestamp;
 use crate::messages::ReactionEmoji;
 use twilight_model::{
     http::attachment::Attachment,
@@ -382,6 +384,18 @@ pub trait Api: Send + Sync + 'static {
     /// Takes a role away from a member.
     fn remove_role(&self, guild: Id<GuildMarker>, user: Id<UserMarker>, role: Id<RoleMarker>) -> ApiFuture<()>;
 
+    /// Removes someone from a server; they can join again.
+    fn kick(&self, guild: Id<GuildMarker>, user: Id<UserMarker>, reason: Option<String>) -> ApiFuture<()>;
+
+    /// Bans someone, deleting their messages from the last `delete_seconds`.
+    fn ban(&self, guild: Id<GuildMarker>, user: Id<UserMarker>, delete_seconds: u32, reason: Option<String>) -> ApiFuture<()>;
+
+    /// Times someone out until a Unix time in seconds, or ends their timeout.
+    fn timeout(&self, guild: Id<GuildMarker>, user: Id<UserMarker>, until: Option<i64>) -> ApiFuture<()>;
+
+    /// Pins a message, or unpins it.
+    fn pin(&self, channel: Id<ChannelMarker>, message: Id<MessageMarker>, pin: bool) -> ApiFuture<()>;
+
     /// Any request, for the DevTools console. The token is added without
     /// ever being shown; an error status is an answer, not an [`ApiError`].
     fn raw(&self, method: RawMethod, path: String, body: Option<String>) -> ApiFuture<RawResponse> {
@@ -637,6 +651,56 @@ impl Api for HttpApi {
         })
     }
 
+    fn kick(&self, guild: Id<GuildMarker>, user: Id<UserMarker>, reason: Option<String>) -> ApiFuture<()> {
+        let client = self.0.clone();
+        Box::pin(async move {
+            let request = client.remove_guild_member(guild, user);
+            match reason.as_deref().filter(|reason| !reason.is_empty()) {
+                Some(reason) => request.reason(reason).await,
+                None => request.await,
+            }
+            .map_err(api_error)?;
+            Ok(())
+        })
+    }
+
+    fn ban(&self, guild: Id<GuildMarker>, user: Id<UserMarker>, delete_seconds: u32, reason: Option<String>) -> ApiFuture<()> {
+        let client = self.0.clone();
+        Box::pin(async move {
+            let request = client.create_ban(guild, user).delete_message_seconds(delete_seconds);
+            match reason.as_deref().filter(|reason| !reason.is_empty()) {
+                Some(reason) => request.reason(reason).await,
+                None => request.await,
+            }
+            .map_err(api_error)?;
+            Ok(())
+        })
+    }
+
+    fn timeout(&self, guild: Id<GuildMarker>, user: Id<UserMarker>, until: Option<i64>) -> ApiFuture<()> {
+        let client = self.0.clone();
+        Box::pin(async move {
+            let until = match until {
+                Some(seconds) => Some(Timestamp::from_secs(seconds).map_err(|error| ApiError::Rejected(error.to_string()))?),
+                None => None,
+            };
+            client.update_guild_member(guild, user).communication_disabled_until(until).await.map_err(api_error)?;
+            Ok(())
+        })
+    }
+
+    fn pin(&self, channel: Id<ChannelMarker>, message: Id<MessageMarker>, pin: bool) -> ApiFuture<()> {
+        let client = self.0.clone();
+        Box::pin(async move {
+            if pin {
+                client.create_pin(channel, message).await.map_err(api_error)?;
+            } else {
+                client.delete_pin(channel, message).await.map_err(api_error)?;
+            }
+            Ok(())
+        })
+    }
+
     fn remove_role(&self, guild: Id<GuildMarker>, user: Id<UserMarker>, role: Id<RoleMarker>) -> ApiFuture<()> {
         let client = self.0.clone();
         Box::pin(async move {
@@ -843,6 +907,28 @@ impl Api for RecordingApi {
         record(ApiSource::App, "DELETE", format!("guilds/{guild}/members/{user}/roles/{role}"), None, call, |()| (Some(204), None))
     }
 
+    fn kick(&self, guild: Id<GuildMarker>, user: Id<UserMarker>, reason: Option<String>) -> ApiFuture<()> {
+        let call = self.0.kick(guild, user, reason);
+        record(ApiSource::App, "DELETE", format!("guilds/{guild}/members/{user}"), None, call, |()| (Some(204), None))
+    }
+
+    fn ban(&self, guild: Id<GuildMarker>, user: Id<UserMarker>, delete_seconds: u32, reason: Option<String>) -> ApiFuture<()> {
+        let body = serde_json::json!({ "delete_message_seconds": delete_seconds }).to_string();
+        let call = self.0.ban(guild, user, delete_seconds, reason);
+        record(ApiSource::App, "PUT", format!("guilds/{guild}/bans/{user}"), Some(&body), call, |()| (Some(204), None))
+    }
+
+    fn timeout(&self, guild: Id<GuildMarker>, user: Id<UserMarker>, until: Option<i64>) -> ApiFuture<()> {
+        let body = serde_json::json!({ "communication_disabled_until": until }).to_string();
+        let call = self.0.timeout(guild, user, until);
+        record(ApiSource::App, "PATCH", format!("guilds/{guild}/members/{user}"), Some(&body), call, |()| (Some(200), None))
+    }
+
+    fn pin(&self, channel: Id<ChannelMarker>, message: Id<MessageMarker>, pin: bool) -> ApiFuture<()> {
+        let call = self.0.pin(channel, message, pin);
+        record(ApiSource::App, if pin { "PUT" } else { "DELETE" }, format!("channels/{channel}/pins/{message}"), None, call, |()| (Some(204), None))
+    }
+
     fn bot_bio(&self, bot: Id<UserMarker>) -> ApiFuture<Option<String>> {
         let call = self.0.bot_bio(bot);
         record(ApiSource::App, "GET", format!("applications/{bot}/rpc"), None, call, |bio| {
@@ -891,11 +977,15 @@ pub struct Session {
     api: Arc<dyn Api>,
     task: JoinHandle<()>,
     request_members: MemberRequests,
+    /// The gateway connection, when talking to Discord.
+    link: Option<Arc<Mutex<GatewayLink>>>,
+    /// The bot's status and activity, also sent again on reconnects.
+    presence: Arc<Mutex<BotPresence>>,
 }
 
 impl Session {
     /// Connects to the Discord gateway.
-    pub fn connect(token: String) -> (Self, EventReceiver) {
+    pub fn connect(token: String, presence: BotPresence) -> (Self, EventReceiver) {
         let cache = new_cache();
         let (events, receiver) = mpsc::unbounded_channel();
         // The client starts its rate limiter as a tokio task, so it has to be
@@ -931,15 +1021,23 @@ impl Session {
                 }
             })
         };
-        let task = runtime().spawn(run_gateway(token, client, cache.clone(), events, link));
-        (Self { cache, api, task, request_members }, receiver)
+        let presence = Arc::new(Mutex::new(presence));
+        let task = runtime().spawn(run_gateway(token, client, cache.clone(), events, link.clone(), presence.clone()));
+        (Self { cache, api, task, request_members, link: Some(link), presence }, receiver)
     }
 
     /// A session fed by something other than Discord, for example a
     /// recorded set of events. `task` sends the events and must apply each
     /// to `cache` first; `api` answers requests.
     pub fn from_parts(cache: Arc<Cache>, api: Arc<dyn Api>, task: JoinHandle<()>) -> Self {
-        Self { cache, api: RecordingApi::wrap(api), task, request_members: Arc::new(|_| {}) }
+        Self {
+            cache,
+            api: RecordingApi::wrap(api),
+            task,
+            request_members: Arc::new(|_| {}),
+            link: None,
+            presence: Arc::new(Mutex::new(BotPresence::default())),
+        }
     }
 
     /// Answers [`Session::request_members`] some other way.
@@ -959,6 +1057,47 @@ impl Session {
         &self.api
     }
 
+    /// Changes the bot's status and activity. Discord doesn't echo a bot's
+    /// own presence reliably, so the cache is updated here for every server;
+    /// returns those servers.
+    pub fn set_presence(&self, presence: BotPresence) -> Vec<Id<GuildMarker>> {
+        *self.presence.lock().unwrap() = presence.clone();
+        if let Some(link) = &self.link
+            && let Some(sender) = &link.lock().unwrap().sender
+        {
+            let command = presence.command();
+            match sender.command(&command) {
+                Ok(()) => {
+                    if recorder().is_enabled()
+                        && let Ok(json) = serde_json::to_string(&command)
+                    {
+                        recorder().sent(&json);
+                    }
+                }
+                Err(error) => tracing::warn!(%error, "could not change the bot's presence"),
+            }
+        }
+        let Some(me) = self.cache.current_user().map(|user| user.id) else { return Vec::new() };
+        let guilds: Vec<Id<GuildMarker>> = self.cache.iter().guilds().map(|guild| guild.id()).collect();
+        let status = presence.status.seen_as();
+        for &guild in &guilds {
+            let update = twilight_model::gateway::presence::Presence {
+                activities: if status == twilight_model::gateway::presence::Status::Offline { Vec::new() } else { presence.activities() },
+                client_status: twilight_model::gateway::presence::ClientStatus { desktop: Some(status), mobile: None, web: None, vr: None },
+                guild_id: guild,
+                status,
+                user: twilight_model::gateway::presence::UserOrId::UserId { id: me },
+            };
+            self.cache.update(&PresenceUpdate(update));
+        }
+        guilds
+    }
+
+    /// The bot's status and activity as last set.
+    pub fn presence(&self) -> BotPresence {
+        self.presence.lock().unwrap().clone()
+    }
+
     pub fn cache(&self) -> &Arc<Cache> {
         &self.cache
     }
@@ -976,6 +1115,7 @@ async fn run_gateway(
     cache: Arc<Cache>,
     events: mpsc::UnboundedSender<SessionEvent>,
     link: Arc<Mutex<GatewayLink>>,
+    presence: Arc<Mutex<BotPresence>>,
 ) {
     let mut privileged = match privileged_intents(&client).await {
         Ok(privileged) => privileged,
@@ -989,7 +1129,8 @@ async fn run_gateway(
         if events.send(SessionEvent::Intents(privileged)).is_err() {
             return;
         }
-        match run_shard(token.clone(), privileged.intents(), &cache, &events, &link).await {
+        let payload = presence.lock().unwrap().payload();
+        match run_shard(token.clone(), privileged.intents(), payload, &cache, &events, &link).await {
             // The flags said yes but Discord said no, perhaps because an
             // intent was turned off a moment ago: carry on without any.
             Some(LoginError::MissingIntents) if privileged != PrivilegedIntents::NONE => {
@@ -1021,11 +1162,13 @@ async fn privileged_intents(client: &Client) -> Result<PrivilegedIntents, LoginE
 async fn run_shard(
     token: String,
     intents: Intents,
+    presence: twilight_model::gateway::payload::outgoing::update_presence::UpdatePresencePayload,
     cache: &Cache,
     events: &mpsc::UnboundedSender<SessionEvent>,
     link: &Mutex<GatewayLink>,
 ) -> Option<LoginError> {
-    let mut shard = Shard::new(ShardId::ONE, token, intents);
+    let config = ConfigBuilder::new(token, intents).presence(presence).build();
+    let mut shard = Shard::with_config(ShardId::ONE, config);
     *link.lock().unwrap() = GatewayLink { sender: Some(shard.sender()), intents };
     let result = next_events(&mut shard, cache, events).await;
     *link.lock().unwrap() = GatewayLink::CLOSED;
@@ -1157,7 +1300,7 @@ mod network_tests {
     /// Connecting from outside the runtime, as the UI thread does, mustn't panic.
     #[test]
     fn connects_from_outside_the_runtime() {
-        let (session, _events) = Session::connect("not.a.real-token".into());
+        let (session, _events) = Session::connect("not.a.real-token".into(), BotPresence::default());
         drop(session);
     }
 

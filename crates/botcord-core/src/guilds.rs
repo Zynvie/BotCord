@@ -136,6 +136,46 @@ pub fn can_manage_messages(cache: &Cache, channel: Id<ChannelMarker>, viewer: Id
     cache.permissions().in_channel(viewer, channel).is_ok_and(|permissions| permissions.contains(Permissions::MANAGE_MESSAGES))
 }
 
+/// What `viewer` may do to `target` in a server: kick, ban and time them
+/// out. Discord only allows it on members whose highest role is below the
+/// viewer's, and never on the owner.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Moderation {
+    pub kick: bool,
+    pub ban: bool,
+    pub timeout: bool,
+}
+
+impl Moderation {
+    pub fn any(self) -> bool {
+        self.kick || self.ban || self.timeout
+    }
+}
+
+pub fn moderation(cache: &Cache, guild: Id<GuildMarker>, viewer: Id<UserMarker>, target: Id<UserMarker>) -> Moderation {
+    let Some(server) = cache.guild(guild) else { return Moderation::default() };
+    let owner = server.owner_id();
+    if target == viewer || target == owner {
+        return Moderation::default();
+    }
+    let highest = |user: Id<UserMarker>| {
+        cache.member(guild, user).map_or(0, |member| {
+            member.roles().iter().filter_map(|role| cache.role(*role)).map(|role| role.position).max().unwrap_or(0)
+        })
+    };
+    if viewer != owner && highest(viewer) <= highest(target) {
+        return Moderation::default();
+    }
+    let permissions = cache.permissions().root(viewer, guild).unwrap_or(Permissions::empty());
+    // Timeouts can't be put on admins.
+    let target_admin = cache.permissions().root(target, guild).is_ok_and(|permissions| permissions.contains(Permissions::ADMINISTRATOR));
+    Moderation {
+        kick: permissions.contains(Permissions::KICK_MEMBERS),
+        ban: permissions.contains(Permissions::BAN_MEMBERS),
+        timeout: permissions.contains(Permissions::MODERATE_MEMBERS) && !target_admin,
+    }
+}
+
 /// Whether `viewer` may add new reactions in a channel. In DMs it always may.
 pub fn can_react(cache: &Cache, channel: Id<ChannelMarker>, viewer: Id<UserMarker>) -> bool {
     if cache.channel(channel).is_some_and(|channel| channel.guild_id.is_none()) {

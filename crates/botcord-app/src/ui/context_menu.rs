@@ -1,0 +1,252 @@
+//! Right-click menus, drawn by BotCord itself since its window has no GPUI
+//! Kit root. One menu is open at a time; anything can open it with [`open`].
+
+use std::rc::Rc;
+
+use gpui_kit::assets::IconName;
+use gpui_kit::component::Icon;
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::*;
+
+use crate::theme::ActiveColors;
+
+type Run = Rc<dyn Fn(&mut Window, &mut App)>;
+
+/// One line of a menu.
+pub enum MenuItem {
+    Action(Action),
+    /// Opens more items beside it on hover.
+    Submenu { label: SharedString, icon: Option<IconName>, items: Vec<MenuItem> },
+    Separator,
+}
+
+pub struct Action {
+    label: SharedString,
+    icon: Option<IconName>,
+    danger: bool,
+    run: Run,
+}
+
+impl MenuItem {
+    pub fn action(label: impl Into<SharedString>, run: impl Fn(&mut Window, &mut App) + 'static) -> Self {
+        Self::Action(Action { label: label.into(), icon: None, danger: false, run: Rc::new(run) })
+    }
+
+    pub fn submenu(label: impl Into<SharedString>, items: Vec<MenuItem>) -> Self {
+        Self::Submenu { label: label.into(), icon: None, items }
+    }
+
+    /// Copies `text` to the clipboard.
+    pub fn copy(label: impl Into<SharedString>, text: impl Into<String>) -> Self {
+        let text = text.into();
+        Self::action(label, move |_, cx| cx.write_to_clipboard(ClipboardItem::new_string(text.clone()))).icon(IconName::Copy)
+    }
+
+    pub fn icon(mut self, icon: IconName) -> Self {
+        match &mut self {
+            Self::Action(action) => action.icon = Some(icon),
+            Self::Submenu { icon: slot, .. } => *slot = Some(icon),
+            Self::Separator => {}
+        }
+        self
+    }
+
+    /// Red, for things that delete or remove.
+    pub fn danger(mut self) -> Self {
+        if let Self::Action(action) = &mut self {
+            action.danger = true;
+        }
+        self
+    }
+}
+
+/// Removes separators at the ends and doubled ones, left when items in
+/// between were not added.
+fn tidy(items: Vec<MenuItem>) -> Vec<MenuItem> {
+    let mut out: Vec<MenuItem> = Vec::with_capacity(items.len());
+    for item in items {
+        let separator = matches!(item, MenuItem::Separator);
+        if separator && out.last().is_none_or(|last| matches!(last, MenuItem::Separator)) {
+            continue;
+        }
+        out.push(item);
+    }
+    while out.last().is_some_and(|last| matches!(last, MenuItem::Separator)) {
+        out.pop();
+    }
+    out
+}
+
+const WIDTH: Pixels = px(220.);
+const ITEM_HEIGHT: Pixels = px(32.);
+
+struct Opened {
+    items: Rc<Vec<MenuItem>>,
+    at: Point<Pixels>,
+    /// The submenu shown, by its item's place.
+    submenu: Option<usize>,
+}
+
+pub struct ContextMenu {
+    opened: Option<Opened>,
+    focus: FocusHandle,
+}
+
+struct Menus(Entity<ContextMenu>);
+
+impl Global for Menus {}
+
+impl ContextMenu {
+    /// Makes the menu and lets [`open`] find it. The view that renders it
+    /// draws it over everything.
+    pub fn install(cx: &mut App) -> Entity<Self> {
+        let menu = cx.new(|cx| Self { opened: None, focus: cx.focus_handle() });
+        cx.set_global(Menus(menu.clone()));
+        menu
+    }
+
+    fn close(&mut self, cx: &mut Context<Self>) {
+        if self.opened.take().is_some() {
+            cx.notify();
+        }
+    }
+}
+
+/// Opens a menu at `at`, replacing any open one. Does nothing if `items`
+/// is empty.
+pub fn open(items: Vec<MenuItem>, at: Point<Pixels>, window: &mut Window, cx: &mut App) {
+    let items = tidy(items);
+    let Some(menu) = cx.try_global::<Menus>().map(|menus| menus.0.clone()) else { return };
+    menu.update(cx, |menu, cx| {
+        menu.opened = (!items.is_empty()).then(|| Opened { items: Rc::new(items), at, submenu: None });
+        menu.focus.focus(window, cx);
+        cx.notify();
+    });
+}
+
+impl Render for ContextMenu {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let Some(opened) = &self.opened else { return div().into_any_element() };
+        // Submenus open to the left when there's no room on the right.
+        let flip = opened.at.x + WIDTH * 2. + px(16.) > window.viewport_size().width;
+        let list = self.list(opened.items.clone(), opened.submenu, flip, true, cx);
+        let menu = div()
+            .id("context-menu")
+            .track_focus(&self.focus)
+            .occlude()
+            .on_mouse_down_out(cx.listener(|this, _, _, cx| this.close(cx)))
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                if event.keystroke.key == "escape" {
+                    this.close(cx);
+                    cx.stop_propagation();
+                }
+            }))
+            .child(list);
+        deferred(anchored().position(opened.at).snap_to_window_with_margin(px(8.)).child(menu)).with_priority(10).into_any_element()
+    }
+}
+
+impl ContextMenu {
+    /// A box of items. `top` is the menu itself, whose hovered submenu
+    /// shows beside it.
+    fn list(&self, items: Rc<Vec<MenuItem>>, submenu: Option<usize>, flip: bool, top: bool, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let c = cx.colors();
+        let rows: Vec<AnyElement> = (0..items.len())
+            .map(|ix| match &items[ix] {
+                MenuItem::Separator => div().mx_1().my_1().h(px(1.)).bg(c.border).into_any_element(),
+                MenuItem::Action(action) => {
+                    let run = action.run.clone();
+                    let danger = action.danger;
+                    row(("menu-item", ix + if top { 0 } else { 1000 }), action.label.clone(), action.icon, danger, cx)
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.close(cx);
+                            run(window, cx);
+                        }))
+                        .when(top, |this| this.on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                            if *hovered && let Some(opened) = &mut this.opened && opened.submenu.is_some() {
+                                opened.submenu = None;
+                                cx.notify();
+                            }
+                        })))
+                        .into_any_element()
+                }
+                MenuItem::Submenu { label, icon, .. } => {
+                    let open = submenu == Some(ix);
+                    let inner = match (&items[ix], open) {
+                        (MenuItem::Submenu { items: inner, .. }, true) => Some(Rc::new(tidy_clone(inner))),
+                        _ => None,
+                    };
+                    let side = inner.map(|inner| {
+                        let list = self.list(inner, None, flip, false, cx);
+                        div()
+                            .absolute()
+                            .top(px(-6.))
+                            .when(!flip, |this| this.left(WIDTH - px(4.)))
+                            .when(flip, |this| this.right(WIDTH - px(4.)))
+                            .child(list)
+                    });
+                    // Its own icon is left out: the arrow goes there.
+                    let _ = icon;
+                    row(("menu-submenu", ix), label.clone(), Some(IconName::ChevronRight), false, cx)
+                        .relative()
+                        .when(open, |this| this.bg(c.accent).text_color(white()))
+                        .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                            if *hovered && let Some(opened) = &mut this.opened {
+                                opened.submenu = Some(ix);
+                                cx.notify();
+                            }
+                        }))
+                        .children(side)
+                        .into_any_element()
+                }
+            })
+            .collect();
+        div()
+            .w(WIDTH)
+            .p(px(6.))
+            .flex()
+            .flex_col()
+            .rounded(px(8.))
+            .bg(c.tooltip)
+            .border_1()
+            .border_color(c.border)
+            .shadow_lg()
+            .text_size(px(14.))
+            .children(rows)
+    }
+}
+
+/// Submenus are built from borrowed items; their actions are shared.
+fn tidy_clone(items: &[MenuItem]) -> Vec<MenuItem> {
+    items
+        .iter()
+        .map(|item| match item {
+            MenuItem::Action(action) => MenuItem::Action(Action {
+                label: action.label.clone(),
+                icon: action.icon,
+                danger: action.danger,
+                run: action.run.clone(),
+            }),
+            MenuItem::Submenu { label, icon, items } => MenuItem::Submenu { label: label.clone(), icon: *icon, items: tidy_clone(items) },
+            MenuItem::Separator => MenuItem::Separator,
+        })
+        .collect()
+}
+
+fn row(id: impl Into<ElementId>, label: SharedString, icon: Option<IconName>, danger: bool, cx: &App) -> Stateful<Div> {
+    let c = cx.colors();
+    div()
+        .id(id)
+        .h(ITEM_HEIGHT)
+        .px_2()
+        .flex()
+        .items_center()
+        .gap_2()
+        .rounded(px(4.))
+        .cursor_pointer()
+        .font_weight(FontWeight::MEDIUM)
+        .when(danger, |this| this.text_color(c.danger))
+        .hover(move |style| if danger { style.bg(c.danger).text_color(white()) } else { style.bg(c.accent).text_color(white()) })
+        .child(div().flex_1().min_w_0().truncate().child(label))
+        .children(icon.map(|icon| Icon::new(icon).size(px(16.))))
+}

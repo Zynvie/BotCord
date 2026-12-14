@@ -13,6 +13,7 @@ use botcord_core::{
     dms::{self, DmChannel, Dms},
     guilds::{self, SidebarChannel},
     messages::{Author, ChatMessage},
+    presence::BotPresence,
     threads::{self, Thread},
     session::{self, Api, BotUser, Cache, EventReceiver, LoginError, PrivilegedIntents, Session, SessionEvent},
     typing::TYPING_FOR,
@@ -85,6 +86,10 @@ pub struct SessionModel {
     /// Archived threads of each channel, fetched when asked for. The cache
     /// only has active ones.
     pub archived: HashMap<Id<ChannelMarker>, Archived>,
+    /// The bot's status and activity.
+    pub presence: BotPresence,
+    /// Bots saved on this computer, for the account switcher.
+    pub accounts: Vec<SavedAccount>,
 }
 
 /// A thread about to be started, in a channel or forum.
@@ -140,6 +145,8 @@ impl SessionModel {
             new_thread: None,
             joined_threads: HashSet::new(),
             archived: HashMap::new(),
+            presence: BotPresence::default(),
+            accounts: Vec::new(),
         };
 
         if let Some(source) = source {
@@ -148,32 +155,80 @@ impl SessionModel {
             return this;
         }
 
-        let saved = Accounts::load()
-            .inspect_err(|error| tracing::warn!(%error, "could not load accounts"))
-            .ok()
-            .and_then(|accounts| accounts.current);
-        if let Some(id) = saved {
-            this.status = Status::Connecting;
-            cx.spawn(async move |this, cx| {
-                let token = session::runtime()
-                    .spawn_blocking(move || accounts::load_token(id))
-                    .await
-                    .map_err(|error| error.to_string())
-                    .and_then(|result| result.map_err(|error| error.to_string()));
-                this.update(cx, |this, cx| match token {
-                    Ok(token) => this.connect(token, cx),
-                    Err(error) => {
-                        tracing::warn!(%error, "could not read the saved token");
-                        this.status = Status::LoggedOut { error: None };
-                        cx.notify();
-                    }
-                })
-                .ok();
-            })
-            .detach();
+        let saved = Accounts::load().inspect_err(|error| tracing::warn!(%error, "could not load accounts")).unwrap_or_default();
+        this.accounts = saved.saved.clone();
+        if let Some(id) = saved.current {
+            this.connect_saved(id, None, cx);
         }
 
         this
+    }
+
+    /// Logs in as a saved bot with its token from the keyring.
+    fn connect_saved(&mut self, id: u64, error_if_missing: Option<SharedString>, cx: &mut Context<Self>) {
+        self.status = Status::Connecting;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let token = session::runtime()
+                .spawn_blocking(move || -> Result<String, accounts::AccountsError> {
+                    let token = accounts::load_token(id)?;
+                    let mut accounts = Accounts::load()?;
+                    if accounts.current != Some(id) {
+                        accounts.current = Some(id);
+                        accounts.save()?;
+                    }
+                    Ok(token)
+                })
+                .await
+                .map_err(|error| error.to_string())
+                .and_then(|result| result.map_err(|error| error.to_string()));
+            this.update(cx, |this, cx| match token {
+                Ok(token) => this.connect(token, id, cx),
+                Err(error) => {
+                    tracing::warn!(%error, "could not read the saved token");
+                    this.status = Status::LoggedOut { error: error_if_missing };
+                    cx.notify();
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Switches to another saved bot.
+    pub fn switch_account(&mut self, id: u64, cx: &mut Context<Self>) {
+        if self.viewer().is_some_and(|viewer| viewer.get() == id) || self.is_busy() {
+            return;
+        }
+        let name = self.accounts.iter().find(|account| account.id == id).map_or_else(|| "that bot".to_owned(), |account| account.name.clone());
+        self.stop(cx);
+        self.connect_saved(id, Some(format!("Couldn't find the saved token for {name}. Log in with it again.").into()), cx);
+    }
+
+    /// Changes the bot's status and activity, and remembers them for it.
+    pub fn set_presence(&mut self, presence: BotPresence, cx: &mut Context<Self>) {
+        self.presence = presence.clone();
+        if let Some(session) = &self.session {
+            for guild in session.set_presence(presence.clone()) {
+                cx.emit(MembersChanged(guild));
+            }
+        }
+        if let Some(viewer) = self.viewer() {
+            let id = viewer.get();
+            if let Some(account) = self.accounts.iter_mut().find(|account| account.id == id) {
+                account.presence = presence.clone();
+            }
+            session::runtime().spawn_blocking(move || {
+                let saved = Accounts::load().and_then(|mut accounts| {
+                    accounts.set_presence(id, presence);
+                    accounts.save()
+                });
+                if let Err(error) = saved {
+                    tracing::warn!(%error, "could not save the bot's presence");
+                }
+            });
+        }
+        cx.notify();
     }
 
     pub fn is_busy(&self) -> bool {
@@ -205,39 +260,79 @@ impl SessionModel {
         }
         self.status = Status::Connecting;
         cx.notify();
-
+        let check = self.check_and_save(token.clone(), cx);
         cx.spawn(async move |this, cx| {
-            let result = match session::check_token(token.clone()).await {
-                Ok(result) => result,
-                Err(error) => Err(LoginError::Network(error.to_string())),
-            };
-            let user = match result {
-                Ok(user) => user,
-                Err(error) => {
-                    this.update(cx, |this, cx| this.fail(error, cx)).ok();
-                    return;
-                }
-            };
-
-            let saved = SavedAccount { id: user.id, name: user.name.clone(), avatar: user.avatar.clone() };
-            let save_token = token.clone();
-            let stored = session::runtime()
-                .spawn_blocking(move || -> Result<(), accounts::AccountsError> {
-                    accounts::save_token(saved.id, &save_token)?;
-                    let mut accounts = Accounts::load()?;
-                    accounts.set_current(saved);
-                    accounts.save()
-                })
-                .await;
-            match stored {
-                Ok(Ok(())) => {}
-                Ok(Err(error)) => tracing::warn!(%error, "logged in, but could not remember the account"),
-                Err(error) => tracing::warn!(%error, "logged in, but could not remember the account"),
-            }
-
-            this.update(cx, |this, cx| this.connect(token, cx)).ok();
+            let result = check.await;
+            this.update(cx, |this, cx| match result {
+                Ok(id) => this.connect(token, id, cx),
+                Err(error) => this.fail(error, cx),
+            })
+            .ok();
         })
         .detach();
+    }
+
+    /// Logs in as another bot from the popup, staying on the current one
+    /// until the token turns out to work.
+    pub fn add_account(&mut self, token: &str, cx: &mut Context<Self>) -> Task<Result<(), String>> {
+        let token = session::clean_token(token);
+        if token.is_empty() {
+            return Task::ready(Err("Paste the bot's token first.".into()));
+        }
+        let check = self.check_and_save(token.clone(), cx);
+        cx.spawn(async move |this, cx| {
+            let id = check.await.map_err(|error| error.to_string())?;
+            this.update(cx, |this, cx| {
+                if this.viewer().is_some_and(|viewer| viewer.get() == id) {
+                    return;
+                }
+                this.stop(cx);
+                this.status = Status::Connecting;
+                this.connect(token, id, cx);
+            })
+            .map_err(|error| error.to_string())
+        })
+    }
+
+    /// Checks a token with Discord and saves the bot it belongs to, with its
+    /// token in the keyring. Gives the bot's ID.
+    fn check_and_save(&mut self, token: String, cx: &mut Context<Self>) -> Task<Result<u64, LoginError>> {
+        cx.spawn(async move |this, cx| {
+            let user = match session::check_token(token.clone()).await {
+                Ok(result) => result?,
+                Err(error) => return Err(LoginError::Network(error.to_string())),
+            };
+            let id = user.id;
+            let previous = this.read_with(cx, |this, _| this.accounts.iter().find(|account| account.id == id).map(|account| account.presence.clone())).ok().flatten();
+            let saved = SavedAccount { id, name: user.name.clone(), avatar: user.avatar.clone(), presence: previous.unwrap_or_default() };
+            let stored = session::runtime()
+                .spawn_blocking(move || -> Result<Accounts, accounts::AccountsError> {
+                    accounts::save_token(saved.id, &token)?;
+                    let mut accounts = Accounts::load()?;
+                    accounts.set_current(saved);
+                    accounts.save()?;
+                    Ok(accounts)
+                })
+                .await;
+            let accounts = match stored {
+                Ok(Ok(accounts)) => Some(accounts.saved),
+                Ok(Err(error)) => {
+                    tracing::warn!(%error, "logged in, but could not remember the account");
+                    None
+                }
+                Err(error) => {
+                    tracing::warn!(%error, "logged in, but could not remember the account");
+                    None
+                }
+            };
+            this.update(cx, |this, _| {
+                if let Some(accounts) = accounts {
+                    this.accounts = accounts;
+                }
+            })
+            .ok();
+            Ok(id)
+        })
     }
 
     pub fn log_out(&mut self, cx: &mut Context<Self>) {
@@ -248,9 +343,22 @@ impl SessionModel {
         self.stop(cx);
         self.status = Status::LoggedOut { error: None };
         cx.notify();
-        if let Some(id) = id {
-            forget_account(id);
-        }
+        let Some(id) = id else { return };
+        self.accounts.retain(|account| account.id != id);
+        let forgotten = forget_account(id);
+        // With another bot saved, carry on as that one instead of showing the
+        // login screen, which is for when there are none.
+        let Some(next) = self.accounts.first().map(|account| account.id) else { return };
+        cx.spawn(async move |this, cx| {
+            forgotten.await;
+            this.update(cx, |this, cx| {
+                if matches!(this.status, Status::LoggedOut { .. }) {
+                    this.connect_saved(next, None, cx);
+                }
+            })
+            .ok();
+        })
+        .detach();
     }
 
     pub fn select_guild(&mut self, guild: Id<GuildMarker>, cx: &mut Context<Self>) {
@@ -693,8 +801,9 @@ impl SessionModel {
         cx.notify();
     }
 
-    fn connect(&mut self, token: String, cx: &mut Context<Self>) {
-        let (session, events) = Session::connect(token);
+    fn connect(&mut self, token: String, id: u64, cx: &mut Context<Self>) {
+        self.presence = self.accounts.iter().find(|account| account.id == id).map(|account| account.presence.clone()).unwrap_or_default();
+        let (session, events) = Session::connect(token, self.presence.clone());
         self.start(session, events, cx);
     }
 
@@ -746,7 +855,7 @@ impl SessionModel {
                 if error == LoginError::InvalidToken
                     && let Ok(Some(id)) = Accounts::load().map(|accounts| accounts.current)
                 {
-                    forget_account(id);
+                    drop(forget_account(id));
                 }
                 self.fail(error, cx);
             }
@@ -884,14 +993,15 @@ fn members_changed(event: &Event, intents: PrivilegedIntents) -> Option<Id<Guild
 }
 
 /// Removes the token from the keyring and stops logging in on startup.
-fn forget_account(id: u64) {
-    session::runtime().spawn_blocking(move || {
+/// Gives a future for when it's done; it happens whether or not that's awaited.
+fn forget_account(id: u64) -> impl Future<Output = ()> + Send + 'static {
+    let done = session::runtime().spawn_blocking(move || {
         if let Err(error) = accounts::delete_token(id) {
             tracing::warn!(%error, "could not delete the saved token");
         }
         match Accounts::load() {
             Ok(mut accounts) => {
-                accounts.current = None;
+                accounts.remove(id);
                 if let Err(error) = accounts.save() {
                     tracing::warn!(%error, "could not save accounts");
                 }
@@ -899,4 +1009,7 @@ fn forget_account(id: u64) {
             Err(error) => tracing::warn!(%error, "could not load accounts"),
         }
     });
+    async move {
+        done.await.ok();
+    }
 }

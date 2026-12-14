@@ -5,13 +5,16 @@ use std::{fs, io, path::Path};
 
 use serde::{Deserialize, Serialize};
 
-use crate::{APP_ID, config_dir};
+use crate::{APP_ID, config_dir, presence::BotPresence};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SavedAccount {
     pub id: u64,
     pub name: String,
     pub avatar: Option<String>,
+    /// The status and activity last set for it.
+    #[serde(default)]
+    pub presence: BotPresence,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -65,12 +68,35 @@ impl Accounts {
         Ok(())
     }
 
-    /// Adds or updates an account and makes it the current one.
+    /// Adds or updates an account and makes it the current one. A known
+    /// account keeps the presence set for it.
     pub fn set_current(&mut self, account: SavedAccount) {
         self.current = Some(account.id);
         match self.saved.iter_mut().find(|saved| saved.id == account.id) {
-            Some(saved) => *saved = account,
+            Some(saved) => {
+                let presence = std::mem::take(&mut saved.presence);
+                *saved = SavedAccount { presence, ..account };
+            }
             None => self.saved.push(account),
+        }
+    }
+
+    /// The presence saved for an account, or the default.
+    pub fn presence(&self, id: u64) -> BotPresence {
+        self.saved.iter().find(|saved| saved.id == id).map(|saved| saved.presence.clone()).unwrap_or_default()
+    }
+
+    pub fn set_presence(&mut self, id: u64, presence: BotPresence) {
+        if let Some(saved) = self.saved.iter_mut().find(|saved| saved.id == id) {
+            saved.presence = presence;
+        }
+    }
+
+    /// Forgets an account entirely; it no longer shows in the switcher.
+    pub fn remove(&mut self, id: u64) {
+        self.saved.retain(|saved| saved.id != id);
+        if self.current == Some(id) {
+            self.current = None;
         }
     }
 }
@@ -110,9 +136,9 @@ mod tests {
         let path = dir.join("accounts.toml");
 
         let mut accounts = Accounts::default();
-        accounts.set_current(SavedAccount { id: 1, name: "One".into(), avatar: None });
-        accounts.set_current(SavedAccount { id: 2, name: "Two".into(), avatar: Some("abc".into()) });
-        accounts.set_current(SavedAccount { id: 1, name: "One renamed".into(), avatar: None });
+        accounts.set_current(SavedAccount { id: 1, name: "One".into(), avatar: None, presence: BotPresence::default() });
+        accounts.set_current(SavedAccount { id: 2, name: "Two".into(), avatar: Some("abc".into()), presence: BotPresence::default() });
+        accounts.set_current(SavedAccount { id: 1, name: "One renamed".into(), avatar: None, presence: BotPresence::default() });
         accounts.save_to(&path).unwrap();
 
         let loaded = Accounts::load_from(&path).unwrap();

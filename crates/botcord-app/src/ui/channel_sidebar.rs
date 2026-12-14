@@ -7,11 +7,13 @@ use gpui_kit::*;
 use twilight_model::{channel::ChannelType, id::Id};
 
 use botcord_core::{dms::DmChannel, members::{self, Presence}};
-use twilight_model::id::marker::ChannelMarker;
+use twilight_model::id::marker::{ChannelMarker, UserMarker};
 
 use super::{
     LEFT_COLUMN_BOTTOM_SPACE,
     avatar::Avatar,
+    context_menu::{self, MenuItem},
+    menus::UserMenu,
     member_list::app_tag,
     new_dm, profile,
     scroll_list::ScrollList,
@@ -243,6 +245,8 @@ fn dm_row(
     let ring = if selected { c.selected } else { c.sidebar };
     let status = presence.and_then(profile::status_color);
     let close_session = session.clone();
+    let menu_session = session.clone();
+    let user: Id<UserMarker> = Id::new(dm.user.max(1));
     div()
         .id(ElementId::Name(format!("dm-{channel}").into()))
         .group("dm-row")
@@ -257,6 +261,14 @@ fn dm_row(
         .when(selected, |row| row.bg(c.selected))
         .when(!selected, |row| row.hover(|style| style.bg(c.hover)))
         .on_click(move |_, _, cx| session.update(cx, |session, cx| session.open_dm(channel, cx)))
+        .on_mouse_down(MouseButton::Right, move |event, window, cx| {
+            let session = menu_session.clone();
+            let close = session.clone();
+            let extra = vec![MenuItem::action("Close DM", move |_, cx| close.update(cx, |session, cx| session.close_dm(channel, cx))).icon(IconName::X)];
+            let at = point(event.position.x + px(16.), event.position.y - px(20.));
+            let menu = UserMenu { session, profile: profile::popout(cx), guild: None, user, at, side: profile::Side::Right };
+            context_menu::open(menu.items(extra, cx), event.position, window, cx);
+        })
         .child(
             div()
                 .relative()

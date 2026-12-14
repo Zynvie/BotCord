@@ -65,6 +65,7 @@ pub struct ChatMessage {
     pub mention_roles: Vec<Id<RoleMarker>>,
     /// The thread started on it, or, for "started a thread", the thread.
     pub thread: Option<ThreadLink>,
+    pub pinned: bool,
 }
 
 /// A thread as a message mentions it. The cache has the live name and
@@ -273,6 +274,7 @@ impl ChatMessage {
             mention_everyone: message.mention_everyone,
             mention_roles: message.mention_roles.clone(),
             thread: thread_link(message),
+            pinned: message.pinned,
         }
     }
 
@@ -772,6 +774,7 @@ mod tests {
             mention_roles: Vec::new(),
             mentions: Vec::new(),
             thread: None,
+            pinned: false,
         }
     }
 

@@ -39,7 +39,9 @@ use super::{
     channel_sidebar::channel_icon,
     attachments::{self, Players},
     stickers::{self, Stickers},
+    context_menu::{self, MenuItem},
     delete_modal::DeleteModal,
+    menus::UserMenu,
     emoji_picker::{self, EmojiPicker, PickerEvent, Tab},
     image_viewer::ImageViewer,
     profile::{self, ProfilePopout, Side},
@@ -1120,7 +1122,7 @@ impl ChatView {
         });
         // Its row is always there, so the list doesn't jump when someone
         // starts typing.
-        let typing = div().h(px(20.)).px_2().flex().items_center().text_size(px(13.)).text_color(c.text_muted).children(typing);
+        let typing = div().h(px(18.)).px_2().flex().items_center().text_size(px(13.)).text_color(c.text_muted).children(typing);
         let suggestions = if can_send { self.render_suggestions(cx) } else { None };
         // Bottom edge and height line up with the user panel on the left.
         div().flex_none().px_4().pb(px(8.)).child(typing).children(error).children(reply_bar).child(
@@ -1579,6 +1581,16 @@ impl MessagesView {
             revealed: self.revealed.clone(),
             players: self.players.clone(),
             stickers: self.stickers.clone(),
+            menu: Rc::new(MenuContext {
+                view: cx.weak_entity(),
+                store: self.store.clone(),
+                guild: self.guild,
+                bot,
+                can_send,
+                can_manage,
+                can_react,
+                can_thread,
+            }),
         };
         let c = cx.colors();
 
@@ -1613,7 +1625,7 @@ impl MessagesView {
                 .size_full()
                 // No gaps of its own between rows: the rows space themselves.
                 .with_row_style(StyleRefinement::default().px(px(0.)).pb(px(0.)))
-                .with_list_style(StyleRefinement::default().pt(px(0.)).pb(px(16.)))
+                .with_list_style(StyleRefinement::default().pt(px(0.)).pb(px(0.)))
                 .scrollbar(true)
                 .jump_button(false)
                 .with_bottom_fade(c.chat),
@@ -2188,6 +2200,19 @@ pub(super) struct RowContext {
     pub(super) revealed: Rc<HashSet<(Id<MessageMarker>, usize)>>,
     pub(super) players: Rc<RefCell<Players>>,
     pub(super) stickers: Rc<RefCell<Stickers>>,
+    /// What right-click menus need, kept for after the row is drawn.
+    menu: Rc<MenuContext>,
+}
+
+struct MenuContext {
+    view: WeakEntity<MessagesView>,
+    store: Entity<MessageStore>,
+    guild: Option<Id<GuildMarker>>,
+    bot: Option<Id<UserMarker>>,
+    can_send: bool,
+    can_manage: bool,
+    can_react: bool,
+    can_thread: bool,
 }
 
 fn message_row(
@@ -2223,7 +2248,13 @@ fn message_row(
             this.hover(|this| this.bg(c.message_hover))
         })
         .when(marked, |this| this.child(div().absolute().left_0().top_0().bottom_0().w(px(2.)).bg(c.accent)))
-        .when(pinged, |this| this.child(div().absolute().left_0().top_0().bottom_0().w(px(2.)).bg(ping)));
+        .when(pinged, |this| this.child(div().absolute().left_0().top_0().bottom_0().w(px(2.)).bg(ping)))
+        .when(*state == SendState::Sent, |this| {
+            let (menu, message) = (context.menu.clone(), message.clone());
+            this.on_mouse_down(MouseButton::Right, move |event, window, cx| {
+                context_menu::open(message_menu(&message, &menu, event.position), event.position, window, cx);
+            })
+        });
     // Added last so it's drawn over the message.
     let tools = if *state == SendState::Sent && editing.is_none() { toolbar(message, context, cx) } else { None };
 
@@ -2317,10 +2348,20 @@ fn message_row(
     let open_profile = |element: Stateful<Div>| {
         let Some((popout, guild)) = profile.clone() else { return element };
         let user = author.id;
-        element.cursor_pointer().on_click(move |event, window, cx| {
-            let at = point(event.position().x + px(16.), event.position().y - px(20.));
-            popout.update(cx, |popout, cx| popout.open(guild, user, at, Side::Right, window, cx));
-        })
+        let session = context.session.clone();
+        let menu_popout = popout.clone();
+        element
+            .cursor_pointer()
+            .on_click(move |event, window, cx| {
+                let at = point(event.position().x + px(16.), event.position().y - px(20.));
+                popout.update(cx, |popout, cx| popout.open(guild, user, at, Side::Right, window, cx));
+            })
+            .on_mouse_down(MouseButton::Right, move |event, window, cx| {
+                cx.stop_propagation();
+                let at = point(event.position.x + px(16.), event.position.y - px(20.));
+                let menu = UserMenu { session: session.clone(), profile: Some(menu_popout.clone()), guild, user, at, side: Side::Right };
+                context_menu::open(menu.items(Vec::new(), cx), event.position, window, cx);
+            })
     };
     let reply = message.reply.as_deref().map(|reply| reply_line(reply, message, context, cx));
     let avatar_top = if reply.is_some() { px(4.) + REPLY_HEIGHT } else { px(4.) };
@@ -2731,6 +2772,74 @@ fn toolbar(message: &Rc<ChatMessage>, context: &RowContext, cx: &App) -> Option<
             .children(edit)
             .children(delete),
     )
+}
+
+/// What right-clicking a message offers, much as in Discord.
+fn message_menu(message: &Rc<ChatMessage>, context: &MenuContext, at: Point<Pixels>) -> Vec<MenuItem> {
+    let own = context.bot == Some(message.author.id);
+    let text = match &message.body {
+        Body::Text(text) => Some(text.clone()),
+        Body::System(_) => None,
+    };
+    let is_text = text.is_some();
+    let view = context.view.clone();
+    let mut items = Vec::new();
+    if context.can_react {
+        let (view, message) = (view.clone(), message.clone());
+        items.push(MenuItem::action("Add Reaction", move |_, cx| {
+            let message = message.clone();
+            view.update(cx, |_, cx| cx.emit(MessageAction::React(message, at))).ok();
+        }).icon(IconName::FaceSlightlySmilingPlus));
+    }
+    items.push(MenuItem::Separator);
+    if own && is_text {
+        let (view, message) = (view.clone(), message.clone());
+        items.push(MenuItem::action("Edit Message", move |window, cx| {
+            view.update(cx, |view, cx| view.start_edit(&message, window, cx)).ok();
+        }).icon(IconName::Pencil));
+    }
+    if is_text && context.can_send {
+        let (view, message) = (view.clone(), message.clone());
+        items.push(MenuItem::action("Reply", move |_, cx| {
+            let message = message.clone();
+            view.update(cx, |_, cx| cx.emit(MessageAction::Reply(message))).ok();
+        }).icon(IconName::Reply));
+    }
+    if context.can_thread && is_text && message.thread.is_none() {
+        let (view, message) = (view.clone(), message.clone());
+        items.push(MenuItem::action("Create Thread", move |_, cx| {
+            let message = message.clone();
+            view.update(cx, |_, cx| cx.emit(MessageAction::CreateThread(message))).ok();
+        }).icon(IconName::MessageSquareText));
+    }
+    if is_text && (context.can_manage || context.guild.is_none()) {
+        let (store, message) = (context.store.clone(), message.clone());
+        let pin = !message.pinned;
+        items.push(MenuItem::action(if pin { "Pin Message" } else { "Unpin Message" }, move |_, cx| {
+            store.update(cx, |store, cx| store.pin(message.channel_id, message.id, pin, cx));
+        }).icon(IconName::Pin));
+    }
+    items.push(MenuItem::Separator);
+    if let Some(text) = text.filter(|text| !text.is_empty()) {
+        items.push(MenuItem::copy("Copy Text", text));
+    }
+    let place = context.guild.map_or_else(|| "@me".to_owned(), |guild| guild.to_string());
+    items.push(MenuItem::copy("Copy Message Link", format!("https://discord.com/channels/{place}/{}/{}", message.channel_id, message.id)).icon(IconName::ArrowUpRight));
+    items.push(MenuItem::copy("Copy Message ID", message.id.to_string()).icon(IconName::IdCard));
+    if own || context.can_manage {
+        let (store, message) = (context.store.clone(), message.clone());
+        items.push(MenuItem::Separator);
+        items.push(MenuItem::action("Delete Message", move |window, cx| {
+            // Shift skips asking, as on the toolbar.
+            if window.modifiers().shift {
+                store.update(cx, |store, cx| store.delete(message.channel_id, message.id, cx));
+            } else {
+                let message = message.clone();
+                view.update(cx, |_, cx| cx.emit(MessageAction::Delete(message))).ok();
+            }
+        }).icon(IconName::Trash).danger());
+    }
+    items
 }
 
 /// The box a message is edited in, in place of its text.

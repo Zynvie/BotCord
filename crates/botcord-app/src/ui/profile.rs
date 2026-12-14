@@ -110,6 +110,7 @@ impl EventEmitter<Mention> for ProfilePopout {}
 
 impl ProfilePopout {
     pub fn new(session: Entity<SessionModel>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        cx.set_global(Popouts(cx.entity()));
         let dm = cx.new(|cx| TextareaState::new(window, cx).auto_grow(1, 4).submit_on_enter(true));
         let role_search = cx.new(|cx| InputState::new(window, cx).placeholder("Role"));
         let subscriptions = vec![
@@ -971,6 +972,15 @@ impl ProfilePopout {
                 },
             )))
     }
+}
+
+struct Popouts(Entity<ProfilePopout>);
+
+impl Global for Popouts {}
+
+/// The app's profile popout, for places that aren't given it.
+pub fn popout(cx: &App) -> Option<Entity<ProfilePopout>> {
+    cx.try_global::<Popouts>().map(|popouts| popouts.0.clone())
 }
 
 pub fn status_color(presence: Presence) -> Option<Hsla> {
