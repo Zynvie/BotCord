@@ -11,15 +11,16 @@ use std::{
 
 use botcord_core::{
     typing::{self, RESEND_AFTER},
+    threads,
     guilds::{self, SidebarChannel},
     members,
     embeds, emoji,
-    messages::{self, Author, Body, ChatMessage, ReactionEmoji, ReplyPreview, Segment, Sticker},
+    messages::{self, Author, Body, ChatMessage, ReactionEmoji, ReplyPreview, Segment, Sticker, ThreadLink},
     session::{self, Cache, MAX_UPLOADS, ReplyTo},
 };
 use gpui_kit::assets::IconName;
 use gpui_kit::component::Icon;
-use gpui_kit::component::input::{Enter, Escape, IndentInline, InputEvent, MoveDown, MoveUp, Paste, Textarea, TextareaState};
+use gpui_kit::component::input::{Enter, Escape, IndentInline, Input, InputEvent, InputState, MoveDown, MoveUp, Paste, Textarea, TextareaState};
 use gpui_kit::component::message_scroller::{MessageScroller, MessageScrollerState};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -28,7 +29,7 @@ use twilight_model::{
     channel::ChannelType,
     id::{
         Id,
-        marker::{ChannelMarker, GuildMarker, MessageMarker, RoleMarker, UserMarker},
+        marker::{ChannelMarker, GuildMarker, MessageMarker, RoleMarker, TagMarker, UserMarker},
     },
 };
 
@@ -50,7 +51,7 @@ use super::{
 use crate::{
     assets,
     messages::{History, HistoryChanged, LoadStatus, MessageStore, Outgoing},
-    session::{SessionModel, Status},
+    session::{NewThread, SessionModel, Status},
     settings::AppSettings,
     theme::ActiveColors,
 };
@@ -79,6 +80,17 @@ enum MessageAction {
     React(Rc<ChatMessage>, Point<Pixels>),
     /// Editing finished, so the message box can have the keyboard back.
     EditEnded,
+    /// Start a thread on the message.
+    CreateThread(Rc<ChatMessage>),
+    /// Show the channel's threads, from "started a thread".
+    ShowThreads,
+}
+
+/// Where a chat is: the main one, or the thread beside it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Pane {
+    Main,
+    Side,
 }
 
 /// A message being answered from the message box.
@@ -151,6 +163,7 @@ struct ChannelList {
 }
 
 pub struct ChatView {
+    pane: Pane,
     session: Entity<SessionModel>,
     store: Entity<MessageStore>,
     /// The open channel, if messages can be read and sent in it.
@@ -176,6 +189,18 @@ pub struct ChatView {
     typing_shown: Vec<String>,
     /// When the bot last told Discord it's typing, and where.
     typing_sent: Option<(Id<ChannelMarker>, Instant)>,
+    /// The name box of a thread or post being started, in the side pane.
+    thread_name: Entity<InputState>,
+    /// The tags picked for a new forum post.
+    post_tags: Vec<Id<TagMarker>>,
+    /// What the new thread form was last set up for.
+    composing_for: Option<(Id<ChannelMarker>, Option<Id<MessageMarker>>)>,
+    creating: bool,
+    create_error: Option<SharedString>,
+    /// A forum's posts, shown in the main pane instead of messages.
+    forum: Option<Entity<super::forum::ForumView>>,
+    /// The thread list under the header's threads button.
+    thread_list: Option<Entity<super::thread_list::ThreadList>>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -189,6 +214,7 @@ struct Suggesting {
 
 impl ChatView {
     pub fn new(
+        pane: Pane,
         session: Entity<SessionModel>,
         profile: Entity<ProfilePopout>,
         delete: Entity<DeleteModal>,
@@ -202,7 +228,20 @@ impl ChatView {
             TextareaState::new(window, cx).auto_grow(1, 12).submit_on_enter(true).placeholder("Message")
         });
         let emoji_picker = cx.new(|cx| EmojiPicker::new(session.clone(), window, cx));
+        let thread_name = cx.new(|cx| InputState::new(window, cx).placeholder("Thread name"));
+        let (forum, thread_list) = match pane {
+            Pane::Main => (
+                Some(cx.new(|cx| super::forum::ForumView::new(session.clone(), window, cx))),
+                Some(cx.new(|cx| super::thread_list::ThreadList::new(session.clone(), window, cx))),
+            ),
+            Pane::Side => (None, None),
+        };
         let subscriptions = vec![
+            cx.subscribe_in(&thread_name, window, |this, _, event: &InputEvent, window, cx| match event {
+                InputEvent::PressEnter { .. } => this.create_thread(window, cx),
+                InputEvent::Change => cx.notify(),
+                _ => {}
+            }),
             cx.observe_in(&session, window, |this, session, window, cx| {
                 this.follow_selection(window, cx);
                 let names = this.channel.map(|channel| session.read(cx).typing_names(channel)).unwrap_or_default();
@@ -253,9 +292,15 @@ impl ChatView {
                     this.emoji_picker.update(cx, |picker, cx| picker.react_to(channel, id, at, window, cx));
                 }
                 MessageAction::EditEnded => this.composer.update(cx, |composer, cx| composer.focus(window, cx)),
+                MessageAction::CreateThread(message) => {
+                    let message = message.clone();
+                    this.session.update(cx, |session, cx| session.start_new_thread(message.channel_id, Some(message), String::new(), cx));
+                }
+                MessageAction::ShowThreads => this.toggle_thread_list(window, cx),
             }),
         ];
         let mut this = Self {
+            pane,
             session,
             store,
             channel: None,
@@ -273,6 +318,13 @@ impl ChatView {
             suggesting: None,
             typing_shown: Vec::new(),
             typing_sent: None,
+            thread_name,
+            post_tags: Vec::new(),
+            composing_for: None,
+            creating: false,
+            create_error: None,
+            forum,
+            thread_list,
             _subscriptions: subscriptions,
         };
         this.follow_selection(window, cx);
@@ -292,10 +344,16 @@ impl ChatView {
             self.messages.update(cx, |messages, cx| messages.reset(cx));
             return;
         }
-        let open = open_channel(model);
+        let open = open_channel(model, self.pane);
         let content_intent = model.intents.message_content;
         let guild = if model.home { None } else { model.selected_guild };
-        let new_since = model.new_since;
+        // Threads get no "NEW" line.
+        let new_since = if self.pane == Pane::Main { model.new_since } else { None };
+        let composing = self.composing(cx).map(|new| (new.parent, new.message.as_ref().map(|message| message.id)));
+        if composing != self.composing_for {
+            self.composing_for = composing;
+            self.set_up_new_thread(window, cx);
+        }
         self.messages.update(cx, |messages, cx| {
             messages.set_context(content_intent, guild, cx);
             messages.show(open.clone(), cx);
@@ -320,6 +378,11 @@ impl ChatView {
         let draft = channel.and_then(|channel| self.drafts.get(&channel)).cloned().unwrap_or_default();
         let placeholder = match &open {
             Some(channel) if channel.kind == ChannelType::Private => format!("Message @{}", channel.name),
+            // The side panel is narrow, so long thread names are cut short.
+            Some(channel) if channel.is_thread() && channel.name.chars().count() > 28 => {
+                format!("Message {}…", channel.name.chars().take(26).collect::<String>().trim_end())
+            }
+            Some(channel) if channel.is_thread() => format!("Message {}", channel.name),
             Some(channel) => format!("Message #{}", channel.name),
             None => "Message".into(),
         };
@@ -341,10 +404,114 @@ impl ChatView {
             return false;
         };
         // Discord says if a DM is closed to the bot only when it tries.
+        if cache.channel(channel).is_none()
+            && let Some(thread) = model.thread(channel)
+            && let Some(parent) = thread.parent
+        {
+            return guilds::can_send_in_thread(cache, parent, thread.locked, Id::new(user.id));
+        }
         model.is_dm(channel) || guilds::can_send(cache, channel, Id::new(user.id))
     }
 
-    /// Sends what's in the message box.
+    /// The thread or post being started, if this is the side pane and one is.
+    fn composing(&self, cx: &App) -> Option<NewThread> {
+        (self.pane == Pane::Side).then(|| self.session.read(cx).new_thread.clone()).flatten()
+    }
+
+    /// Fills in the new thread form: named after the message it's started
+    /// on, like Discord, or empty.
+    fn set_up_new_thread(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(new) = self.composing(cx) else { return };
+        let name: String = Some(new.title.clone())
+            .filter(|title| !title.is_empty())
+            .or_else(|| new.message.as_ref()
+            .and_then(|message| match &message.body {
+                Body::Text(text) => {
+                    let guild = self.session.read(cx).selected_guild;
+                    let text = written_out(&botcord_core::markdown::plain(text), &message.mentions, guild, &self.session, messages::now_micros(), &TimeZone::system(), cx);
+                    Some(text.split_whitespace().collect::<Vec<_>>().join(" "))
+                }
+                Body::System(_) => None,
+            })
+            .map(|text| text.chars().take(40).collect()))
+            .unwrap_or_default();
+        self.post_tags.clear();
+        self.create_error = None;
+        self.creating = false;
+        let placeholder = if new.forum { "Post title" } else { "Thread name" };
+        self.thread_name.update(cx, |input, cx| {
+            input.set_value(name, window, cx);
+            input.set_placeholder(placeholder, window, cx);
+            input.focus(window, cx);
+        });
+        let message = if new.forum { "Write the first message of your post" } else { "Start the conversation" };
+        self.composer.update(cx, |composer, cx| {
+            composer.set_value("", window, cx);
+            composer.set_placeholder(message, window, cx);
+        });
+        cx.notify();
+    }
+
+    /// Starts the thread or post being written.
+    fn create_thread(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(new) = self.composing(cx) else { return };
+        let name = self.thread_name.read(cx).value().trim().to_owned();
+        let content = self.with_emoji(self.composer.read(cx).value().trim(), cx);
+        if self.creating {
+            return;
+        }
+        let problem = if name.is_empty() {
+            Some(if new.forum { "Give your post a title." } else { "Give the thread a name." })
+        } else if name.chars().count() > 100 {
+            Some("Names can be at most 100 characters.")
+        } else if new.forum && content.is_empty() {
+            Some("Write the first message of your post.")
+        } else {
+            None
+        };
+        if let Some(problem) = problem {
+            self.create_error = Some(problem.into());
+            cx.notify();
+            return;
+        }
+        self.creating = true;
+        self.create_error = None;
+        cx.notify();
+        let tags = self.post_tags.clone();
+        let task = self.session.update(cx, |session, cx| session.create_thread(name, content, tags, cx));
+        cx.spawn_in(window, async move |this, cx| {
+            let result = task.await;
+            this.update_in(cx, |this, window, cx| {
+                this.creating = false;
+                match result {
+                    Ok(()) => this.composer.update(cx, |composer, cx| composer.clean(window, cx)),
+                    Err(error) => this.create_error = Some(format!("Couldn't start it: {error}").into()),
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn toggle_post_tag(&mut self, tag: Id<TagMarker>, cx: &mut Context<Self>) {
+        if !self.post_tags.contains(&tag) {
+            // Discord allows five tags on a post.
+            if self.post_tags.len() < 5 {
+                self.post_tags.push(tag);
+            }
+        } else {
+            self.post_tags.retain(|picked| *picked != tag);
+        }
+        cx.notify();
+    }
+
+    fn toggle_thread_list(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(list) = self.thread_list.clone() else { return };
+        let Some(channel) = self.channel else { return };
+        list.update(cx, |list, cx| list.toggle(channel, window, cx));
+    }
+
     /// Adds an @mention of `user` to the end of the message box.
     pub fn insert_mention(&mut self, user: Id<UserMarker>, window: &mut Window, cx: &mut Context<Self>) {
         if self.channel.is_none() {
@@ -359,7 +526,11 @@ impl ChatView {
     }
 
     fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.send(Vec::new(), window, cx);
+        if self.composing(cx).is_some() {
+            self.create_thread(window, cx);
+        } else {
+            self.send(Vec::new(), window, cx);
+        }
     }
 
     /// Sends what's in the message box, with `stickers` if any were picked:
@@ -824,7 +995,7 @@ impl ChatView {
 
     fn render_composer(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let c = cx.colors();
-        let can_send = self.channel.is_some() && self.can_send(cx);
+        let can_send = (self.channel.is_some() && self.can_send(cx)) || self.composing(cx).is_some();
         let length = self.composer.read(cx).value().chars().count();
         // Like Discord, count down only near the limit.
         let remaining = messages::MAX_LENGTH as i64 - length as i64;
@@ -1091,6 +1262,28 @@ impl MessagesView {
         }
     }
 
+    /// Fetches the newest message of each thread started in the channel,
+    /// for the cards under the messages they were started on.
+    fn fetch_thread_previews(&self, channel: Id<ChannelMarker>, cx: &mut Context<Self>) {
+        let wanted: Vec<_> = {
+            let (store, model) = (self.store.read(cx), self.session.read(cx));
+            let Some(cache) = model.cache() else { return };
+            let Some(history) = store.history(channel) else { return };
+            history
+                .messages
+                .iter()
+                .filter_map(|message| message.thread.as_ref())
+                .filter_map(|link| Some((link.id, cache.channel(link.id)?.last_message_id?.cast::<MessageMarker>())))
+                .filter(|(thread, last)| store.peek(*thread, *last).is_none())
+                .collect()
+        };
+        for (thread, last) in wanted {
+            self.store.update(cx, |store, cx| {
+                store.preview(thread, last, cx);
+            });
+        }
+    }
+
     fn set_replying(&mut self, id: Option<Id<MessageMarker>>, cx: &mut Context<Self>) {
         if self.replying != id {
             self.replying = id;
@@ -1275,14 +1468,10 @@ impl MessagesView {
                 .into_any_element();
         };
         if !channel.can_open() {
-            let (title, text) = match channel.kind {
-                ChannelType::GuildForum | ChannelType::GuildMedia => {
-                    ("Forums aren't supported yet", "Posts in forum channels will show up in a later version.")
-                }
-                _ => ("Nothing to read here yet", "This kind of channel will be supported in a later version."),
-            };
+            let (title, text) = ("Nothing to read here yet", "This kind of channel will be supported in a later version.");
             return empty_state(title, text, cx).into_any_element();
         }
+        self.fetch_thread_previews(channel.id, cx);
 
         let store = self.store.read(cx);
         let history = store.history(channel.id);
@@ -1340,6 +1529,26 @@ impl MessagesView {
         };
         let action_error = history.action_error.clone();
         let channel_name: SharedString = channel.name.clone().into();
+        let can_thread = channel.has_threads()
+            && model.cache().zip(bot).is_some_and(|(cache, bot)| guilds::can_start_threads(cache, channel_id, bot));
+        // A thread starts with what it is and where, a forum post with its tags and title.
+        let thread_intro = channel.is_thread().then(|| {
+            let thread = model.thread(channel_id);
+            let parent = thread.as_ref().and_then(|thread| thread.parent);
+            let parent_channel = parent.and_then(|parent| model.cache().and_then(|cache| cache.channel(parent).map(|channel| (channel.name.clone().unwrap_or_default(), channel.kind))));
+            let forum = parent_channel.as_ref().is_some_and(|(_, kind)| threads::is_forum(*kind));
+            let tags = match (&thread, parent, model.cache()) {
+                (Some(thread), Some(parent), Some(cache)) => threads::forum_tags(cache, parent).into_iter().filter(|tag| thread.tags.contains(&tag.id)).collect(),
+                _ => Vec::new(),
+            };
+            let owner = thread.as_ref().and_then(|thread| thread.owner).map(|owner| {
+                let cached = model.cache().and_then(|cache| cache.user(owner).map(|user| (user.name.clone(), user.global_name.clone(), user.avatar, user.bot)));
+                let (name, global, avatar, bot) = cached.unwrap_or_else(|| ("Someone".into(), None, None, false));
+                let author = Author { id: owner, name: global.unwrap_or(name), avatar_url: messages::avatar_url(owner, avatar, 64), bot };
+                look(&author, self.guild, &self.session, cx)
+            });
+            ThreadIntro { name: channel.name.clone().into(), parent: parent_channel.map(|(name, _)| name.into()), forum, tags, owner }
+        });
         // A DM starts with who it's with instead of a channel welcome.
         let dm_intro = model.dms.get(channel_id.get()).map(|dm| DmIntro {
             name: dm.name.clone().into(),
@@ -1362,6 +1571,7 @@ impl MessagesView {
             can_send,
             can_manage,
             can_react,
+            can_thread,
             editing: self.editing.as_ref().map(|editing| (editing.id, editing.input.clone())),
             replying: self.replying,
             flash: self.flash,
@@ -1386,9 +1596,10 @@ impl MessagesView {
                         }
                     }
                     match &rows[ix] {
-                        Row::Intro => match &dm_intro {
-                            Some(dm) => dm_intro_row(dm, cx).into_any_element(),
-                            None => intro(&channel_name, cx).into_any_element(),
+                        Row::Intro => match (&dm_intro, &thread_intro) {
+                            (Some(dm), _) => dm_intro_row(dm, cx).into_any_element(),
+                            (None, Some(thread)) => thread_intro_row(thread, cx).into_any_element(),
+                            (None, None) => intro(&channel_name, cx).into_any_element(),
                         },
                         Row::Day { day, new } => day_divider(*day, *new, cx).into_any_element(),
                         Row::New => new_divider(cx).into_any_element(),
@@ -1443,10 +1654,15 @@ impl Render for MessagesView {
 impl Render for ChatView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let c = cx.colors();
-        let channel = open_channel(self.session.read(cx));
+        let model = self.session.read(cx);
+        let channel = open_channel(model, self.pane);
+        let composing = self.composing(cx);
+        if self.pane == Pane::Side && channel.is_none() && composing.is_none() {
+            return div().into_any_element();
+        }
         let is_dm = channel.as_ref().is_some_and(|channel| channel.kind == ChannelType::Private);
+        let is_forum = channel.as_ref().is_some_and(|channel| threads::is_forum(channel.kind));
         let dm_status = if is_dm {
-            let model = self.session.read(cx);
             channel
                 .as_ref()
                 .and_then(|channel| model.dms.get(channel.id.get()))
@@ -1456,52 +1672,69 @@ impl Render for ChatView {
             None
         };
 
-        let header = match &channel {
-            Some(channel) => div()
-                .flex()
-                .items_center()
-                .gap_2()
-                .min_w_0()
-                .flex_1()
-                .child(Icon::new(channel_icon(channel.kind)).size(px(20.)).text_color(c.text_muted))
-                .child(div().flex_none().font_weight(FontWeight::SEMIBOLD).child(channel.name.clone()))
-                .when_some(dm_status, |header, color| header.child(div().flex_none().size(px(8.)).rounded_full().bg(color)))
-                .when_some(channel.topic.clone().filter(|topic| !topic.is_empty()), |header, topic| {
-                    header
-                        .child(div().flex_none().w(px(1.)).h(px(20.)).bg(c.border))
-                        .child(div().min_w_0().truncate().text_size(px(13.)).text_color(c.text_muted).child(topic))
-                })
-                .child(div().flex_1())
-                .when(is_dm, |header| {
-                    let shown = AppSettings::dm_profile(cx);
-                    header.child(
-                        div()
-                            .id("toggle-dm-profile")
-                            .flex_none()
-                            .cursor_pointer()
-                            .text_color(if shown { c.text } else { c.text_muted })
-                            .hover(|style| style.text_color(c.text))
-                            .on_click(move |_, _, cx| AppSettings::set_dm_profile(!shown, cx))
-                            .child(Icon::new(IconName::CircleUser).size(px(20.)))
-                            .with_tooltip("toggle-dm-profile-tip", Tooltip::text(if shown { "Hide User Profile" } else { "Show User Profile" })),
-                    )
-                }),
-            None => div()
+        let header = match (&channel, &composing) {
+            (_, Some(new)) => self.new_thread_header(new, cx).into_any_element(),
+            (Some(channel), None) if self.pane == Pane::Side => self.thread_header(channel, cx).into_any_element(),
+            (Some(channel), None) => {
+                let has_threads = channel.has_threads();
+                let list_open = self.thread_list.as_ref().is_some_and(|list| list.read(cx).is_open());
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .min_w_0()
+                    .flex_1()
+                    .child(Icon::new(channel_icon(channel.kind)).size(px(20.)).text_color(c.text_muted))
+                    .child(div().flex_none().font_weight(FontWeight::SEMIBOLD).child(channel.name.clone()))
+                    .when_some(dm_status, |header, color| header.child(div().flex_none().size(px(8.)).rounded_full().bg(color)))
+                    .when_some(channel.topic.clone().filter(|topic| !topic.is_empty()), |header, topic| {
+                        header
+                            .child(div().flex_none().w(px(1.)).h(px(20.)).bg(c.border))
+                            .child(div().min_w_0().truncate().text_size(px(13.)).text_color(c.text_muted).child(topic))
+                    })
+                    .child(div().flex_1())
+                    .when(has_threads, |header| {
+                        header.child(
+                            header_button("show-threads", IconName::MessagesSquare, list_open, cx)
+                                .on_click(cx.listener(|this, _, window, cx| this.toggle_thread_list(window, cx)))
+                                .with_tooltip("show-threads-tip", Tooltip::text("Threads")),
+                        )
+                    })
+                    .when(is_dm, |header| {
+                        let shown = AppSettings::dm_profile(cx);
+                        header.child(
+                            header_button("toggle-dm-profile", IconName::CircleUser, shown, cx)
+                                .on_click(move |_, _, cx| AppSettings::set_dm_profile(!shown, cx))
+                                .with_tooltip("toggle-dm-profile-tip", Tooltip::text(if shown { "Hide User Profile" } else { "Show User Profile" })),
+                        )
+                    })
+                    .into_any_element()
+            }
+            (None, None) => div()
                 .flex()
                 .items_center()
                 .gap_2()
                 .child(Icon::new(IconName::Hash).size(px(20.)).text_color(c.text_muted))
-                .child(div().text_color(c.text_muted).child("No channel selected")),
+                .child(div().text_color(c.text_muted).child("No channel selected"))
+                .into_any_element(),
         };
 
-        let body = self.messages.clone().cached(StyleRefinement::default().flex_1().min_h_0().w_full());
         let can_drop = self.channel.is_some() && self.can_send(cx);
         let accent = c.accent;
+        let content_notice = channel.is_some() && !self.session.read(cx).intents.message_content;
+        let body = match (&composing, &self.forum) {
+            (Some(new), _) => self.render_new_thread(new, cx).into_any_element(),
+            (None, Some(forum)) if is_forum => forum.clone().into_any_element(),
+            _ => self.messages.clone().cached(StyleRefinement::default().flex_1().min_h_0().w_full()).into_any_element(),
+        };
+        let show_composer = !is_forum || composing.is_some();
 
         div()
-            .flex_1()
+            .when(self.pane == Pane::Main, |this| this.flex_1())
+            .when(self.pane == Pane::Side, |this| this.w(SIDE_WIDTH).flex_none().border_l_1())
             .min_w_0()
             .h_full()
+            .relative()
             .flex()
             .flex_col()
             .bg(c.chat)
@@ -1518,16 +1751,15 @@ impl Render for ChatView {
                     .border_color(c.border)
                     .child(header),
             )
-            .when(channel.is_some() && !self.session.read(cx).intents.message_content, |this| {
-                this.child(content_intent_notice(cx))
-            })
+            .when(content_notice && !is_forum, |this| this.child(content_intent_notice(cx)))
             .child(body)
-            .child(self.render_composer(cx))
+            .when(show_composer, |this| this.child(self.render_composer(cx)))
             .child(self.emoji_picker.clone())
+            .when_some(self.thread_list.clone(), |this, list| this.child(list))
             .when(can_drop, |this| {
                 // Files dragged over the chat light it up, and go in the
                 // message box when dropped.
-                this.relative().child(
+                this.child(
                     div()
                         .id("drop-files")
                         .absolute()
@@ -1536,7 +1768,204 @@ impl Render for ChatView {
                         .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| this.attach_paths(paths.paths().to_vec(), cx))),
                 )
             })
+            .into_any_element()
     }
+}
+
+impl ChatView {
+    /// The side pane's header for an open thread or post.
+    fn thread_header(&self, channel: &SidebarChannel, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let c = cx.colors();
+        let model = self.session.read(cx);
+        let joined = model.joined_threads.contains(&channel.id);
+        let thread = channel.id;
+        let session = self.session.clone();
+        let close = self.session.clone();
+        div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .min_w_0()
+            .flex_1()
+            .child(Icon::new(IconName::MessageSquareText).size(px(20.)).text_color(c.text_muted))
+            .child(div().min_w_0().truncate().font_weight(FontWeight::SEMIBOLD).child(channel.name.clone()))
+            .child(div().flex_1())
+            .child(
+                div()
+                    .id("join-thread")
+                    .flex_none()
+                    .h(px(28.))
+                    .px_3()
+                    .flex()
+                    .items_center()
+                    .rounded(px(6.))
+                    .text_size(px(13.))
+                    .font_weight(FontWeight::MEDIUM)
+                    .cursor_pointer()
+                    .bg(c.selected)
+                    .hover(|style| style.bg(c.hover))
+                    .child(if joined { "Leave" } else { "Join" })
+                    .on_click(move |_, _, cx| session.update(cx, |session, cx| session.join_thread(thread, !joined, cx)))
+                    .with_tooltip("join-thread-tip", Tooltip::text(if joined { "Leave this thread" } else { "Join this thread" })),
+            )
+            .child(
+                header_button("close-thread", IconName::X, false, cx)
+                    .on_click(move |_, _, cx| close.update(cx, |session, cx| session.close_thread(cx)))
+                    .with_tooltip("close-thread-tip", Tooltip::text("Close")),
+            )
+    }
+
+    fn new_thread_header(&self, new: &NewThread, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let c = cx.colors();
+        let close = self.session.clone();
+        div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .flex_1()
+            .child(Icon::new(IconName::MessageSquarePlus).size(px(20.)).text_color(c.text_muted))
+            .child(div().font_weight(FontWeight::SEMIBOLD).child(if new.forum { "New Post" } else { "New Thread" }))
+            .child(div().flex_1())
+            .child(
+                header_button("close-new-thread", IconName::X, false, cx)
+                    .on_click(move |_, _, cx| close.update(cx, |session, cx| session.close_thread(cx)))
+                    .with_tooltip("close-new-thread-tip", Tooltip::text("Close")),
+            )
+    }
+
+    /// The form for a new thread or forum post: its name, a post's tags,
+    /// and the message it's started on, with the message box below.
+    fn render_new_thread(&self, new: &NewThread, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let c = cx.colors();
+        let model = self.session.read(cx);
+        let tags = if new.forum { model.cache().map(|cache| threads::forum_tags(cache, new.parent)).unwrap_or_default() } else { Vec::new() };
+        let parent_name = model.cache().and_then(|cache| cache.channel(new.parent).and_then(|channel| channel.name.clone())).unwrap_or_default();
+        let guild = model.selected_guild;
+        let starter = new.message.as_ref().map(|message| {
+            let look = look(&message.author, guild, &self.session, cx);
+            let text = match &message.body {
+                Body::Text(text) => {
+                    let text = written_out(&botcord_core::markdown::plain(text), &message.mentions, guild, &self.session, messages::now_micros(), &TimeZone::system(), cx);
+                    text.split_whitespace().collect::<Vec<_>>().join(" ")
+                }
+                Body::System(text) => text.clone(),
+            };
+            div()
+                .mt_4()
+                .p_3()
+                .rounded(px(8.))
+                .bg(c.card)
+                .border_1()
+                .border_color(c.border)
+                .flex()
+                .gap_3()
+                .child(Avatar::new(look.avatar_url.clone(), look.name.clone(), message.author.id.get()).size(px(32.)))
+                .child(
+                    div()
+                        .min_w_0()
+                        .flex_1()
+                        .child(div().font_weight(FontWeight::MEDIUM).when_some(look.color, |this, color| this.text_color(color)).child(look.name))
+                        .child(div().text_size(px(14.)).line_clamp(3).child(text)),
+                )
+        });
+        let label = |text: &'static str| div().mt_4().mb_2().text_size(px(12.)).font_weight(FontWeight::SEMIBOLD).text_color(c.text_muted).child(text);
+        let chips = tags.into_iter().map(|tag| {
+            let picked = self.post_tags.contains(&tag.id);
+            let id = tag.id;
+            div()
+                .id(ElementId::Name(format!("new-post-tag-{id}").into()))
+                .h(px(26.))
+                .px_2()
+                .flex()
+                .items_center()
+                .gap_1()
+                .rounded(px(13.))
+                .text_size(px(13.))
+                .cursor_pointer()
+                .border_1()
+                .map(|this| {
+                    let color = tag_color(id);
+                    if picked { this.bg(color.opacity(0.2)).border_color(color).text_color(color) } else { this.bg(c.card).border_color(c.border).hover(|style| style.bg(c.hover)) }
+                })
+                .children(tag.emoji.as_deref().map(|emoji| unicode_emoji(emoji, px(14.))))
+                .child(tag.name)
+                .on_click(cx.listener(move |this, _, _, cx| this.toggle_post_tag(id, cx)))
+        });
+        let action = if new.forum { "Post" } else { "Create Thread" };
+        let creating = self.creating;
+        div()
+            .id("new-thread")
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .px_4()
+            .pb_4()
+            .flex()
+            .flex_col()
+            .child(
+                div()
+                    .mt_6()
+                    .size(px(56.))
+                    .rounded_full()
+                    .bg(c.card)
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(Icon::new(if new.forum { IconName::MessagesSquare } else { IconName::MessageSquareText }).size(px(28.))),
+            )
+            .child(div().mt_3().text_size(px(20.)).font_weight(FontWeight::BOLD).child(if new.forum { format!("New post in {parent_name}") } else { format!("New thread in #{parent_name}") }))
+            .children(starter)
+            .child(label(if new.forum { "POST TITLE" } else { "THREAD NAME" }))
+            .child(Input::new(&self.thread_name))
+            .when(new.forum, |this| {
+                let chips: Vec<_> = chips.collect();
+                if chips.is_empty() {
+                    this
+                } else {
+                    this.child(label("TAGS")).child(div().flex().flex_wrap().gap_2().children(chips))
+                }
+            })
+            .when_some(self.create_error.clone(), |this, error| this.child(div().mt_3().text_size(px(13.)).text_color(c.danger).child(error)))
+            .child(
+                div().mt_4().flex().child(
+                    div()
+                        .id("create-thread")
+                        .h(px(36.))
+                        .px_4()
+                        .flex()
+                        .items_center()
+                        .rounded(px(8.))
+                        .bg(c.accent)
+                        .text_color(white())
+                        .font_weight(FontWeight::MEDIUM)
+                        .cursor_pointer()
+                        .when(creating, |this| this.opacity(0.6))
+                        .hover(|style| style.opacity(0.9))
+                        .child(if creating { "Starting…" } else { action })
+                        .on_click(cx.listener(|this, _, window, cx| this.create_thread(window, cx))),
+                ),
+            )
+    }
+}
+
+/// How wide the thread beside the chat is.
+const SIDE_WIDTH: Pixels = px(440.);
+
+/// An icon button in a chat header, lit while what it shows is open.
+fn header_button(id: &'static str, icon: IconName, active: bool, cx: &App) -> Stateful<Div> {
+    let c = cx.colors();
+    div()
+        .id(id)
+        .flex_none()
+        .size(px(28.))
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded(px(6.))
+        .cursor_pointer()
+        .text_color(if active { c.text } else { c.text_muted })
+        .hover(|style| style.text_color(c.text).bg(c.hover))
+        .child(Icon::new(icon).size(px(20.)))
 }
 
 /// Three dots that pulse one after another, as Discord's typing indicator does.
@@ -1600,11 +2029,14 @@ fn build_rows(history: &History, tz: &TimeZone, new_since: Option<u64>) -> Vec<R
     rows
 }
 
-fn open_channel(model: &SessionModel) -> Option<SidebarChannel> {
+fn open_channel(model: &SessionModel, pane: Pane) -> Option<SidebarChannel> {
     let Status::Ready(user) = &model.status else {
         return None;
     };
     let cache = model.cache()?;
+    if pane == Pane::Side {
+        return model.open_thread.filter(|_| !model.home).and_then(|thread| model.thread_channel(thread));
+    }
     let id = model.selected_channel()?;
     if model.home {
         let dm = model.dms.get(id.get())?;
@@ -1750,6 +2182,8 @@ pub(super) struct RowContext {
     can_manage: bool,
     /// Whether the bot may add new reactions here.
     can_react: bool,
+    /// Whether the bot may start threads on messages here.
+    can_thread: bool,
     editing: Option<(Id<MessageMarker>, Entity<TextareaState>)>,
     replying: Option<Id<MessageMarker>>,
     flash: Option<Id<MessageMarker>>,
@@ -1796,6 +2230,10 @@ fn message_row(
     // Added last so it's drawn over the message.
     let tools = if *state == SendState::Sent && editing.is_none() { toolbar(message, context, cx) } else { None };
 
+    if let (Body::System(_), Some(link)) = (&message.body, &message.thread) {
+        let icon = div().absolute().left_0().top(px(4.)).w(GUTTER).flex().justify_center().child(Icon::new(IconName::MessageSquareText).size(px(16.)).text_color(c.text_muted));
+        return div().pt_2().child(row.child(icon).child(thread_started(message, link, context, cx)).children(tools));
+    }
     if let Body::System(text) = &message.body {
         return div().pt_2().child(
             row.flex()
@@ -1843,7 +2281,8 @@ fn message_row(
         .children(attachments::attachments(message, context, cx))
         .children(message.embeds.iter().enumerate().map(|(ix, embed)| attachments::embed(message, ix, embed, context, cx)))
     .children(stickers::stickers(message, context, cx))
-    .children(reactions(message, state, context, cx));
+    .children(reactions(message, state, context, cx))
+    .children(message.thread.as_ref().map(|link| thread_card(link, context, cx)));
     let content = match state {
         SendState::Sent => content,
         SendState::Sending => content.opacity(0.5),
@@ -1913,6 +2352,207 @@ fn message_row(
     )
 }
 
+/// "Someone started a thread: name. See all threads."
+fn thread_started(message: &ChatMessage, link: &ThreadLink, context: &RowContext, cx: &App) -> impl IntoElement + use<> {
+    let c = cx.colors();
+    let look = look(&message.author, context.guild, &context.session, cx);
+    let name: SharedString = context.session.read(cx).thread(link.id).map_or_else(|| link.name.clone(), |thread| thread.name).into();
+    let (session, view, thread, id) = (context.session.clone(), context.view.clone(), link.id, message.id.get());
+    div()
+        .flex()
+        .flex_wrap()
+        .items_center()
+        .gap_x_1()
+        .child(div().font_weight(FontWeight::MEDIUM).when_some(look.color, |this, color| this.text_color(color)).child(look.name))
+        .child(div().text_color(c.text_muted).child("started a thread:"))
+        .child(
+            div()
+                .id(("thread-started", id))
+                .font_weight(FontWeight::SEMIBOLD)
+                .cursor_pointer()
+                .hover(|style| style.underline())
+                .child(name)
+                .on_click(move |_, _, cx| session.update(cx, |session, cx| session.open_thread(thread, cx))),
+        )
+        .child(div().ml(px(-4.)).text_color(c.text_muted).child("."))
+        .child(
+            div()
+                .id(("see-threads", id))
+                .text_color(c.link)
+                .cursor_pointer()
+                .hover(|style| style.underline())
+                .child("See all threads.")
+                .on_click(move |_, _, cx| {
+                    view.update(cx, |_, cx| cx.emit(MessageAction::ShowThreads)).ok();
+                }),
+        )
+        .child(timestamp(messages::format_timestamp(message.timestamp, context.now, &context.tz), cx))
+}
+
+/// The card under a message a thread was started on: its name, how many
+/// messages, and the newest one.
+fn thread_card(link: &ThreadLink, context: &RowContext, cx: &App) -> impl IntoElement + use<> {
+    let c = cx.colors();
+    let model = context.session.read(cx);
+    let thread = model.thread(link.id);
+    let name = thread.as_ref().map_or_else(|| link.name.clone(), |thread| thread.name.clone());
+    let count = thread.as_ref().map(|thread| thread.message_count).or(link.message_count).unwrap_or_default();
+    let store = context.store.read(cx);
+    let last = model
+        .cache()
+        .and_then(|cache| cache.channel(link.id).and_then(|channel| channel.last_message_id))
+        .and_then(|last| store.peek(link.id, last.cast()))
+        .or_else(|| store.latest(link.id));
+    let latest = match last {
+        Some(message) => {
+            let look = look(&message.author, context.guild, &context.session, cx);
+            let text = match &message.body {
+                Body::Text(text) => plain_text(text, &message.mentions, context, cx),
+                Body::System(text) => text.clone(),
+            };
+            let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+            div()
+                .flex()
+                .items_center()
+                .gap_1()
+                .min_w_0()
+                .text_size(px(13.))
+                .child(Avatar::new(look.avatar_url.clone(), look.name.clone(), message.author.id.get()).size(px(16.)))
+                .child(div().flex_none().font_weight(FontWeight::MEDIUM).when_some(look.color, |this, color| this.text_color(color)).child(look.name))
+                .child(div().min_w_0().truncate().text_color(c.text_muted).child(text))
+                .child(div().flex_none().text_color(c.text_muted).child(format!("· {}", messages::format_ago(message.timestamp, context.now))))
+        }
+        None => div().text_size(px(13.)).text_color(c.text_muted).child("There are no recent messages in this thread."),
+    };
+    let (session, thread_id) = (context.session.clone(), link.id);
+    let noun = if count == 1 { "Message" } else { "Messages" };
+    div()
+        .id(("thread-card", link.id.get()))
+        .mt_1()
+        .max_w(px(480.))
+        .px_3()
+        .py_2()
+        .flex()
+        .flex_col()
+        .gap_1()
+        .rounded(px(8.))
+        .bg(c.card)
+        .border_1()
+        .border_color(c.border)
+        .cursor_pointer()
+        .hover(|style| style.bg(c.hover))
+        .on_click(move |_, _, cx| session.update(cx, |session, cx| session.open_thread(thread_id, cx)))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(div().min_w_0().truncate().font_weight(FontWeight::SEMIBOLD).child(name))
+                .child(div().flex_none().text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).text_color(c.link).child(format!("{count} {noun}")))
+                .child(Icon::new(IconName::ChevronRight).size(px(14.)).text_color(c.link)),
+        )
+        .child(latest)
+}
+
+struct ThreadIntro {
+    name: SharedString,
+    parent: Option<SharedString>,
+    forum: bool,
+    tags: Vec<threads::Tag>,
+    owner: Option<Look>,
+}
+
+fn thread_intro_row(thread: &ThreadIntro, cx: &App) -> impl IntoElement + use<> {
+    let c = cx.colors();
+    let started = div()
+        .flex()
+        .flex_wrap()
+        .gap_1()
+        .text_size(px(14.))
+        .text_color(c.text_muted)
+        .child("Started by")
+        .child(match &thread.owner {
+            Some(owner) => div().font_weight(FontWeight::SEMIBOLD).text_color(owner.color.unwrap_or(c.text)).child(owner.name.clone()),
+            None => div().child("someone"),
+        })
+        .when_some(thread.parent.clone().filter(|_| !thread.forum), |this, parent| {
+            this.child("in").child(div().text_color(c.link).child(format!("#{parent}")))
+        });
+    if thread.forum {
+        return div()
+            .px_4()
+            .pt_4()
+            .pb_2()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .when(!thread.tags.is_empty(), |this| this.child(div().flex().flex_wrap().gap_1().children(thread.tags.iter().map(|tag| tag_chip(tag, cx)))))
+            .child(div().text_size(px(24.)).font_weight(FontWeight::BOLD).child(thread.name.clone()))
+            .child(started);
+    }
+    div()
+        .px_4()
+        .pt_4()
+        .pb_2()
+        .flex()
+        .flex_col()
+        .gap_2()
+        .child(
+            div()
+                .size(px(56.))
+                .rounded_full()
+                .bg(c.card)
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(Icon::new(IconName::MessageSquareText).size(px(28.))),
+        )
+        .child(div().text_size(px(24.)).font_weight(FontWeight::BOLD).child(thread.name.clone()))
+        .child(started)
+}
+
+/// A forum tag, as on posts.
+/// Discord's tags have no color, so each gets a steady one from its id.
+pub(super) fn tag_color(tag: Id<TagMarker>) -> Hsla {
+    const COLORS: [u32; 6] = [0x3fc1c9, 0xf2606a, 0x8f9bff, 0xf0b232, 0x43a25a, 0xeb6fb0];
+    rgb(COLORS[(tag.get() % COLORS.len() as u64) as usize]).into()
+}
+
+pub(super) fn tag_chip(tag: &threads::Tag, _cx: &App) -> impl IntoElement + use<> {
+    let color = tag_color(tag.id);
+    div()
+        .h(px(22.))
+        .px_2()
+        .flex()
+        .items_center()
+        .gap_1()
+        .rounded(px(11.))
+        .bg(color.opacity(0.16))
+        .text_color(color)
+        .text_size(px(12.))
+        .font_weight(FontWeight::MEDIUM)
+        .children(tag.emoji.as_deref().map(|emoji| unicode_emoji(emoji, px(14.))))
+        .child(tag.name.clone())
+}
+
+/// A reaction's emoji as a picture, or as text if there's no picture for it.
+pub(super) fn reaction_picture(emoji: &ReactionEmoji, size: Pixels) -> AnyElement {
+    match emoji {
+        ReactionEmoji::Unicode(text) => unicode_emoji(text, size),
+        ReactionEmoji::Custom { id, animated, .. } => {
+            img(SharedString::from(messages::emoji_url(*id, *animated, 48))).size(size).flex_none().object_fit(ObjectFit::Contain).into_any_element()
+        }
+    }
+}
+
+/// A Unicode emoji drawn with Twemoji, or as text if it has no picture.
+pub(super) fn unicode_emoji(text: &str, size: Pixels) -> AnyElement {
+    match assets::twemoji(text) {
+        Some(path) => img(path).size(size).flex_none().into_any_element(),
+        None => div().text_size(size - px(2.)).child(text.to_owned()).into_any_element(),
+    }
+}
+
 /// How an author shows up where their message is.
 #[derive(Clone)]
 pub struct Look {
@@ -1949,15 +2589,7 @@ fn reactions(message: &Rc<ChatMessage>, state: &SendState, context: &RowContext,
     let chips = message.reactions.iter().enumerate().map(|(ix, reaction)| {
         let store = context.store.clone();
         let (channel, message_id, emoji, me) = (message.channel_id, message.id, reaction.emoji.clone(), reaction.me);
-        let picture: AnyElement = match &reaction.emoji {
-            ReactionEmoji::Unicode(text) => match assets::twemoji(text) {
-                Some(path) => img(path).size(px(16.)).flex_none().into_any_element(),
-                None => div().text_size(px(14.)).child(text.clone()).into_any_element(),
-            },
-            ReactionEmoji::Custom { id, animated, .. } => {
-                img(SharedString::from(messages::emoji_url(*id, *animated, 48))).size(px(16.)).flex_none().object_fit(ObjectFit::Contain).into_any_element()
-            }
-        };
+        let picture = reaction_picture(&reaction.emoji, px(16.));
         let tip = format!("{} reacted by {}", reaction.emoji.label(), if reaction.count == 1 { "1 person".into() } else { format!("{} people", reaction.count) });
         div()
             .id(("reaction", id as usize ^ ix.wrapping_mul(0x9e37)))
@@ -2016,7 +2648,8 @@ fn toolbar(message: &Rc<ChatMessage>, context: &RowContext, cx: &App) -> Option<
     let can_edit = own && is_text;
     let can_delete = own || context.can_manage;
     let can_react = context.can_react;
-    if !(can_reply || can_edit || can_delete || can_react) {
+    let can_thread = context.can_thread && is_text && message.thread.is_none();
+    if !(can_reply || can_edit || can_delete || can_react || can_thread) {
         return None;
     }
     let id = message.id.get();
@@ -2050,6 +2683,13 @@ fn toolbar(message: &Rc<ChatMessage>, context: &RowContext, cx: &App) -> Option<
         button("reply", IconName::Reply, "Reply", false, Box::new(move |_, _, cx| {
             let message = message.clone();
             view.update(cx, |_, cx| cx.emit(MessageAction::Reply(message))).ok();
+        }))
+    });
+    let thread = can_thread.then(|| {
+        let (view, message) = (view.clone(), message.clone());
+        button("thread", IconName::MessageSquareText, "Create Thread", false, Box::new(move |_, _, cx| {
+            let message = message.clone();
+            view.update(cx, |_, cx| cx.emit(MessageAction::CreateThread(message))).ok();
         }))
     });
     let edit = can_edit.then(|| {
@@ -2090,6 +2730,7 @@ fn toolbar(message: &Rc<ChatMessage>, context: &RowContext, cx: &App) -> Option<
             })
             .children(react)
             .children(reply)
+            .children(thread)
             .children(edit)
             .children(delete),
     )
@@ -2203,7 +2844,20 @@ fn reply_line(reply: &ReplyPreview, message: &ChatMessage, context: &RowContext,
 
 /// Message text with mentions written out as names, for one-line previews.
 fn plain_text(text: &str, mentions: &[(Id<UserMarker>, String)], context: &RowContext, cx: &App) -> String {
-    let cache = context.session.read(cx).cache().cloned();
+    written_out(text, mentions, context.guild, &context.session, context.now, &context.tz, cx)
+}
+
+/// Like `plain_text`, for places outside the message list.
+pub(super) fn written_out(
+    text: &str,
+    mentions: &[(Id<UserMarker>, String)],
+    guild: Option<Id<GuildMarker>>,
+    session: &Entity<SessionModel>,
+    now: i64,
+    tz: &TimeZone,
+    cx: &App,
+) -> String {
+    let cache = session.read(cx).cache().cloned();
     let cache = cache.as_deref();
     let mut out = String::new();
     for segment in messages::segments(text) {
@@ -2212,7 +2866,7 @@ fn plain_text(text: &str, mentions: &[(Id<UserMarker>, String)], context: &RowCo
             Segment::MaskedLink { label, .. } => out.push_str(label),
             Segment::User(user) => {
                 out.push('@');
-                out.push_str(&user_name(user, mentions, context.guild, cache));
+                out.push_str(&user_name(user, mentions, guild, cache));
             }
             Segment::Role(role) => {
                 let name = cache.and_then(|cache| cache.role(role)).map(|role| role.name.clone());
@@ -2226,7 +2880,7 @@ fn plain_text(text: &str, mentions: &[(Id<UserMarker>, String)], context: &RowCo
             }
             Segment::Emoji { name, .. } => out.push_str(&format!(":{name}:")),
             Segment::Timestamp { seconds, style } => {
-                out.push_str(&messages::format_mention_timestamp(seconds, style, context.now, &context.tz));
+                out.push_str(&messages::format_mention_timestamp(seconds, style, now, tz));
             }
             Segment::Command(name) => out.push_str(&format!("/{name}")),
         }

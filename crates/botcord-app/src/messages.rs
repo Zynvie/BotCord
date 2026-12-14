@@ -2,7 +2,7 @@
 //! Discord when a channel opens or is scrolled to its top, and kept current
 //! with live gateway events.
 
-use std::{collections::HashMap, sync::Arc};
+use std::{collections::HashMap, rc::Rc, sync::Arc};
 
 use botcord_core::{
     messages::{self, Author, Body, ChatMessage, Reaction, ReactionEmoji, ReplyPreview, Sticker},
@@ -129,6 +129,11 @@ pub struct MessageStore {
     /// How many messages were sent, to tell apart nonces made in the same
     /// millisecond.
     sent: u64,
+    /// Single messages fetched to preview threads and forum posts; `None`
+    /// while on the way, or if Discord wouldn't give them.
+    previews: HashMap<Id<MessageMarker>, Option<Rc<ChatMessage>>>,
+    /// The newest message seen in each channel this session.
+    latest: HashMap<Id<ChannelMarker>, Rc<ChatMessage>>,
 }
 
 const DISCORD_EPOCH_MS: u64 = 1_420_070_400_000;
@@ -141,6 +146,75 @@ impl MessageStore {
         self.api = api;
         self.generation += 1;
         self.channels.clear();
+        self.previews.clear();
+        self.latest.clear();
+    }
+
+    /// A message to preview, from what's loaded, else fetched once.
+    /// Starts a channel that was just made, so it has no history to fetch.
+    pub fn start_empty(&mut self, channel: Id<ChannelMarker>) {
+        self.channels.entry(channel).or_insert_with(|| History { status: LoadStatus::Loaded, reached_start: true, ..History::new() });
+    }
+
+    pub fn preview(&mut self, channel: Id<ChannelMarker>, id: Id<MessageMarker>, cx: &mut Context<Self>) -> Option<Rc<ChatMessage>> {
+        if let Some(latest) = self.latest.get(&channel).filter(|latest| latest.id == id) {
+            return Some(latest.clone());
+        }
+        if let Some(history) = self.channels.get(&channel)
+            && let Ok(ix) = history.messages.binary_search_by_key(&id, |m| m.id)
+        {
+            return Some(Rc::new(history.messages[ix].clone()));
+        }
+        if let Some(preview) = self.previews.get(&id) {
+            return preview.clone();
+        }
+        let api = self.api.clone()?;
+        self.previews.insert(id, None);
+        let generation = self.generation;
+        let request = session::runtime().spawn(api.message(channel, id));
+        cx.spawn(async move |this, cx| {
+            let message = match request.await {
+                Ok(Ok(message)) => Some(Rc::new(ChatMessage::from_message(&message))),
+                Ok(Err(error)) => {
+                    tracing::debug!(%error, %channel, "couldn't fetch a message to preview");
+                    None
+                }
+                Err(_) => None,
+            };
+            this.update(cx, |this, cx| {
+                if this.generation == generation && message.is_some() {
+                    this.previews.insert(id, message);
+                    cx.emit(HistoryChanged(channel));
+                }
+            })
+            .ok();
+        })
+        .detach();
+        None
+    }
+
+    /// A message to preview if it's at hand, without fetching it.
+    pub fn peek(&self, channel: Id<ChannelMarker>, id: Id<MessageMarker>) -> Option<Rc<ChatMessage>> {
+        if let Some(latest) = self.latest.get(&channel).filter(|latest| latest.id == id) {
+            return Some(latest.clone());
+        }
+        if let Some(history) = self.channels.get(&channel)
+            && let Ok(ix) = history.messages.binary_search_by_key(&id, |m| m.id)
+        {
+            return Some(Rc::new(history.messages[ix].clone()));
+        }
+        self.previews.get(&id).cloned().flatten()
+    }
+
+    /// The newest message in a channel, if one is known: seen live, or
+    /// loaded with its history.
+    pub fn latest(&self, channel: Id<ChannelMarker>) -> Option<Rc<ChatMessage>> {
+        let loaded = self.channels.get(&channel).and_then(|history| history.messages.last());
+        match (self.latest.get(&channel), loaded) {
+            (Some(latest), Some(loaded)) if loaded.id > latest.id => Some(Rc::new(loaded.clone())),
+            (Some(latest), _) => Some(latest.clone()),
+            (None, loaded) => loaded.cloned().map(Rc::new),
+        }
     }
 
     pub fn history(&self, channel: Id<ChannelMarker>) -> Option<&History> {
@@ -204,6 +278,7 @@ impl MessageStore {
             mention_everyone: false,
             mention_roles: Vec::new(),
             mentions: Vec::new(),
+            thread: None,
         };
         let reply = reply.map(|(reply, _)| reply);
         history.pending.push(Pending { message, content, reply, uploads, stickers, error: None });
@@ -511,8 +586,13 @@ impl MessageStore {
                 removed.channel_id
             }
             Event::MessageCreate(create) => {
-                let Some(history) = self.channels.get_mut(&create.message.channel_id) else { return };
                 let message = ChatMessage::from_message(&create.message);
+                self.latest.insert(create.message.channel_id, Rc::new(message.clone()));
+                let Some(history) = self.channels.get_mut(&create.message.channel_id) else {
+                    // Thread previews show the newest message.
+                    cx.emit(HistoryChanged(create.message.channel_id));
+                    return;
+                };
                 // Our own message can arrive here before the reply to sending
                 // it does; it replaces the copy shown while sending.
                 if let Some(index) = history.pending.iter().position(|p| {
@@ -581,6 +661,7 @@ mod tests {
             mention_everyone: false,
             mention_roles: Vec::new(),
             mentions: Vec::new(),
+            thread: None,
         }
     }
 

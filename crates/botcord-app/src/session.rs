@@ -3,6 +3,7 @@
 
 use std::{
     collections::{HashMap, HashSet},
+    rc::Rc,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -10,19 +11,22 @@ use std::{
 use botcord_core::{
     accounts::{self, Accounts, SavedAccount},
     dms::{self, DmChannel, Dms},
-    guilds,
+    guilds::{self, SidebarChannel},
+    messages::{Author, ChatMessage},
+    threads::{self, Thread},
     session::{self, Api, BotUser, Cache, EventReceiver, LoginError, PrivilegedIntents, Session, SessionEvent},
     typing::TYPING_FOR,
     unread::{self, Unreads},
 };
 use gpui_kit::*;
 
-use crate::messages::MessageStore;
+use crate::messages::{MessageStore, Outgoing};
 use twilight_model::{
+    channel::{Channel, ChannelType},
     gateway::event::Event,
     id::{
         Id,
-        marker::{ChannelMarker, GuildMarker, UserMarker},
+        marker::{ChannelMarker, GuildMarker, TagMarker, UserMarker},
     },
 };
 
@@ -72,6 +76,33 @@ pub struct SessionModel {
     pub typing: HashMap<Id<ChannelMarker>, Vec<Typist>>,
     /// Clears out typing that ran out.
     expire_typing: Option<Task<()>>,
+    /// The thread or forum post open beside the chat.
+    pub open_thread: Option<Id<ChannelMarker>>,
+    /// A thread or post being started, shown beside the chat instead.
+    pub new_thread: Option<NewThread>,
+    /// Threads the bot is in.
+    pub joined_threads: HashSet<Id<ChannelMarker>>,
+    /// Archived threads of each channel, fetched when asked for. The cache
+    /// only has active ones.
+    pub archived: HashMap<Id<ChannelMarker>, Archived>,
+}
+
+/// A thread about to be started, in a channel or forum.
+#[derive(Clone)]
+pub struct NewThread {
+    pub parent: Id<ChannelMarker>,
+    /// The message it's started on, if any.
+    pub message: Option<Rc<ChatMessage>>,
+    /// Whether it's a forum post, with a first message and tags.
+    pub forum: bool,
+    /// A name to start with, such as what was typed in a forum's search.
+    pub title: String,
+}
+
+pub enum Archived {
+    Loading,
+    Loaded(Vec<Thread>),
+    Failed(SharedString),
 }
 
 pub struct Typist {
@@ -105,6 +136,10 @@ impl SessionModel {
             save_unread: None,
             typing: HashMap::new(),
             expire_typing: None,
+            open_thread: None,
+            new_thread: None,
+            joined_threads: HashSet::new(),
+            archived: HashMap::new(),
         };
 
         if let Some(source) = source {
@@ -219,6 +254,9 @@ impl SessionModel {
     }
 
     pub fn select_guild(&mut self, guild: Id<GuildMarker>, cx: &mut Context<Self>) {
+        if self.selected_guild != Some(guild) || self.home {
+            self.close_thread(cx);
+        }
         self.selected_guild = Some(guild);
         self.home = false;
         self.load_members(guild);
@@ -260,6 +298,7 @@ impl SessionModel {
 
     /// Shows DMs, with the last one opened.
     pub fn open_home(&mut self, cx: &mut Context<Self>) {
+        self.close_thread(cx);
         self.home = true;
         if self.selected_dm.is_none() {
             self.selected_dm = self.dms.list().first().map(|dm| Id::new(dm.channel));
@@ -269,6 +308,7 @@ impl SessionModel {
     }
 
     pub fn open_dm(&mut self, channel: Id<ChannelMarker>, cx: &mut Context<Self>) {
+        self.close_thread(cx);
         self.home = true;
         self.selected_dm = Some(channel);
         self.read_open(cx);
@@ -347,9 +387,219 @@ impl SessionModel {
 
     pub fn select_channel(&mut self, channel: Id<ChannelMarker>, cx: &mut Context<Self>) {
         if let Some(guild) = self.selected_guild {
+            // A thread stays open beside its own channel.
+            if self.selected_channel() != Some(channel) {
+                self.close_thread(cx);
+            }
             self.selected_channels.insert(guild, channel);
             self.read_open(cx);
             cx.notify();
+        }
+    }
+
+    /// Opens a thread or forum post beside its channel, switching to that
+    /// channel if another is open.
+    pub fn open_thread(&mut self, thread: Id<ChannelMarker>, cx: &mut Context<Self>) {
+        let parent = self.thread(thread).and_then(|thread| thread.parent);
+        if let (Some(parent), Some(guild)) = (parent, self.selected_guild)
+            && !self.home
+        {
+            self.selected_channels.insert(guild, parent);
+        }
+        self.new_thread = None;
+        self.open_thread = Some(thread);
+        if self.unread.mark_read(thread.get()).is_some() {
+            self.save_later(cx);
+        }
+        self.read_open(cx);
+        cx.notify();
+    }
+
+    pub fn close_thread(&mut self, cx: &mut Context<Self>) {
+        if self.open_thread.take().is_some() | self.new_thread.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    /// Shows the form for a new thread or post beside `parent`.
+    pub fn start_new_thread(&mut self, parent: Id<ChannelMarker>, message: Option<Rc<ChatMessage>>, title: String, cx: &mut Context<Self>) {
+        let forum = self.cache().and_then(|cache| cache.channel(parent).map(|channel| threads::is_forum(channel.kind))).unwrap_or(false);
+        self.open_thread = None;
+        self.new_thread = Some(NewThread { parent, message, forum, title });
+        cx.notify();
+    }
+
+    /// A thread, from the cache or from the archived ones fetched.
+    pub fn thread(&self, id: Id<ChannelMarker>) -> Option<Thread> {
+        self.cache().and_then(|cache| threads::thread(cache, id)).or_else(|| {
+            self.archived.values().find_map(|archived| match archived {
+                Archived::Loaded(list) => list.iter().find(|thread| thread.id == id).cloned(),
+                _ => None,
+            })
+        })
+    }
+
+    /// A thread as a channel to chat in, archived ones too.
+    pub fn thread_channel(&self, id: Id<ChannelMarker>) -> Option<SidebarChannel> {
+        let viewer = self.viewer()?;
+        if let Some(channel) = self.cache().and_then(|cache| guilds::channel(cache, id, viewer)) {
+            return Some(channel);
+        }
+        let thread = self.thread(id)?;
+        let kind = if thread.private { ChannelType::PrivateThread } else { ChannelType::PublicThread };
+        Some(SidebarChannel { id, name: thread.name, kind, topic: None, position: 0, parent: thread.parent })
+    }
+
+    /// Asks Discord for a channel's archived threads, once per connection
+    /// unless it failed.
+    pub fn load_archived(&mut self, parent: Id<ChannelMarker>, cx: &mut Context<Self>) {
+        if matches!(self.archived.get(&parent), Some(Archived::Loading | Archived::Loaded(_))) {
+            return;
+        }
+        let Some(api) = self.api() else { return };
+        self.archived.insert(parent, Archived::Loading);
+        let request = session::runtime().spawn(api.archived_threads(parent));
+        cx.spawn(async move |this, cx| {
+            let result = match request.await {
+                Ok(result) => result.map_err(|error| error.to_string()),
+                Err(error) => Err(error.to_string()),
+            };
+            this.update(cx, |this, cx| {
+                // Not if logged out in the meantime.
+                if !this.archived.contains_key(&parent) {
+                    return;
+                }
+                let archived = match result {
+                    Ok(listing) => {
+                        let me = this.viewer();
+                        for member in &listing.members {
+                            if member.user_id.is_none() || member.user_id == me {
+                                this.joined_threads.extend(member.id);
+                            }
+                        }
+                        Archived::Loaded(listing.threads.iter().filter_map(Thread::from_channel).collect())
+                    }
+                    Err(error) => {
+                        tracing::warn!(%error, %parent, "couldn't load archived threads");
+                        Archived::Failed(error.into())
+                    }
+                };
+                this.archived.insert(parent, archived);
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Starts the thread or post in `new_thread`, then opens it. A thread's
+    /// first message is sent after it's made; a post's is part of it.
+    pub fn create_thread(&mut self, name: String, content: String, tags: Vec<Id<TagMarker>>, cx: &mut Context<Self>) -> Task<Result<(), String>> {
+        let (Some(new), Some(api)) = (self.new_thread.clone(), self.api()) else { return Task::ready(Err("Not connected.".into())) };
+        let request = if new.forum {
+            session::runtime().spawn(api.create_post(new.parent, name, content.clone(), tags))
+        } else {
+            session::runtime().spawn(api.start_thread(new.parent, new.message.as_ref().map(|message| message.id), name))
+        };
+        cx.spawn(async move |this, cx| {
+            let thread: Channel = match request.await {
+                Ok(Ok(thread)) => thread,
+                Ok(Err(error)) => return Err(error.to_string()),
+                Err(error) => return Err(error.to_string()),
+            };
+            this.update(cx, |this, cx| {
+                // Whoever starts a thread is in it.
+                this.joined_threads.insert(thread.id);
+                if let Some(cache) = this.cache() {
+                    // So it can open before the gateway says it exists.
+                    cache.update(&twilight_model::gateway::payload::incoming::ThreadCreate(thread.clone()));
+                }
+                this.open_thread(thread.id, cx);
+                if !new.forum && !content.trim().is_empty()
+                    && let Status::Ready(user) = &this.status
+                {
+                    let author = Author { id: Id::new(user.id), name: user.name.clone(), avatar_url: user.avatar_url(64), bot: true };
+                    let outgoing = Outgoing { content, reply: None, uploads: Vec::new(), stickers: Vec::new() };
+                    this.messages.update(cx, |messages, cx| {
+                        messages.start_empty(thread.id);
+                        messages.send(thread.id, author, outgoing, cx);
+                    });
+                }
+            })
+            .map_err(|error| error.to_string())
+        })
+    }
+
+    /// Joins a thread or leaves it.
+    pub fn join_thread(&mut self, thread: Id<ChannelMarker>, join: bool, cx: &mut Context<Self>) {
+        let Some(api) = self.api() else { return };
+        let request = session::runtime().spawn(api.join_thread(thread, join));
+        cx.spawn(async move |this, cx| {
+            let result = request.await.map_err(|error| error.to_string()).and_then(|result| result.map_err(|error| error.to_string()));
+            this.update(cx, |this, cx| match result {
+                Ok(()) => {
+                    if join {
+                        this.joined_threads.insert(thread);
+                    } else {
+                        this.joined_threads.remove(&thread);
+                    }
+                    cx.notify();
+                }
+                Err(error) => tracing::warn!(%error, %thread, "couldn't join or leave a thread"),
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Notes which threads the bot is in from a thread event.
+    fn track_threads(&mut self, event: &Event, me: Option<Id<UserMarker>>, cx: &mut Context<Self>) {
+        let is_me = |user: Option<Id<UserMarker>>| user.is_none() || user == me;
+        match event {
+            Event::GuildCreate(guild) => {
+                if let twilight_model::gateway::payload::incoming::GuildCreate::Available(guild) = &**guild {
+                    for thread in &guild.threads {
+                        if thread.member.as_ref().is_some_and(|member| is_me(member.user_id)) {
+                            self.joined_threads.insert(thread.id);
+                        }
+                        if let Some(latest) = thread.last_message_id {
+                            self.unread.connected(thread.id.get(), latest.get());
+                        }
+                    }
+                }
+            }
+            Event::ThreadCreate(thread) => {
+                if thread.member.as_ref().is_some_and(|member| is_me(member.user_id)) || (thread.owner_id.is_some() && thread.owner_id == me) {
+                    self.joined_threads.insert(thread.id);
+                }
+            }
+            Event::ThreadMemberUpdate(update) => {
+                if is_me(update.member.user_id) {
+                    self.joined_threads.extend(update.member.id);
+                }
+            }
+            Event::ThreadMembersUpdate(update) => {
+                if update.added_members.iter().any(|member| is_me(member.user_id)) {
+                    self.joined_threads.insert(update.id);
+                }
+                if me.is_some_and(|me| update.removed_member_ids.contains(&me)) {
+                    self.joined_threads.remove(&update.id);
+                }
+            }
+            Event::ThreadListSync(sync) => {
+                for member in &sync.members {
+                    if is_me(member.user_id) {
+                        self.joined_threads.extend(member.id);
+                    }
+                }
+            }
+            Event::ThreadDelete(thread) => {
+                self.joined_threads.remove(&thread.id);
+                if self.open_thread == Some(thread.id) {
+                    self.close_thread(cx);
+                }
+            }
+            _ => {}
         }
     }
 
@@ -476,6 +726,10 @@ impl SessionModel {
         self.selected_dm = None;
         self.typing.clear();
         self.expire_typing = None;
+        self.open_thread = None;
+        self.new_thread = None;
+        self.joined_threads.clear();
+        self.archived.clear();
     }
 
     fn handle(&mut self, event: SessionEvent, cx: &mut Context<Self>) {
@@ -507,6 +761,7 @@ impl SessionModel {
             Status::Ready(user) => Some(Id::new(user.id)),
             _ => None,
         };
+        self.track_threads(&event, me, cx);
         match &event {
             Event::Ready(ready) => {
                 // A new connection: whatever was asked for before is gone.
@@ -561,7 +816,7 @@ impl SessionModel {
                     typists.retain(|typist| typist.user != message.author.id);
                     stopped = typists.len() != before;
                 }
-                let open = self.selected_channel() == Some(message.channel_id);
+                let open = self.selected_channel() == Some(message.channel_id) || self.open_thread == Some(message.channel_id);
                 let mut listed = false;
                 let dm = message.guild_id.is_none();
                 if dm {

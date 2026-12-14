@@ -54,13 +54,32 @@ impl SidebarChannel {
         matches!(self.kind, ChannelType::GuildVoice | ChannelType::GuildStageVoice)
     }
 
-    /// Whether it has a chat to show: text channels and DMs. Voice channels
-    /// and forums don't yet.
+    /// Whether it has a chat to show: text channels, threads and DMs.
+    /// Voice channels don't yet; forums show their posts instead.
     pub fn can_open(&self) -> bool {
         matches!(
             self.kind,
-            ChannelType::GuildText | ChannelType::GuildAnnouncement | ChannelType::Private
+            ChannelType::GuildText
+                | ChannelType::GuildAnnouncement
+                | ChannelType::Private
+                | ChannelType::PublicThread
+                | ChannelType::PrivateThread
+                | ChannelType::AnnouncementThread
         )
+    }
+
+    /// Whether it can be picked in the sidebar: what can open, and forums.
+    pub fn can_select(&self) -> bool {
+        self.can_open() || crate::threads::is_forum(self.kind)
+    }
+
+    /// Whether threads can be started in it.
+    pub fn has_threads(&self) -> bool {
+        matches!(self.kind, ChannelType::GuildText | ChannelType::GuildAnnouncement)
+    }
+
+    pub fn is_thread(&self) -> bool {
+        self.kind.is_thread()
     }
 
     pub fn is_category(&self) -> bool {
@@ -77,9 +96,39 @@ pub struct ChannelGroup {
 
 /// Whether `viewer` may post in a channel.
 pub fn can_send(cache: &Cache, channel: Id<ChannelMarker>, viewer: Id<UserMarker>) -> bool {
-    cache.permissions().in_channel(viewer, channel).is_ok_and(|permissions| {
-        permissions.contains(Permissions::VIEW_CHANNEL | Permissions::SEND_MESSAGES)
-    })
+    // Threads have their own permission, and a locked one only takes
+    // messages from those who can manage threads.
+    let thread = cache.channel(channel).filter(|channel| channel.kind.is_thread()).map(|channel| {
+        channel.thread_metadata.as_ref().is_some_and(|metadata| metadata.locked)
+    });
+    let needed = match thread {
+        Some(locked) => in_thread(locked),
+        None => Permissions::VIEW_CHANNEL | Permissions::SEND_MESSAGES,
+    };
+    cache.permissions().in_channel(viewer, channel).is_ok_and(|permissions| permissions.contains(needed))
+}
+
+/// What posting in a thread takes.
+fn in_thread(locked: bool) -> Permissions {
+    let needed = Permissions::VIEW_CHANNEL | Permissions::SEND_MESSAGES_IN_THREADS;
+    if locked { needed | Permissions::MANAGE_THREADS } else { needed }
+}
+
+/// Like `can_send`, for a thread the cache doesn't have, such as an archived
+/// one: posting there unarchives it.
+pub fn can_send_in_thread(cache: &Cache, parent: Id<ChannelMarker>, locked: bool, viewer: Id<UserMarker>) -> bool {
+    cache.permissions().in_channel(viewer, parent).is_ok_and(|permissions| permissions.contains(in_thread(locked)))
+}
+
+/// Whether `viewer` may start public threads in a channel, or posts in a forum.
+pub fn can_start_threads(cache: &Cache, channel: Id<ChannelMarker>, viewer: Id<UserMarker>) -> bool {
+    let forum = cache.channel(channel).is_some_and(|channel| crate::threads::is_forum(channel.kind));
+    let needed = if forum {
+        Permissions::VIEW_CHANNEL | Permissions::SEND_MESSAGES
+    } else {
+        Permissions::VIEW_CHANNEL | Permissions::CREATE_PUBLIC_THREADS
+    };
+    cache.permissions().in_channel(viewer, channel).is_ok_and(|permissions| permissions.contains(needed))
 }
 
 /// Whether `viewer` may delete other people's messages in a channel.
@@ -138,6 +187,23 @@ pub fn sidebar(cache: &Cache, guild: Id<GuildMarker>, viewer: Id<UserMarker>) ->
         .collect::<Vec<_>>();
 
     group_channels(channels, can_view)
+}
+
+/// Any channel or thread of a server the cache has, if `viewer` can see it.
+pub fn channel(cache: &Cache, id: Id<ChannelMarker>, viewer: Id<UserMarker>) -> Option<SidebarChannel> {
+    let channel = cache.channel(id)?;
+    let visible = cache
+        .permissions()
+        .in_channel(viewer, id)
+        .is_ok_and(|permissions| permissions.contains(Permissions::VIEW_CHANNEL));
+    visible.then(|| SidebarChannel {
+        id: channel.id,
+        name: channel.name.clone().unwrap_or_default(),
+        kind: channel.kind,
+        topic: channel.topic.clone(),
+        position: channel.position.unwrap_or_default(),
+        parent: channel.parent_id,
+    })
 }
 
 /// Sorts and groups channels: uncategorized ones first, then each category

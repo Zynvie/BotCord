@@ -1,4 +1,5 @@
 use botcord_core::guilds::{self, SidebarChannel};
+use botcord_core::threads::{self, Thread};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::Icon;
 use gpui_kit::prelude::FluentBuilder as _;
@@ -35,6 +36,7 @@ pub fn channel_icon(kind: ChannelType) -> IconName {
         ChannelType::GuildForum => IconName::MessagesSquare,
         ChannelType::GuildMedia => IconName::Image,
         ChannelType::Private => IconName::AtSign,
+        ChannelType::PublicThread | ChannelType::PrivateThread | ChannelType::AnnouncementThread => IconName::MessageSquareText,
         _ => IconName::Hash,
     }
 }
@@ -73,7 +75,24 @@ impl RenderOnce for ChannelSidebar {
                 if is_collapsed && !is_selected && !unread.0 && unread.1 == 0 {
                     continue;
                 }
+                // Under it, its active threads the bot is in, and the one open, like Discord.
+                let threads: Vec<Thread> = match (channel.has_threads(), model.cache(), model.selected_guild) {
+                    (true, Some(cache), Some(guild)) => threads::active_threads(cache, guild, channel.id)
+                        .into_iter()
+                        .filter(|thread| model.joined_threads.contains(&thread.id) || model.open_thread == Some(thread.id))
+                        .collect(),
+                    _ => Vec::new(),
+                };
                 rows.push(channel_row(channel, is_selected, unread, self.session.clone(), cx).into_any_element());
+                let count = threads.len();
+                for (ix, thread) in threads.into_iter().enumerate() {
+                    let open = model.open_thread == Some(thread.id);
+                    let unread = (model.unread.is_unread(thread.id.get()), model.unread.mentions(thread.id.get()));
+                    if is_collapsed && !open && !unread.0 && unread.1 == 0 {
+                        continue;
+                    }
+                    rows.push(thread_row(thread, open, ix + 1 == count, unread, self.session.clone(), cx).into_any_element());
+                }
             }
         }
 
@@ -352,6 +371,45 @@ fn channel_row(channel: SidebarChannel, selected: bool, (unread, mentions): (boo
         // At the sidebar's edge, past the row's own padding.
         .when(unread, |row| row.child(div().absolute().left(px(-8.)).top(px(12.)).w(px(4.)).h(px(8.)).rounded_r(px(4.)).bg(c.text)))
         .when(mentions > 0 && !selected, |row| row.child(mention_count(mentions, cx)))
+}
+
+/// A thread under its channel, joined to it by a line like in Discord.
+fn thread_row(thread: Thread, open: bool, last: bool, (unread, mentions): (bool, u32), session: Entity<SessionModel>, cx: &App) -> impl IntoElement {
+    let c = cx.colors();
+    let id = thread.id;
+    let unread = !open && (unread || mentions > 0);
+    let line = c.border;
+    div()
+        .relative()
+        .pl(px(30.))
+        .h(px(28.))
+        .flex()
+        .items_center()
+        // The line down from the channel, ending in a curve at the last thread.
+        .child(div().absolute().left(px(17.)).top(px(-2.)).when(last, |this| this.h(px(16.))).when(!last, |this| this.bottom_0()).w(px(1.5)).bg(line))
+        .child(div().absolute().left(px(17.)).top(px(14.)).w(px(9.)).h(px(1.5)).bg(line))
+        .child(
+            div()
+                .id(ElementId::Name(format!("thread-{id}").into()))
+                .flex_1()
+                .min_w_0()
+                .h_full()
+                .px_2()
+                .flex()
+                .items_center()
+                .gap_2()
+                .rounded(px(6.))
+                .cursor_pointer()
+                .text_size(px(14.))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(if open || unread { c.text } else { c.text_muted })
+                .when(open, |row| row.bg(c.selected))
+                .when(!open, |row| row.hover(|style| style.bg(c.hover).text_color(c.text)))
+                .on_click(move |_, _, cx| session.update(cx, |session, cx| session.open_thread(id, cx)))
+                .child(div().flex_1().truncate().child(thread.name))
+                .when(mentions > 0 && !open, |row| row.child(mention_count(mentions, cx))),
+        )
+        .when(unread, |row| row.child(div().absolute().left(px(-8.)).top(px(10.)).w(px(4.)).h(px(8.)).rounded_r(px(4.)).bg(c.text)))
 }
 
 fn mention_count(count: u32, cx: &App) -> impl IntoElement {

@@ -63,6 +63,17 @@ pub struct ChatMessage {
     /// Whether it pings everyone, with @everyone or @here.
     pub mention_everyone: bool,
     pub mention_roles: Vec<Id<RoleMarker>>,
+    /// The thread started on it, or, for "started a thread", the thread.
+    pub thread: Option<ThreadLink>,
+}
+
+/// A thread as a message mentions it. The cache has the live name and
+/// count once the thread is active.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ThreadLink {
+    pub id: Id<ChannelMarker>,
+    pub name: String,
+    pub message_count: Option<u32>,
 }
 
 impl ChatMessage {
@@ -261,12 +272,25 @@ impl ChatMessage {
             mentions: mention_names(message),
             mention_everyone: message.mention_everyone,
             mention_roles: message.mention_roles.clone(),
+            thread: thread_link(message),
         }
     }
 
     fn is_text(&self) -> bool {
         matches!(self.body, Body::Text(_))
     }
+}
+
+fn thread_link(message: &Message) -> Option<ThreadLink> {
+    if let Some(thread) = &message.thread {
+        return Some(ThreadLink { id: thread.id, name: thread.name.clone().unwrap_or_default(), message_count: thread.message_count });
+    }
+    // "Started a thread" says which in its reference, and names it in its text.
+    if message.kind == MessageType::ThreadCreated {
+        let id = message.reference.as_ref()?.channel_id?;
+        return Some(ThreadLink { id, name: message.content.clone(), message_count: None });
+    }
+    None
 }
 
 /// The words Discord shows after the author's name for its own messages, or
@@ -333,6 +357,19 @@ pub fn format_timestamp(timestamp: i64, now: i64, tz: &TimeZone) -> String {
 }
 
 /// Just the time, shown beside messages that continue a group: "2:32 PM".
+/// How long ago, as briefly as Discord's thread and post lists put it:
+/// "just now", "12m ago", "3h ago", "2d ago", then "5w ago".
+pub fn format_ago(timestamp: i64, now: i64) -> String {
+    let minutes = (now - timestamp).max(0) / 60_000_000;
+    match minutes {
+        0 => "just now".into(),
+        1..60 => format!("{minutes}m ago"),
+        60..1440 => format!("{}h ago", minutes / 60),
+        1440..10080 => format!("{}d ago", minutes / 1440),
+        _ => format!("{}w ago", minutes / 10080),
+    }
+}
+
 pub fn format_time(timestamp: i64, tz: &TimeZone) -> String {
     zoned(timestamp, tz).strftime("%-I:%M %p").to_string()
 }
@@ -734,7 +771,19 @@ mod tests {
             mention_everyone: false,
             mention_roles: Vec::new(),
             mentions: Vec::new(),
+            thread: None,
         }
+    }
+
+    #[test]
+    fn says_how_long_ago() {
+        let minute = 60_000_000;
+        assert_eq!(format_ago(0, 30_000_000), "just now");
+        assert_eq!(format_ago(0, 12 * minute), "12m ago");
+        assert_eq!(format_ago(0, 185 * minute), "3h ago");
+        assert_eq!(format_ago(0, 3 * 1440 * minute), "3d ago");
+        assert_eq!(format_ago(0, 15 * 1440 * minute), "2w ago");
+        assert_eq!(format_ago(5 * minute, 0), "just now");
     }
 
     #[test]

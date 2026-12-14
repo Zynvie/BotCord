@@ -23,8 +23,9 @@ use crate::messages::ReactionEmoji;
 use twilight_model::{
     http::attachment::Attachment,
     channel::{
-        Channel, Message,
+        Channel, ChannelType, Message,
         message::{AllowedMentions, MentionType},
+        thread::ThreadsListing,
     },
     guild::Member,
     gateway::{
@@ -33,7 +34,7 @@ use twilight_model::{
     },
     id::{
         Id,
-        marker::{ChannelMarker, GuildMarker, MessageMarker, RoleMarker, StickerMarker, UserMarker},
+        marker::{ChannelMarker, GuildMarker, MessageMarker, RoleMarker, StickerMarker, TagMarker, UserMarker},
     },
     oauth::ApplicationFlags,
     user::{CurrentUser, User},
@@ -343,6 +344,22 @@ pub trait Api: Send + Sync + 'static {
     /// The DM channel between the bot and someone, made if it's new.
     fn open_dm(&self, user: Id<UserMarker>) -> ApiFuture<Channel>;
 
+    /// One message, such as the first post of a forum thread.
+    fn message(&self, channel: Id<ChannelMarker>, message: Id<MessageMarker>) -> ApiFuture<Message>;
+
+    /// A channel's archived public threads, newest first. The gateway only
+    /// sends active ones.
+    fn archived_threads(&self, channel: Id<ChannelMarker>) -> ApiFuture<ThreadsListing>;
+
+    /// Starts a public thread, on `message` if given.
+    fn start_thread(&self, channel: Id<ChannelMarker>, message: Option<Id<MessageMarker>>, name: String) -> ApiFuture<Channel>;
+
+    /// Posts in a forum: a thread named `name` whose first message says `content`.
+    fn create_post(&self, forum: Id<ChannelMarker>, name: String, content: String, tags: Vec<Id<TagMarker>>) -> ApiFuture<Channel>;
+
+    /// Joins a thread, or leaves it.
+    fn join_thread(&self, thread: Id<ChannelMarker>, join: bool) -> ApiFuture<()>;
+
     /// A bot's application description, which Discord shows as its bio.
     /// `None` if it has none, or its application id isn't its user id
     /// (true of some old bots).
@@ -561,6 +578,47 @@ impl Api for HttpApi {
         Box::pin(async move { client.create_private_channel(user).await.map_err(api_error)?.model().await.map_err(model_error) })
     }
 
+    fn message(&self, channel: Id<ChannelMarker>, message: Id<MessageMarker>) -> ApiFuture<Message> {
+        let client = self.0.clone();
+        Box::pin(async move { client.message(channel, message).await.map_err(api_error)?.model().await.map_err(model_error) })
+    }
+
+    fn archived_threads(&self, channel: Id<ChannelMarker>) -> ApiFuture<ThreadsListing> {
+        let client = self.0.clone();
+        Box::pin(async move { client.public_archived_threads(channel).await.map_err(api_error)?.model().await.map_err(model_error) })
+    }
+
+    fn start_thread(&self, channel: Id<ChannelMarker>, message: Option<Id<MessageMarker>>, name: String) -> ApiFuture<Channel> {
+        let client = self.0.clone();
+        Box::pin(async move {
+            let response = match message {
+                Some(message) => client.create_thread_from_message(channel, message, &name).await,
+                None => client.create_thread(channel, &name, ChannelType::PublicThread).await,
+            };
+            response.map_err(api_error)?.model().await.map_err(model_error)
+        })
+    }
+
+    fn create_post(&self, forum: Id<ChannelMarker>, name: String, content: String, tags: Vec<Id<TagMarker>>) -> ApiFuture<Channel> {
+        let client = self.0.clone();
+        Box::pin(async move {
+            let post = client.create_forum_thread(forum, &name).applied_tags(&tags).message().content(&content).await;
+            Ok(post.map_err(api_error)?.model().await.map_err(model_error)?.channel)
+        })
+    }
+
+    fn join_thread(&self, thread: Id<ChannelMarker>, join: bool) -> ApiFuture<()> {
+        let client = self.0.clone();
+        Box::pin(async move {
+            if join {
+                client.join_thread(thread).await.map_err(api_error)?;
+            } else {
+                client.leave_thread(thread).await.map_err(api_error)?;
+            }
+            Ok(())
+        })
+    }
+
     fn send_dm(&self, user: Id<UserMarker>, content: String) -> ApiFuture<Message> {
         let client = self.0.clone();
         Box::pin(async move {
@@ -737,6 +795,35 @@ impl Api for RecordingApi {
         let body = serde_json::json!({ "recipient_id": user.to_string() }).to_string();
         let call = self.0.open_dm(user);
         record(ApiSource::App, "POST", "users/@me/channels".into(), Some(&body), call, json_answer)
+    }
+
+    fn message(&self, channel: Id<ChannelMarker>, message: Id<MessageMarker>) -> ApiFuture<Message> {
+        record(ApiSource::App, "GET", format!("channels/{channel}/messages/{message}"), None, self.0.message(channel, message), json_answer)
+    }
+
+    fn archived_threads(&self, channel: Id<ChannelMarker>) -> ApiFuture<ThreadsListing> {
+        let path = format!("channels/{channel}/threads/archived/public");
+        record(ApiSource::App, "GET", path, None, self.0.archived_threads(channel), json_answer)
+    }
+
+    fn start_thread(&self, channel: Id<ChannelMarker>, message: Option<Id<MessageMarker>>, name: String) -> ApiFuture<Channel> {
+        let path = match message {
+            Some(message) => format!("channels/{channel}/messages/{message}/threads"),
+            None => format!("channels/{channel}/threads"),
+        };
+        let body = serde_json::json!({ "name": name }).to_string();
+        record(ApiSource::App, "POST", path, Some(&body), self.0.start_thread(channel, message, name), json_answer)
+    }
+
+    fn create_post(&self, forum: Id<ChannelMarker>, name: String, content: String, tags: Vec<Id<TagMarker>>) -> ApiFuture<Channel> {
+        let body = serde_json::json!({ "name": name, "applied_tags": tags, "message": { "content": content } }).to_string();
+        let call = self.0.create_post(forum, name, content, tags);
+        record(ApiSource::App, "POST", format!("channels/{forum}/threads"), Some(&body), call, json_answer)
+    }
+
+    fn join_thread(&self, thread: Id<ChannelMarker>, join: bool) -> ApiFuture<()> {
+        let method = if join { "PUT" } else { "DELETE" };
+        record(ApiSource::App, method, format!("channels/{thread}/thread-members/@me"), None, self.0.join_thread(thread, join), |()| (Some(204), None))
     }
 
     fn send_dm(&self, user: Id<UserMarker>, content: String) -> ApiFuture<Message> {

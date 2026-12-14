@@ -14,6 +14,8 @@ pub mod devtools;
 mod login;
 mod member_list;
 mod dm_profile;
+mod forum;
+mod thread_list;
 mod new_dm;
 pub mod profile;
 pub mod rich_text;
@@ -46,6 +48,8 @@ pub struct AppShell {
     session: Entity<SessionModel>,
     login: Entity<login::LoginView>,
     chat: Entity<chat::ChatView>,
+    /// The thread or forum post open beside the chat.
+    thread: Entity<chat::ChatView>,
     members: Entity<member_list::MemberList>,
     dm_profile: Entity<dm_profile::DmProfile>,
     profile: Entity<profile::ProfilePopout>,
@@ -66,7 +70,8 @@ impl AppShell {
         let viewer = cx.new(image_viewer::ImageViewer::new);
         let links = cx.new(link_modal::LinkModal::new);
         let new_dm = cx.new(|cx| new_dm::NewDmModal::new(session.clone(), window, cx));
-        let chat = cx.new(|cx| chat::ChatView::new(session.clone(), profile.clone(), delete.clone(), viewer.clone(), window, cx));
+        let chat = cx.new(|cx| chat::ChatView::new(chat::Pane::Main, session.clone(), profile.clone(), delete.clone(), viewer.clone(), window, cx));
+        let thread = cx.new(|cx| chat::ChatView::new(chat::Pane::Side, session.clone(), profile.clone(), delete.clone(), viewer.clone(), window, cx));
         let members = cx.new(|cx| member_list::MemberList::new(session.clone(), profile.clone(), cx));
         let dm_profile = cx.new(|cx| dm_profile::DmProfile::new(session.clone(), cx));
         let settings = cx.new(|cx| settings::SettingsModal::new(session.clone(), window, cx));
@@ -77,7 +82,7 @@ impl AppShell {
             this.chat.update(cx, |chat, cx| chat.insert_mention(*user, window, cx));
         })
         .detach();
-        Self { session, login, chat, members, dm_profile, profile, settings, delete, viewer, links, new_dm }
+        Self { session, login, chat, thread, members, dm_profile, profile, settings, delete, viewer, links, new_dm }
     }
 }
 
@@ -91,7 +96,11 @@ impl Render for AppShell {
             Status::Ready(user) => {
                 // In DMs their profile takes the member list's place, unless hidden.
                 let model = self.session.read(cx);
-                let side = if !model.home {
+                let thread_open = !model.home && (model.open_thread.is_some() || model.new_thread.is_some());
+                let side = if thread_open {
+                    // An open thread takes the member list's place, as in Discord.
+                    Some(self.thread.clone().into_any_element())
+                } else if !model.home {
                     Some(self.members.clone().into_any_element())
                 } else if model.selected_dm.is_some() && crate::settings::AppSettings::dm_profile(cx) {
                     Some(self.dm_profile.clone().into_any_element())
