@@ -74,6 +74,43 @@ pub fn username(name: &str, discriminator: u16) -> String {
     if discriminator == 0 { name.to_owned() } else { format!("{name}#{discriminator:04}") }
 }
 
+/// A profile badge: one of the public flags Discord shows as a picture.
+/// Nitro, boost and quest badges aren't sent to bots.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Badge {
+    pub name: &'static str,
+    /// The picture's hash on Discord's CDN.
+    icon: &'static str,
+}
+
+impl Badge {
+    pub fn icon_url(&self) -> String {
+        format!("https://cdn.discordapp.com/badge-icons/{}.png", self.icon)
+    }
+}
+
+/// In the order Discord shows them.
+const BADGES: [(UserFlags, &str, &str); 12] = [
+    (UserFlags::STAFF, "Discord Staff", "5e74e9b61934fc1f67c65515d1f7e60d"),
+    (UserFlags::PARTNER, "Partnered Server Owner", "3f9748e53446a137a052f3454e2de41e"),
+    (UserFlags::CERTIFIED_MODERATOR, "Moderator Programs Alumni", "fee1624003e2fee35cb398e125dc479b"),
+    (UserFlags::HYPESQUAD, "HypeSquad Events", "bf01d1073931f921909045f3a39fd264"),
+    (UserFlags::HYPESQUAD_ONLINE_HOUSE_1, "HypeSquad Bravery", "8a88d63823d8a71cd5e390baa45efa02"),
+    (UserFlags::HYPESQUAD_ONLINE_HOUSE_2, "HypeSquad Brilliance", "011940fd013da3f7fb926e4a1cd2e618"),
+    (UserFlags::HYPESQUAD_ONLINE_HOUSE_3, "HypeSquad Balance", "3aa41de486fa12454c3761e8e223442e"),
+    (UserFlags::BUG_HUNTER_LEVEL_1, "Discord Bug Hunter", "2717692c7dca7289b35297368a940dd0"),
+    (UserFlags::BUG_HUNTER_LEVEL_2, "Discord Bug Hunter", "848f79194d4be5ff5f81505cbd0ce1e6"),
+    (UserFlags::ACTIVE_DEVELOPER, "Active Developer", "6bdc42827a38498929a4920da12695d9"),
+    (UserFlags::VERIFIED_DEVELOPER, "Early Verified Bot Developer", "6df5892e0f35b051f8b61eace34f4967"),
+    (UserFlags::PREMIUM_EARLY_SUPPORTER, "Early Supporter", "7060786766c9c840eb3019e725d2b358"),
+];
+
+/// The badges someone's public flags give them.
+pub fn badges(flags: Option<UserFlags>) -> Vec<Badge> {
+    let Some(flags) = flags else { return Vec::new() };
+    BADGES.iter().filter(|(flag, _, _)| flags.contains(*flag)).map(|(_, name, icon)| Badge { name, icon }).collect()
+}
+
 /// Whether Discord has verified this bot.
 pub fn verified_bot(user: &User) -> bool {
     user.bot && user.public_flags.is_some_and(|flags| flags.contains(UserFlags::VERIFIED_BOT))
@@ -389,6 +426,7 @@ pub struct Profile {
     pub avatar_url: String,
     pub bot: bool,
     pub verified: bool,
+    pub badges: Vec<Badge>,
     /// `None` without the Presence intent.
     pub presence: Option<Presence>,
     /// Their custom status, with its emoji if it's a plain one.
@@ -542,6 +580,7 @@ pub fn profile(
         avatar_url,
         bot: account.bot,
         verified: verified_bot(account),
+        badges: badges(account.public_flags),
         presence,
         custom_status,
         activities,
@@ -715,6 +754,14 @@ mod tests {
         ])
         .unwrap();
         assert_eq!((line.verb, line.text.as_str()), ("", "exams"));
+    }
+
+    #[test]
+    fn badges_follow_discords_order() {
+        let flags = UserFlags::PREMIUM_EARLY_SUPPORTER | UserFlags::HYPESQUAD_ONLINE_HOUSE_3 | UserFlags::STAFF | UserFlags::VERIFIED_BOT;
+        let names: Vec<_> = badges(Some(flags)).iter().map(|badge| badge.name).collect();
+        assert_eq!(names, ["Discord Staff", "HypeSquad Balance", "Early Supporter"]);
+        assert!(badges(None).is_empty());
     }
 
     #[test]

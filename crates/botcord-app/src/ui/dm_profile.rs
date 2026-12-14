@@ -111,6 +111,11 @@ impl Render for DmProfile {
         };
         let loading = matches!(self.fetched.get(&user), Some(Fetch::Loading));
         let banner = banner(&dm, account, loading, cx);
+        // The account fetched for the banner has them; else the cache might.
+        let flags = account.and_then(|account| account.public_flags).or_else(|| {
+            self.session.read(cx).cache().and_then(|cache| cache.user(user).and_then(|cached| cached.public_flags))
+        });
+        let badges = members::badges(flags);
         let created = messages::format_date(snowflake_micros(dm.user), &self.tz);
 
         div()
@@ -126,7 +131,7 @@ impl Render for DmProfile {
                 "dm-profile",
                 div()
                     .child(banner)
-                    .child(header(&dm, presence, cx))
+                    .child(header(&dm, presence, &badges, cx))
                     .child(
                         div()
                             .mx_4()
@@ -167,7 +172,7 @@ fn banner(dm: &DmChannel, account: Option<&User>, loading: bool, cx: &App) -> im
         .when_some(url, |this, url| this.child(img(url).absolute().inset_0().size_full().object_fit(ObjectFit::Cover)))
 }
 
-fn header(dm: &DmChannel, presence: Option<Presence>, cx: &App) -> impl IntoElement + use<> {
+fn header(dm: &DmChannel, presence: Option<Presence>, badges: &[members::Badge], cx: &App) -> impl IntoElement + use<> {
     let c = cx.colors();
     let status = presence.and_then(profile::status_color);
     div()
@@ -212,7 +217,7 @@ fn header(dm: &DmChannel, presence: Option<Presence>, cx: &App) -> impl IntoElem
                 .child(div().min_w_0().truncate().text_size(px(20.)).font_weight(FontWeight::BOLD).child(dm.name.clone()))
                 .when(dm.bot, |this| this.child(app_tag(dm.verified, ("dm-profile-app-tag", dm.user)))),
         )
-        .child(div().text_size(px(14.)).text_color(c.text_muted).child(dm.username.clone()))
+        .child(super::profile::username_row(&dm.username, badges, ("dm-badge", dm.user), cx))
 }
 
 fn fact(title: &'static str, value: String, cx: &App) -> impl IntoElement + use<> {

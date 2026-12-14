@@ -606,7 +606,7 @@ impl ProfilePopout {
             .child(avatar)
             .children(bubble)
             .child(name)
-            .child(div().mt(px(4.)).text_size(px(14.)).child(profile.username.clone()))
+            .child(username_row(&profile.username, &profile.badges, ("profile-badge", profile.id.get()), cx))
             .child(self.render_mutual(profile, cx))
             .children(self.render_bio(profile, opened, cx))
             .children(profile.activities.iter().map(|activity| activity_card(activity, cx)))
@@ -1118,4 +1118,47 @@ fn initials_tile(initials: SharedString) -> impl IntoElement {
         .items_center()
         .justify_center()
         .child(initials)
+}
+
+/// The username, with the badges after it in a small box, as in Discord.
+/// The box is taller than the line and hangs over it, so the line keeps its
+/// height; a little more room above keeps it off the display name.
+pub fn username_row(username: &str, badges: &[members::Badge], key: (&'static str, u64), cx: &App) -> impl IntoElement + use<> {
+    let c = cx.colors();
+    let (prefix, id) = key;
+    let shown = (!badges.is_empty()).then(|| {
+        div()
+            .flex_none()
+            .h(px(24.))
+            .my(px(-2.))
+            .ml(px(2.))
+            .px(px(2.))
+            .flex()
+            .items_center()
+            .gap(px(1.))
+            .rounded(px(7.))
+            .bg(rgb(0x2b2d31))
+            .border_1()
+            .border_color(rgb(0x34363c))
+            .children(badges.iter().enumerate().map(|(index, badge)| {
+                div()
+                    .size(px(20.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(img(badge.icon_url()).size(px(18.)).object_fit(ObjectFit::Contain))
+                    .with_tooltip(SharedString::from(format!("{prefix}-{id}-{index}")), Tooltip::text(badge.name))
+            }))
+    });
+    div()
+        .mt(px(if badges.is_empty() { 4. } else { 8. }))
+        .h(px(20.))
+        .flex()
+        .items_center()
+        .gap(px(6.))
+        .text_size(px(14.))
+        .line_height(px(20.))
+        .text_color(c.text)
+        .child(div().min_w_0().truncate().child(username.to_owned()))
+        .children(shown)
 }
