@@ -9,7 +9,7 @@ use std::{
 use botcord_core::{
     accounts::{self, Accounts, SavedAccount},
     guilds,
-    session::{self, BotUser, Cache, EventReceiver, LoginError, Session, SessionEvent},
+    session::{self, BotUser, Cache, EventReceiver, LoginError, PrivilegedIntents, Session, SessionEvent},
 };
 use gpui_kit::*;
 
@@ -44,6 +44,8 @@ pub struct SessionModel {
     pub collapsed_categories: HashSet<Id<ChannelMarker>>,
     /// Messages of the channels opened in this session.
     pub messages: Entity<MessageStore>,
+    /// The privileged intents the bot has; it works without them, with less.
+    pub intents: PrivilegedIntents,
 }
 
 impl SessionModel {
@@ -59,6 +61,7 @@ impl SessionModel {
             selected_channels: HashMap::new(),
             collapsed_categories: HashSet::new(),
             messages: cx.new(|_| MessageStore::default()),
+            intents: PrivilegedIntents::ALL,
         };
 
         if let Some(source) = source {
@@ -228,6 +231,13 @@ impl SessionModel {
     fn handle(&mut self, event: SessionEvent, cx: &mut Context<Self>) {
         match event {
             SessionEvent::Gateway(event) => self.handle_gateway(*event, cx),
+            SessionEvent::Intents(intents) => {
+                if intents != PrivilegedIntents::ALL {
+                    tracing::info!(?intents, "connecting without some privileged intents");
+                }
+                self.intents = intents;
+                cx.notify();
+            }
             SessionEvent::Failed(error) => {
                 if error == LoginError::InvalidToken
                     && let Ok(Some(id)) = Accounts::load().map(|accounts| accounts.current)

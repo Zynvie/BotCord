@@ -21,6 +21,9 @@ use crate::{
 
 /// Space left free under the server bar and channel list for the floating
 /// user panel: its 56px, the 8px below it and 8px above it.
+/// Where bot tokens and intents are managed.
+pub const DEVELOPER_PORTAL: &str = "https://discord.com/developers/applications";
+
 pub const LEFT_COLUMN_BOTTOM_SPACE: Pixels = px(72.);
 
 /// The main window: title bar on top, then either the login screen or

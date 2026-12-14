@@ -18,16 +18,58 @@ use twilight_model::{
         Id,
         marker::{ChannelMarker, MessageMarker},
     },
+    oauth::ApplicationFlags,
     user::CurrentUser,
     util::ImageHash,
 };
 
-/// Members and message content are privileged: they must be turned on for the
-/// bot in the Discord Developer Portal.
-pub const INTENTS: Intents = Intents::GUILDS
-    .union(Intents::GUILD_MEMBERS)
-    .union(Intents::GUILD_MESSAGES)
-    .union(Intents::MESSAGE_CONTENT);
+/// What every bot can ask for.
+const BASE_INTENTS: Intents = Intents::GUILDS.union(Intents::GUILD_MESSAGES);
+
+/// The intents Discord only gives a bot once they're turned on for it in the
+/// Developer Portal. BotCord asks for those it has and works without the rest.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PrivilegedIntents {
+    /// Server Members: the full member list and member updates.
+    pub members: bool,
+    /// Message Content: the text of messages that don't mention the bot.
+    pub message_content: bool,
+    /// Presence: who is online.
+    pub presences: bool,
+}
+
+impl PrivilegedIntents {
+    pub const ALL: Self = Self { members: true, message_content: true, presences: true };
+    pub const NONE: Self = Self { members: false, message_content: false, presences: false };
+
+    /// Reads them from the bot's application flags. The "limited" flags are
+    /// what bots in under 100 servers get, and count the same.
+    pub fn from_flags(flags: ApplicationFlags) -> Self {
+        Self {
+            members: flags
+                .intersects(ApplicationFlags::GATEWAY_GUILD_MEMBERS | ApplicationFlags::GATEWAY_GUILD_MEMBERS_LIMITED),
+            message_content: flags.intersects(
+                ApplicationFlags::GATEWAY_MESSAGE_CONTENT | ApplicationFlags::GATEWAY_MESSAGE_CONTENT_LIMITED,
+            ),
+            presences: flags
+                .intersects(ApplicationFlags::GATEWAY_PRESENCE | ApplicationFlags::GATEWAY_PRESENCE_LIMITED),
+        }
+    }
+
+    pub fn intents(self) -> Intents {
+        let mut intents = BASE_INTENTS;
+        if self.members {
+            intents |= Intents::GUILD_MEMBERS;
+        }
+        if self.message_content {
+            intents |= Intents::MESSAGE_CONTENT;
+        }
+        if self.presences {
+            intents |= Intents::GUILD_PRESENCES;
+        }
+        intents
+    }
+}
 
 static RUNTIME: LazyLock<Runtime> = LazyLock::new(|| {
     // rustls needs a crypto provider picked before the first TLS connection.
@@ -105,6 +147,9 @@ pub fn new_cache() -> Arc<Cache> {
 pub enum SessionEvent {
     /// A gateway event, already applied to the session's cache.
     Gateway(Box<Event>),
+    /// Which privileged intents the connection has. Sent before it starts,
+    /// and again if Discord turned them down and it reconnects without.
+    Intents(PrivilegedIntents),
     /// The connection ended for good; the user has to log in again.
     Failed(LoginError),
 }
@@ -238,8 +283,9 @@ impl Session {
             let _runtime = runtime().enter();
             Client::new(token.clone())
         };
-        let api = Arc::new(HttpApi(Arc::new(client)));
-        let task = runtime().spawn(run_gateway(token, cache.clone(), events));
+        let client = Arc::new(client);
+        let api = Arc::new(HttpApi(client.clone()));
+        let task = runtime().spawn(run_gateway(token, client, cache.clone(), events));
         (Self { cache, api, task }, receiver)
     }
 
@@ -265,8 +311,60 @@ impl Drop for Session {
     }
 }
 
-async fn run_gateway(token: String, cache: Arc<Cache>, events: mpsc::UnboundedSender<SessionEvent>) {
-    let mut shard = Shard::new(ShardId::ONE, token, INTENTS);
+async fn run_gateway(
+    token: String,
+    client: Arc<Client>,
+    cache: Arc<Cache>,
+    events: mpsc::UnboundedSender<SessionEvent>,
+) {
+    let mut privileged = match privileged_intents(&client).await {
+        Ok(privileged) => privileged,
+        Err(error) => {
+            let _ = events.send(SessionEvent::Failed(error));
+            return;
+        }
+    };
+
+    loop {
+        if events.send(SessionEvent::Intents(privileged)).is_err() {
+            return;
+        }
+        match run_shard(token.clone(), privileged.intents(), &cache, &events).await {
+            // The flags said yes but Discord said no, perhaps because an
+            // intent was turned off a moment ago: carry on without any.
+            Some(LoginError::MissingIntents) if privileged != PrivilegedIntents::NONE => {
+                tracing::warn!("Discord refused the privileged intents; reconnecting without them");
+                privileged = PrivilegedIntents::NONE;
+            }
+            Some(error) => {
+                let _ = events.send(SessionEvent::Failed(error));
+                return;
+            }
+            None => return,
+        }
+    }
+}
+
+/// Which privileged intents the bot has turned on.
+async fn privileged_intents(client: &Client) -> Result<PrivilegedIntents, LoginError> {
+    let response = client.current_user_application().await.map_err(|error| match error.kind() {
+        ErrorType::Unauthorized => LoginError::InvalidToken,
+        ErrorType::Response { status, .. } if status.get() == 401 => LoginError::InvalidToken,
+        _ => LoginError::Network(error_chain(&error)),
+    })?;
+    let application = response.model().await.map_err(|error| LoginError::Network(error_chain(&error)))?;
+    Ok(PrivilegedIntents::from_flags(application.flags.unwrap_or_else(ApplicationFlags::empty)))
+}
+
+/// Runs one gateway connection until it ends: with the error it closed
+/// with, or `None` once nobody listens to its events any more.
+async fn run_shard(
+    token: String,
+    intents: Intents,
+    cache: &Cache,
+    events: &mpsc::UnboundedSender<SessionEvent>,
+) -> Option<LoginError> {
+    let mut shard = Shard::new(ShardId::ONE, token, intents);
 
     while let Some(item) = shard.next_event(EventTypeFlags::all()).await {
         let event = match item {
@@ -280,15 +378,15 @@ async fn run_gateway(token: String, cache: Arc<Cache>, events: mpsc::UnboundedSe
         if let Event::GatewayClose(Some(frame)) = &event
             && let Some(error) = fatal_close(frame.code, &frame.reason)
         {
-            let _ = events.send(SessionEvent::Failed(error));
-            return;
+            return Some(error);
         }
 
         cache.update(&event);
         if events.send(SessionEvent::Gateway(Box::new(event))).is_err() {
-            return;
+            return None;
         }
     }
+    None
 }
 
 /// The error for a close code Discord won't let us reconnect after.
@@ -312,6 +410,16 @@ mod tests {
     fn cleans_bot_prefix_and_whitespace() {
         assert_eq!(clean_token("  Bot abc.def  "), "abc.def");
         assert_eq!(clean_token("abc.def\n"), "abc.def");
+    }
+
+    #[test]
+    fn reads_privileged_intents_from_flags() {
+        let flags = ApplicationFlags::GATEWAY_GUILD_MEMBERS_LIMITED | ApplicationFlags::GATEWAY_PRESENCE;
+        let privileged = PrivilegedIntents::from_flags(flags);
+        assert_eq!(privileged, PrivilegedIntents { members: true, message_content: false, presences: true });
+        assert!(privileged.intents().contains(Intents::GUILD_MEMBERS | Intents::GUILD_PRESENCES));
+        assert!(!privileged.intents().contains(Intents::MESSAGE_CONTENT));
+        assert_eq!(PrivilegedIntents::NONE.intents(), BASE_INTENTS);
     }
 
     #[test]

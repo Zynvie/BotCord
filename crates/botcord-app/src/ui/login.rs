@@ -3,6 +3,7 @@ use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
+use super::DEVELOPER_PORTAL;
 use super::rich_text::RichText;
 use crate::{
     assets::LOGO,
@@ -10,7 +11,6 @@ use crate::{
     theme::ActiveColors,
 };
 
-const DEVELOPER_PORTAL: &str = "https://discord.com/developers/applications";
 
 /// Asks for a bot token. Shown whenever no bot is logged in.
 pub struct LoginView {

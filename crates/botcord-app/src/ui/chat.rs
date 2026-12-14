@@ -21,7 +21,7 @@ use twilight_model::{
     },
 };
 
-use super::{avatar::Avatar, channel_sidebar::channel_icon, rich_text::RichText};
+use super::{DEVELOPER_PORTAL, avatar::Avatar, channel_sidebar::channel_icon, rich_text::RichText};
 use crate::{
     messages::{History, HistoryChanged, LoadStatus, MessageStore},
     session::{SessionModel, Status},
@@ -132,7 +132,11 @@ impl ChatView {
             return;
         }
         let open = open_channel(model);
-        self.messages.update(cx, |messages, cx| messages.show(open.clone(), cx));
+        let content_intent = model.intents.message_content;
+        self.messages.update(cx, |messages, cx| {
+            messages.set_content_intent(content_intent, cx);
+            messages.show(open.clone(), cx);
+        });
         let open = open.filter(SidebarChannel::can_open);
         let channel = open.as_ref().map(|channel| channel.id);
         if channel == self.channel {
@@ -257,6 +261,7 @@ impl ChatView {
 struct MessagesView {
     store: Entity<MessageStore>,
     channel: Option<SidebarChannel>,
+    content_intent: bool,
     lists: HashMap<Id<ChannelMarker>, ChannelList>,
     tz: TimeZone,
     _subscription: Subscription,
@@ -265,7 +270,14 @@ struct MessagesView {
 impl MessagesView {
     fn new(store: Entity<MessageStore>, cx: &mut Context<Self>) -> Self {
         let subscription = cx.subscribe(&store, |this, _, HistoryChanged(channel), cx| this.sync(*channel, cx));
-        Self { store, channel: None, lists: HashMap::new(), tz: TimeZone::system(), _subscription: subscription }
+        Self {
+            store,
+            channel: None,
+            content_intent: true,
+            lists: HashMap::new(),
+            tz: TimeZone::system(),
+            _subscription: subscription,
+        }
     }
 
     fn reset(&mut self, cx: &mut Context<Self>) {
@@ -289,6 +301,13 @@ impl MessagesView {
             self.sync(id, cx);
         }
         cx.notify();
+    }
+
+    fn set_content_intent(&mut self, content_intent: bool, cx: &mut Context<Self>) {
+        if self.content_intent != content_intent {
+            self.content_intent = content_intent;
+            cx.notify();
+        }
     }
 
     fn scroll_to_end(&mut self, channel: Id<ChannelMarker>, cx: &mut Context<Self>) {
@@ -395,10 +414,14 @@ impl MessagesView {
 
         let rows = list.rows.clone();
         let store = self.store.clone();
-        let tz = self.tz.clone();
         let channel_id = channel.id;
         let channel_name: SharedString = channel.name.clone().into();
-        let now = messages::now_micros();
+        let context = RowContext {
+            store: self.store.clone(),
+            now: messages::now_micros(),
+            tz: self.tz.clone(),
+            content_intent: self.content_intent,
+        };
         let c = cx.colors();
 
         div()
@@ -418,7 +441,7 @@ impl MessagesView {
                         Row::Intro => intro(&channel_name, cx).into_any_element(),
                         Row::Day(day) => day_divider(*day, cx).into_any_element(),
                         Row::Message { message, group_start, state } => {
-                            message_row(message, *group_start, state, &store, now, &tz, cx).into_any_element()
+                            message_row(message, *group_start, state, &context, cx).into_any_element()
                         }
                     }
                 })
@@ -498,6 +521,9 @@ impl Render for ChatView {
                     .border_color(c.border)
                     .child(header),
             )
+            .when(channel.is_some() && !self.session.read(cx).intents.message_content, |this| {
+                this.child(content_intent_notice(cx))
+            })
             .child(body)
             .child(self.render_composer(cx))
     }
@@ -599,15 +625,24 @@ fn day_divider(day: Date, cx: &App) -> impl IntoElement {
         .child(line())
 }
 
+/// What every message row needs to know besides its message.
+struct RowContext {
+    store: Entity<MessageStore>,
+    now: i64,
+    tz: TimeZone,
+    /// Whether the bot can read what messages say.
+    content_intent: bool,
+}
+
 fn message_row(
     message: &ChatMessage,
     group_start: bool,
     state: &SendState,
-    store: &Entity<MessageStore>,
-    now: i64,
-    tz: &TimeZone,
+    context: &RowContext,
     cx: &App,
 ) -> impl IntoElement {
+    let RowContext { store, now, tz, content_intent } = context;
+    let (now, content_intent) = (*now, *content_intent);
     let c = cx.colors();
     let id = message.id.get();
     let row = div()
@@ -639,7 +674,26 @@ fn message_row(
         );
     }
 
-    let content = div().flex().flex_col().gap_1().min_w_0().children(message_text(message, cx)).children(
+    let nothing_to_show = matches!(&message.body, Body::Text(text) if text.is_empty())
+        && message.attachments.is_empty()
+        && message.embeds == 0
+        && message.stickers.is_empty();
+    let content = div()
+        .flex()
+        .flex_col()
+        .gap_1()
+        .min_w_0()
+        .when(!nothing_to_show, |this| this.children(message_text(message, cx)))
+        .when(nothing_to_show, |this| {
+            let text = if content_intent {
+                "No text to show"
+            } else {
+                "Content hidden: the bot doesn't have the Message Content intent"
+            };
+            let edited = if message.edited { " (edited)" } else { "" };
+            this.child(placeholder(format!("{text}{edited}"), cx))
+        })
+        .children(
         message.attachments.iter().enumerate().map(|(ix, attachment)| {
             div()
                 .flex()
@@ -736,6 +790,35 @@ fn message_text(message: &ChatMessage, cx: &App) -> Option<RichText> {
         rich = rich.span(" (edited)", HighlightStyle { color: Some(cx.colors().text_muted), ..Default::default() });
     }
     Some(rich)
+}
+
+/// Explains why messages look empty when the bot can't read them.
+fn content_intent_notice(cx: &App) -> impl IntoElement {
+    let c = cx.colors();
+    div()
+        .flex_none()
+        .mx_4()
+        .mt_2()
+        .px_3()
+        .py_2()
+        .flex()
+        .items_start()
+        .gap_2()
+        .rounded(px(8.))
+        .bg(c.card)
+        .border_1()
+        .border_color(c.border)
+        .text_size(px(13.))
+        .text_color(c.text_muted)
+        .child(div().mt(px(1.)).child(Icon::new(IconName::Info).size(px(16.)).text_color(c.text_muted)))
+        .child(
+            div().flex_1().min_w_0().child(
+                RichText::new("content-intent-notice")
+                    .text("The Message Content intent is off, so only messages that mention the bot show their text. Turn it on for your bot in the ")
+                    .link("Discord Developer Portal", DEVELOPER_PORTAL)
+                    .text(", then log in again."),
+            ),
+        )
 }
 
 /// "Couldn't send: … Retry · Delete" under a message that failed.
