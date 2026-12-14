@@ -10,3 +10,6 @@ pub const APP_NAME: &str = "BotCord";
 pub fn config_dir() -> Option<PathBuf> {
     dirs::config_dir().map(|dir| dir.join("botcord"))
 }
+
+pub mod accounts;
+pub mod session;

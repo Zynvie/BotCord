@@ -7,3 +7,16 @@ repository.workspace = true
 
 [dependencies]
 dirs.workspace = true
+keyring = "4"
+rustls = { version = "0.23", default-features = false, features = ["ring"] }
+serde = { version = "1", features = ["derive"] }
+thiserror = "2"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time"] }
+toml = "0.9"
+tracing.workspace = true
+twilight-gateway = "0.18"
+twilight-http = "0.18"
+twilight-model = "0.18"
+
+[dev-dependencies]
+tracing-subscriber.workspace = true
