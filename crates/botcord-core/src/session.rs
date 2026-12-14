@@ -13,7 +13,10 @@ use twilight_gateway::{Event, EventTypeFlags, Intents, Shard, ShardId, StreamExt
 use twilight_http::{Client, error::ErrorType};
 use twilight_model::{
     channel::Message,
-    gateway::CloseCode,
+    gateway::{
+        CloseCode,
+        payload::{incoming::GuildCreate, outgoing::RequestGuildMembers},
+    },
     id::{
         Id,
         marker::{ChannelMarker, MessageMarker},
@@ -382,6 +385,15 @@ async fn run_shard(
         }
 
         cache.update(&event);
+        // Discord only sends a few members with each server; ask for the
+        // rest, which needs the Server Members intent.
+        if let Event::GuildCreate(guild) = &event
+            && let GuildCreate::Available(guild) = guild.as_ref()
+            && intents.contains(Intents::GUILD_MEMBERS)
+        {
+            let presences = intents.contains(Intents::GUILD_PRESENCES);
+            shard.command(&RequestGuildMembers::builder(guild.id).presences(presences).query("", None));
+        }
         if events.send(SessionEvent::Gateway(Box::new(event))).is_err() {
             return None;
         }

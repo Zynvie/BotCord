@@ -184,7 +184,7 @@ pub fn avatar_url(user: Id<UserMarker>, avatar: Option<ImageHash>, size: u16) ->
     }
 }
 
-fn member_avatar_url(guild: Id<GuildMarker>, user: Id<UserMarker>, avatar: ImageHash, size: u16) -> String {
+pub(crate) fn member_avatar_url(guild: Id<GuildMarker>, user: Id<UserMarker>, avatar: ImageHash, size: u16) -> String {
     format!("{CDN}/guilds/{guild}/users/{user}/avatars/{avatar}.png?size={size}")
 }
 

@@ -1,18 +1,131 @@
+use std::{rc::Rc, time::Duration};
+
+use botcord_core::members::{self, MemberEntry, MemberRow, Presence};
+use gpui_kit::component::scroll::{Scrollbar, ScrollbarMode};
 use gpui_kit::component::window_corner_radii;
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
+use twilight_model::id::{
+    Id,
+    marker::{ChannelMarker, GuildMarker},
+};
 
-use super::section_label;
-use crate::theme::ActiveColors;
+use super::{DEVELOPER_PORTAL, avatar::Avatar, rich_text::RichText};
+use crate::{
+    session::{MembersChanged, SessionModel},
+    theme::ActiveColors,
+};
 
-/// Members of the open server, grouped by hoisted role. Empty for now.
-#[derive(IntoElement)]
-pub struct MemberList;
+/// Every row is this tall, so only the visible ones need laying out.
+const ROW_HEIGHT: Pixels = px(44.);
+/// How long to gather member and presence updates before redrawing, so a
+/// busy server doesn't rebuild the list for each one.
+const REFRESH_DELAY: Duration = Duration::from_millis(250);
 
-impl RenderOnce for MemberList {
-    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+/// What a member list is built for.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Shown {
+    guild: Id<GuildMarker>,
+    channel: Option<Id<ChannelMarker>>,
+    members_intent: bool,
+    presences: bool,
+}
+
+/// Who can see the open channel, grouped by hoisted role like Discord.
+pub struct MemberList {
+    session: Entity<SessionModel>,
+    /// What `rows` were built for.
+    shown: Option<Shown>,
+    rows: Rc<[MemberRow]>,
+    refresh: Option<Task<()>>,
+    scroll: UniformListScrollHandle,
+    hovered: bool,
+    _subscriptions: [Subscription; 2],
+}
+
+impl MemberList {
+    pub fn new(session: Entity<SessionModel>, cx: &mut Context<Self>) -> Self {
+        let subscriptions = [
+            cx.observe(&session, |this, _, cx| this.follow_selection(cx)),
+            cx.subscribe(&session, |this, _, MembersChanged(guild), cx| {
+                if this.shown.is_some_and(|shown| shown.guild == *guild) {
+                    this.schedule_refresh(cx);
+                }
+            }),
+        ];
+        let mut this = Self {
+            session,
+            shown: None,
+            rows: Rc::from([]),
+            refresh: None,
+            scroll: UniformListScrollHandle::new(),
+            hovered: false,
+            _subscriptions: subscriptions,
+        };
+        this.follow_selection(cx);
+        this
+    }
+
+    fn wanted(&self, cx: &App) -> Option<Shown> {
+        let model = self.session.read(cx);
+        Some(Shown {
+            guild: model.selected_guild?,
+            channel: model.selected_channel(),
+            members_intent: model.intents.members,
+            presences: model.intents.presences,
+        })
+    }
+
+    /// Rebuilds the list right away when the server, channel or intents change.
+    fn follow_selection(&mut self, cx: &mut Context<Self>) {
+        let wanted = self.wanted(cx);
+        if wanted != self.shown {
+            if wanted.map(|shown| shown.guild) != self.shown.map(|shown| shown.guild) {
+                self.scroll.scroll_to_item(0, ScrollStrategy::Top);
+            }
+            self.refresh(cx);
+        }
+    }
+
+    fn schedule_refresh(&mut self, cx: &mut Context<Self>) {
+        if self.refresh.is_some() {
+            return;
+        }
+        self.refresh = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(REFRESH_DELAY).await;
+            this.update(cx, |this, cx| this.refresh(cx)).ok();
+        }));
+    }
+
+    fn refresh(&mut self, cx: &mut Context<Self>) {
+        self.refresh = None;
+        self.shown = self.wanted(cx);
+        let model = self.session.read(cx);
+        self.rows = match (self.shown, model.cache()) {
+            (Some(shown), Some(cache)) => {
+                members::member_list(cache, shown.guild, shown.channel, shown.presences).into()
+            }
+            _ => Rc::from([]),
+        };
+        cx.notify();
+    }
+}
+
+impl Render for MemberList {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let c = cx.colors();
         // It sits in the window's bottom-right corner, which may be rounded.
         let radii = window_corner_radii(window, cx);
+        let members_intent = self.shown.is_none_or(|shown| shown.members_intent);
+        let rows = self.rows.clone();
+        let mode = if self.hovered { ScrollbarMode::Always } else { ScrollbarMode::Scrolling };
+
+        let list = uniform_list("members", rows.len(), move |range, _, cx| {
+            range.map(|index| member_list_row(&rows[index], index, cx)).collect()
+        })
+        .size_full()
+        .pb_2()
+        .track_scroll(&self.scroll);
 
         div()
             .w(px(240.))
@@ -20,12 +133,167 @@ impl RenderOnce for MemberList {
             .flex_none()
             .flex()
             .flex_col()
-            .pt_4()
-            .px_2()
             .bg(c.sidebar)
             .rounded_br(radii.bottom_right)
             .border_t_1()
             .border_color(c.border)
-            .child(section_label("Members", cx))
+            .when(!members_intent, |this| this.child(members_intent_notice(cx)))
+            .child(
+                div()
+                    .id("member-list")
+                    .relative()
+                    .flex_1()
+                    .min_h_0()
+                    .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                        if this.hovered != *hovered {
+                            this.hovered = *hovered;
+                            cx.notify();
+                        }
+                    }))
+                    .child(div().size_full().px_2().child(list))
+                    .child(
+                        div().absolute().inset_0().child(
+                            Scrollbar::vertical(&self.scroll)
+                                .id("member-list-bar")
+                                .mode(mode)
+                                .viewport_from_layout(),
+                        ),
+                    ),
+            )
     }
+}
+
+fn member_list_row(row: &MemberRow, index: usize, cx: &App) -> AnyElement {
+    match row {
+        MemberRow::Section { name, count } => section_row(name, *count, cx).into_any_element(),
+        MemberRow::Member(member) => member_row(member, index, cx).into_any_element(),
+    }
+}
+
+/// "Moderators — 3", sitting at the bottom of its row like Discord's.
+fn section_row(name: &str, count: usize, cx: &App) -> impl IntoElement {
+    div()
+        .h(ROW_HEIGHT)
+        .flex()
+        .items_end()
+        .px_2()
+        .pb(px(6.))
+        .text_size(px(12.))
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(cx.colors().text_muted)
+        .child(div().truncate().child(format!("{name} — {count}")))
+}
+
+fn member_row(member: &MemberEntry, index: usize, cx: &App) -> impl IntoElement {
+    let c = cx.colors();
+    let offline = member.presence == Some(Presence::Offline);
+    let name_color = member.color.map_or(c.text_muted, |color| rgb(color).into());
+
+    div()
+        .id(("member", index))
+        .h(ROW_HEIGHT)
+        .py(px(1.))
+        .child(
+            div()
+                .id(("member-inner", member.id.get()))
+                .size_full()
+                .flex()
+                .items_center()
+                .gap_3()
+                .px_2()
+                .rounded(px(6.))
+                .cursor_pointer()
+                .when(offline, |this| this.opacity(0.35))
+                .hover(|style| style.bg(c.hover).opacity(1.))
+                .child(avatar_with_status(member, cx))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .items_center()
+                        .gap_1()
+                        .child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_size(px(15.))
+                                .text_color(name_color)
+                                .child(member.name.clone()),
+                        )
+                        .when(member.bot, |this| this.child(app_tag())),
+                ),
+        )
+}
+
+/// Their picture with a status dot cut into its bottom-right corner.
+fn avatar_with_status(member: &MemberEntry, cx: &App) -> impl IntoElement {
+    let c = cx.colors();
+    let status = member.presence.and_then(|presence| match presence {
+        Presence::Online => Some(rgb(0x43a25a)),
+        Presence::Idle => Some(rgb(0xf0b232)),
+        Presence::DoNotDisturb => Some(rgb(0xf23f43)),
+        // Discord shows no dot on offline members, only fades them.
+        Presence::Offline => None,
+    });
+    div()
+        .relative()
+        .flex_none()
+        .size(px(32.))
+        .child(Avatar::new(member.avatar_url.clone(), member.name.clone(), member.id.get()).size(px(32.)))
+        .when_some(status, |this, color| {
+            this.child(
+                div()
+                    .absolute()
+                    .right(px(-3.))
+                    .bottom(px(-3.))
+                    .size(px(16.))
+                    .rounded_full()
+                    .bg(c.sidebar)
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(div().size(px(10.)).rounded_full().bg(color)),
+            )
+        })
+}
+
+/// The small "APP" badge Discord puts after bots' names.
+fn app_tag() -> impl IntoElement {
+    div()
+        .flex_none()
+        .px(px(4.))
+        .h(px(15.))
+        .flex()
+        .items_center()
+        .rounded(px(4.))
+        .bg(rgb(0x5865f2))
+        .text_color(white())
+        .text_size(px(10.))
+        .font_weight(FontWeight::SEMIBOLD)
+        .child("APP")
+}
+
+/// Explains why only some members are listed without Server Members.
+fn members_intent_notice(cx: &App) -> impl IntoElement {
+    let c = cx.colors();
+    div()
+        .flex_none()
+        .mx_2()
+        .mt_3()
+        .px_3()
+        .py_2()
+        .rounded(px(8.))
+        .bg(c.card)
+        .border_1()
+        .border_color(c.border)
+        .text_size(px(12.))
+        .text_color(c.text_muted)
+        .child(
+            RichText::new("members-intent-notice")
+                .text("The Server Members intent is off, so this only lists members the bot has seen. Turn it on in the ")
+                .link("Developer Portal", DEVELOPER_PORTAL)
+                .text(" and log in again to see everyone."),
+        )
 }

@@ -32,6 +32,9 @@ pub enum Status {
     Ready(BotUser),
 }
 
+/// Someone joined, left, changed or went on- or offline in a server.
+pub struct MembersChanged(pub Id<GuildMarker>);
+
 pub struct SessionModel {
     pub status: Status,
     session: Option<Session>,
@@ -47,6 +50,8 @@ pub struct SessionModel {
     /// The privileged intents the bot has; it works without them, with less.
     pub intents: PrivilegedIntents,
 }
+
+impl EventEmitter<MembersChanged> for SessionModel {}
 
 impl SessionModel {
     /// Connects with `source` if given, else with the saved account if there
@@ -250,6 +255,13 @@ impl SessionModel {
     }
 
     fn handle_gateway(&mut self, event: Event, cx: &mut Context<Self>) {
+        if let Some(guild) = members_changed(&event, self.intents) {
+            cx.emit(MembersChanged(guild));
+        }
+        let me = match &self.status {
+            Status::Ready(user) => Some(Id::new(user.id)),
+            _ => None,
+        };
         match &event {
             Event::Ready(ready) => {
                 self.guild_order = ready.guilds.iter().map(|guild| guild.id).collect();
@@ -278,6 +290,12 @@ impl SessionModel {
                 self.messages.update(cx, |messages, cx| messages.handle(&event, cx));
                 return;
             }
+            // Only the member list shows these, and it listens for
+            // MembersChanged. The bot's own roles decide what it can see.
+            Event::MemberAdd(member) if Some(member.user.id) != me => return,
+            Event::MemberUpdate(member) if Some(member.user.id) != me => return,
+            Event::MemberRemove(member) if Some(member.user.id) != me => return,
+            Event::MemberChunk(_) | Event::PresenceUpdate(_) => return,
             Event::GatewayHeartbeat | Event::GatewayHeartbeatAck | Event::GatewayHello(_) => return,
             _ => {}
         }
@@ -288,6 +306,24 @@ impl SessionModel {
         self.stop(cx);
         self.status = Status::LoggedOut { error: Some(error.to_string().into()) };
         cx.notify();
+    }
+}
+
+/// The server whose member list `event` changes, if any.
+fn members_changed(event: &Event, intents: PrivilegedIntents) -> Option<Id<GuildMarker>> {
+    match event {
+        Event::GuildCreate(guild) => Some(guild.id()),
+        Event::MemberAdd(member) => Some(member.guild_id),
+        Event::MemberUpdate(member) => Some(member.guild_id),
+        Event::MemberRemove(member) => Some(member.guild_id),
+        Event::MemberChunk(chunk) => Some(chunk.guild_id),
+        Event::PresenceUpdate(presence) => Some(presence.guild_id),
+        Event::RoleCreate(role) => Some(role.guild_id),
+        Event::RoleUpdate(role) => Some(role.guild_id),
+        Event::RoleDelete(role) => Some(role.guild_id),
+        // Without Server Members, the list is everyone who has talked.
+        Event::MessageCreate(message) if !intents.members && message.member.is_some() => message.guild_id,
+        _ => None,
     }
 }
 
