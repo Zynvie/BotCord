@@ -5,8 +5,8 @@
 use std::{collections::HashMap, sync::Arc};
 
 use botcord_core::{
-    messages::{self, Author, Body, ChatMessage},
-    session::{self, Api, ApiError},
+    messages::{self, Author, Body, ChatMessage, ReplyPreview},
+    session::{self, Api, ApiError, ReplyTo},
 };
 use gpui_kit::*;
 use twilight_model::{
@@ -35,6 +35,7 @@ pub struct Pending {
     /// time it was sent, so it sorts after everything already there.
     pub message: ChatMessage,
     pub content: String,
+    pub reply: Option<ReplyTo>,
     /// Why sending failed, if it did.
     pub error: Option<SharedString>,
 }
@@ -51,6 +52,8 @@ pub struct History {
     pub older_error: Option<SharedString>,
     /// Sent messages on their way, oldest first.
     pub pending: Vec<Pending>,
+    /// Why the last edit or delete didn't go through, until dismissed.
+    pub action_error: Option<SharedString>,
 }
 
 impl History {
@@ -62,6 +65,7 @@ impl History {
             loading_older: false,
             older_error: None,
             pending: Vec::new(),
+            action_error: None,
         }
     }
 
@@ -144,7 +148,14 @@ impl MessageStore {
     }
 
     /// Sends a message, showing it right away while Discord confirms it.
-    pub fn send(&mut self, channel: Id<ChannelMarker>, content: String, author: Author, cx: &mut Context<Self>) {
+    pub fn send(
+        &mut self,
+        channel: Id<ChannelMarker>,
+        content: String,
+        author: Author,
+        reply: Option<(ReplyTo, ReplyPreview)>,
+        cx: &mut Context<Self>,
+    ) {
         let Some(history) = self.channels.get_mut(&channel) else { return };
         let now = messages::now_micros();
         // A snowflake for now, as Discord makes them, so it sorts like one.
@@ -157,13 +168,15 @@ impl MessageStore {
             body: Body::Text(content.clone()),
             timestamp: now,
             edited: false,
-            is_reply: false,
+            is_reply: reply.is_some(),
+            reply: reply.as_ref().map(|(_, preview)| Box::new(preview.clone())),
             attachments: Vec::new(),
             embeds: 0,
             stickers: Vec::new(),
             mentions: Vec::new(),
         };
-        history.pending.push(Pending { message, content, error: None });
+        let reply = reply.map(|(reply, _)| reply);
+        history.pending.push(Pending { message, content, reply, error: None });
         cx.emit(HistoryChanged(channel));
         self.post(channel, nonce, cx);
     }
@@ -194,12 +207,13 @@ impl MessageStore {
             .channels
             .get(&channel)
             .and_then(|history| history.pending.iter().find(|p| p.message.id.get() == nonce))
-            .map(|pending| pending.content.clone())
+            .map(|pending| (pending.content.clone(), pending.reply))
         else {
             return;
         };
+        let (content, reply) = content;
         let generation = self.generation;
-        let request = session::runtime().spawn(api.create_message(channel, content, nonce));
+        let request = session::runtime().spawn(api.create_message(channel, content, nonce, reply));
         cx.spawn(async move |this, cx| {
             let result = match request.await {
                 Ok(result) => result,
@@ -226,6 +240,97 @@ impl MessageStore {
                         }
                     }
                 }
+                cx.emit(HistoryChanged(channel));
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Changes what one of the bot's messages says, showing it at once and
+    /// putting it back if Discord refuses.
+    pub fn edit(&mut self, channel: Id<ChannelMarker>, id: Id<MessageMarker>, content: String, cx: &mut Context<Self>) {
+        let Some(api) = self.api.clone() else { return };
+        let Some(history) = self.channels.get_mut(&channel) else { return };
+        let Ok(index) = history.messages.binary_search_by_key(&id, |m| m.id) else { return };
+        let before = history.messages[index].clone();
+        if before.body == Body::Text(content.clone()) {
+            return;
+        }
+        let message = &mut history.messages[index];
+        message.body = Body::Text(content.clone());
+        message.edited = true;
+        history.action_error = None;
+        cx.emit(HistoryChanged(channel));
+        let request = session::runtime().spawn(api.edit_message(channel, id, content));
+        self.after(channel, request, move |history, result| match result {
+            Ok(message) => {
+                if history.messages.binary_search_by_key(&id, |m| m.id).is_ok() {
+                    history.upsert(ChatMessage::from_message(&message));
+                }
+            }
+            Err(error) => {
+                tracing::warn!(%error, %channel, "could not edit a message");
+                if let Ok(index) = history.messages.binary_search_by_key(&id, |m| m.id) {
+                    history.messages[index] = before;
+                }
+                history.action_error = Some(format!("Couldn't edit the message: {error}").into());
+            }
+        }, cx);
+    }
+
+    /// Deletes a message, taking it away at once and putting it back if
+    /// Discord refuses.
+    pub fn delete(&mut self, channel: Id<ChannelMarker>, id: Id<MessageMarker>, cx: &mut Context<Self>) {
+        let Some(api) = self.api.clone() else { return };
+        let Some(history) = self.channels.get_mut(&channel) else { return };
+        let Ok(index) = history.messages.binary_search_by_key(&id, |m| m.id) else { return };
+        let removed = history.messages.remove(index);
+        history.action_error = None;
+        cx.emit(HistoryChanged(channel));
+        let request = session::runtime().spawn(api.delete_message(channel, id));
+        self.after(channel, request, move |history, result| {
+            if let Err(error) = result {
+                tracing::warn!(%error, %channel, "could not delete a message");
+                let text = match error {
+                    ApiError::Forbidden => "The bot doesn't have permission to delete that message.".into(),
+                    error => format!("Couldn't delete the message: {error}"),
+                };
+                history.upsert(removed);
+                history.action_error = Some(text.into());
+            }
+        }, cx);
+    }
+
+    pub fn dismiss_error(&mut self, channel: Id<ChannelMarker>, cx: &mut Context<Self>) {
+        if let Some(history) = self.channels.get_mut(&channel)
+            && history.action_error.take().is_some()
+        {
+            cx.emit(HistoryChanged(channel));
+        }
+    }
+
+    /// Runs `done` on the channel's history when a request answers, if the
+    /// session it was made in is still the current one.
+    fn after<T: Send + 'static>(
+        &self,
+        channel: Id<ChannelMarker>,
+        request: impl Future<Output = Result<Result<T, ApiError>, impl std::fmt::Display>> + 'static,
+        done: impl FnOnce(&mut History, Result<T, ApiError>) + 'static,
+        cx: &mut Context<Self>,
+    ) {
+        let generation = self.generation;
+        cx.spawn(async move |this, cx| {
+            let result = match request.await {
+                Ok(result) => result,
+                Err(error) => Err(ApiError::Network(error.to_string())),
+            };
+            this.update(cx, |this, cx| {
+                if this.generation != generation {
+                    return;
+                }
+                let Some(history) = this.channels.get_mut(&channel) else { return };
+                done(history, result);
                 cx.emit(HistoryChanged(channel));
             })
             .ok();
@@ -371,6 +476,7 @@ mod tests {
             timestamp: 0,
             edited: false,
             is_reply: false,
+            reply: None,
             attachments: Vec::new(),
             embeds: 0,
             stickers: Vec::new(),

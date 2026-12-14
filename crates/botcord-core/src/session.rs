@@ -20,7 +20,10 @@ use twilight_http::{
 
 use crate::devtools::{ApiSource, recorder};
 use twilight_model::{
-    channel::Message,
+    channel::{
+        Message,
+        message::{AllowedMentions, MentionType},
+    },
     guild::Member,
     gateway::{
         CloseCode,
@@ -227,6 +230,25 @@ pub enum ApiError {
     Network(String),
 }
 
+/// What a message answers, and whether its author gets pinged.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReplyTo {
+    pub message: Id<MessageMarker>,
+    pub ping: bool,
+}
+
+impl ReplyTo {
+    /// Everything can be mentioned as usual; only the ping of the person
+    /// replied to is up to the toggle.
+    pub fn allowed_mentions(self) -> AllowedMentions {
+        AllowedMentions {
+            parse: vec![MentionType::Everyone, MentionType::Roles, MentionType::Users],
+            replied_user: self.ping,
+            ..Default::default()
+        }
+    }
+}
+
 pub type ApiFuture<T> = Pin<Box<dyn Future<Output = Result<T, ApiError>> + Send>>;
 
 /// Discord's REST API, as far as BotCord uses it. Run the futures on
@@ -242,7 +264,19 @@ pub trait Api: Send + Sync + 'static {
     ) -> ApiFuture<Vec<Message>>;
 
     /// Posts a message, tagged with `nonce` so it can be told apart.
-    fn create_message(&self, channel: Id<ChannelMarker>, content: String, nonce: u64) -> ApiFuture<Message>;
+    fn create_message(
+        &self,
+        channel: Id<ChannelMarker>,
+        content: String,
+        nonce: u64,
+        reply: Option<ReplyTo>,
+    ) -> ApiFuture<Message>;
+
+    /// Changes what one of the bot's messages says.
+    fn edit_message(&self, channel: Id<ChannelMarker>, message: Id<MessageMarker>, content: String) -> ApiFuture<Message>;
+
+    /// Deletes a message: the bot's own, or anyone's with Manage Messages.
+    fn delete_message(&self, channel: Id<ChannelMarker>, message: Id<MessageMarker>) -> ApiFuture<()>;
 
     /// Someone's account, with what the gateway leaves out: their banner
     /// and colour.
@@ -352,16 +386,39 @@ impl Api for HttpApi {
         })
     }
 
-    fn create_message(&self, channel: Id<ChannelMarker>, content: String, nonce: u64) -> ApiFuture<Message> {
+    fn create_message(
+        &self,
+        channel: Id<ChannelMarker>,
+        content: String,
+        nonce: u64,
+        reply: Option<ReplyTo>,
+    ) -> ApiFuture<Message> {
         let client = self.0.clone();
         Box::pin(async move {
-            let response = client
-                .create_message(channel)
-                .content(&content)
-                .nonce(nonce)
-                .await
-                .map_err(api_error)?;
+            let mentions = reply.map(ReplyTo::allowed_mentions);
+            let mut request = client.create_message(channel).content(&content).nonce(nonce);
+            if let Some(reply) = reply {
+                // A reply to a message deleted meanwhile is sent as a plain one.
+                request = request.reply(reply.message).fail_if_not_exists(false).allowed_mentions(mentions.as_ref());
+            }
+            let response = request.await.map_err(api_error)?;
             response.model().await.map_err(|error| ApiError::Network(error_chain(&error)))
+        })
+    }
+
+    fn edit_message(&self, channel: Id<ChannelMarker>, message: Id<MessageMarker>, content: String) -> ApiFuture<Message> {
+        let client = self.0.clone();
+        Box::pin(async move {
+            let response = client.update_message(channel, message).content(Some(&content)).await.map_err(api_error)?;
+            response.model().await.map_err(model_error)
+        })
+    }
+
+    fn delete_message(&self, channel: Id<ChannelMarker>, message: Id<MessageMarker>) -> ApiFuture<()> {
+        let client = self.0.clone();
+        Box::pin(async move {
+            client.delete_message(channel, message).await.map_err(api_error)?;
+            Ok(())
         })
     }
 
@@ -484,10 +541,31 @@ impl Api for RecordingApi {
         record(ApiSource::App, "GET", path, None, self.0.channel_messages(channel, before, limit), json_answer)
     }
 
-    fn create_message(&self, channel: Id<ChannelMarker>, content: String, nonce: u64) -> ApiFuture<Message> {
-        let body = serde_json::json!({ "content": content, "nonce": nonce.to_string() }).to_string();
-        let call = self.0.create_message(channel, content, nonce);
-        record(ApiSource::App, "POST", format!("channels/{channel}/messages"), Some(&body), call, json_answer)
+    fn create_message(
+        &self,
+        channel: Id<ChannelMarker>,
+        content: String,
+        nonce: u64,
+        reply: Option<ReplyTo>,
+    ) -> ApiFuture<Message> {
+        let mut body = serde_json::json!({ "content": content, "nonce": nonce.to_string() });
+        if let Some(reply) = reply {
+            body["message_reference"] = serde_json::json!({ "message_id": reply.message.to_string(), "fail_if_not_exists": false });
+            body["allowed_mentions"] = serde_json::to_value(reply.allowed_mentions()).unwrap_or_default();
+        }
+        let call = self.0.create_message(channel, content, nonce, reply);
+        record(ApiSource::App, "POST", format!("channels/{channel}/messages"), Some(&body.to_string()), call, json_answer)
+    }
+
+    fn edit_message(&self, channel: Id<ChannelMarker>, message: Id<MessageMarker>, content: String) -> ApiFuture<Message> {
+        let body = serde_json::json!({ "content": content }).to_string();
+        let call = self.0.edit_message(channel, message, content);
+        record(ApiSource::App, "PATCH", format!("channels/{channel}/messages/{message}"), Some(&body), call, json_answer)
+    }
+
+    fn delete_message(&self, channel: Id<ChannelMarker>, message: Id<MessageMarker>) -> ApiFuture<()> {
+        let call = self.0.delete_message(channel, message);
+        record(ApiSource::App, "DELETE", format!("channels/{channel}/messages/{message}"), None, call, |()| (Some(204), None))
     }
 
     fn user(&self, user: Id<UserMarker>) -> ApiFuture<User> {
@@ -782,6 +860,15 @@ mod tests {
         assert_eq!(api_path("/api/guilds/2"), "guilds/2");
         assert_eq!(RawMethod::parse("patch"), Some(RawMethod::Patch));
         assert_eq!(RawMethod::parse("FETCH"), None);
+    }
+
+    #[test]
+    fn replies_ping_only_when_asked() {
+        let quiet = ReplyTo { message: Id::new(1), ping: false }.allowed_mentions();
+        assert!(!quiet.replied_user);
+        // Everything else in the message can still mention people.
+        assert_eq!(quiet.parse.len(), 3);
+        assert!(ReplyTo { message: Id::new(1), ping: true }.allowed_mentions().replied_user);
     }
 
     #[test]

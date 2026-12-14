@@ -52,6 +52,8 @@ pub struct ChatMessage {
     pub edited: bool,
     /// Replies always start a new group, like in Discord.
     pub is_reply: bool,
+    /// What a reply answers, for the line above it.
+    pub reply: Option<Box<ReplyPreview>>,
     pub attachments: Vec<AttachmentLink>,
     pub embeds: usize,
     pub stickers: Vec<String>,
@@ -60,18 +62,70 @@ pub struct ChatMessage {
     pub mentions: Vec<(Id<UserMarker>, String)>,
 }
 
+/// The message a reply answers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReplyPreview {
+    Message {
+        id: Id<MessageMarker>,
+        author: Author,
+        /// Its text on one line.
+        text: String,
+        has_attachments: bool,
+        /// Names of the people it mentions, for writing them out.
+        mentions: Vec<(Id<UserMarker>, String)>,
+    },
+    /// Discord no longer has it.
+    Deleted,
+}
+
+impl ReplyPreview {
+    fn from_reply(message: &Message) -> Option<Box<Self>> {
+        if message.kind != MessageType::Reply {
+            return None;
+        }
+        let preview = match &message.referenced_message {
+            Some(original) => Self::Message {
+                id: original.id,
+                author: author(original),
+                text: original.content.split_whitespace().collect::<Vec<_>>().join(" "),
+                has_attachments: !original.attachments.is_empty(),
+                mentions: mention_names(original),
+            },
+            None => Self::Deleted,
+        };
+        Some(Box::new(preview))
+    }
+}
+
+/// The people a message mentions, by the names Discord sent with it.
+fn mention_names(message: &Message) -> Vec<(Id<UserMarker>, String)> {
+    message
+        .mentions
+        .iter()
+        .map(|mention| {
+            let name = mention.member.as_ref().and_then(|member| member.nick.clone()).unwrap_or_else(|| mention.name.clone());
+            (mention.id, name)
+        })
+        .collect()
+}
+
+/// Who wrote a message, by the name they have where it was sent.
+fn author(message: &Message) -> Author {
+    let user = &message.author;
+    let member = message.member.as_ref();
+    let name = member
+        .and_then(|member| member.nick.clone())
+        .or_else(|| user.global_name.clone())
+        .unwrap_or_else(|| user.name.clone());
+    let avatar_url = match (member.and_then(|member| member.avatar), message.guild_id) {
+        (Some(hash), Some(guild)) => member_avatar_url(guild, user.id, hash, 80),
+        _ => avatar_url(user.id, user.avatar, 80),
+    };
+    Author { id: user.id, name, avatar_url, bot: user.bot }
+}
+
 impl ChatMessage {
     pub fn from_message(message: &Message) -> Self {
-        let user = &message.author;
-        let member = message.member.as_ref();
-        let name = member
-            .and_then(|member| member.nick.clone())
-            .or_else(|| user.global_name.clone())
-            .unwrap_or_else(|| user.name.clone());
-        let avatar_url = match (member.and_then(|member| member.avatar), message.guild_id) {
-            (Some(hash), Some(guild)) => member_avatar_url(guild, user.id, hash, 80),
-            _ => avatar_url(user.id, user.avatar, 80),
-        };
         let body = match system_text(message.kind) {
             Some(text) => Body::System(text.to_owned()),
             None => Body::Text(message.content.clone()),
@@ -80,11 +134,12 @@ impl ChatMessage {
         Self {
             id: message.id,
             channel_id: message.channel_id,
-            author: Author { id: user.id, name, avatar_url, bot: user.bot },
+            author: author(message),
             body,
             timestamp: message.timestamp.as_micros(),
             edited: message.edited_timestamp.is_some(),
             is_reply: message.kind == MessageType::Reply,
+            reply: ReplyPreview::from_reply(message),
             attachments: message
                 .attachments
                 .iter()
@@ -92,14 +147,7 @@ impl ChatMessage {
                 .collect(),
             embeds: message.embeds.len(),
             stickers: message.sticker_items.iter().map(|sticker| sticker.name.clone()).collect(),
-            mentions: message
-                .mentions
-                .iter()
-                .map(|mention| {
-                    let name = mention.member.as_ref().and_then(|member| member.nick.clone()).unwrap_or_else(|| mention.name.clone());
-                    (mention.id, name)
-                })
-                .collect(),
+            mentions: mention_names(message),
         }
     }
 
@@ -449,6 +497,7 @@ mod tests {
             timestamp,
             edited: false,
             is_reply: false,
+            reply: None,
             attachments: Vec::new(),
             embeds: 0,
             stickers: Vec::new(),

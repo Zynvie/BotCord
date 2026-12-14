@@ -1,15 +1,15 @@
 //! The message area in the middle: channel header, messages and composer.
 
-use std::{collections::HashMap, rc::Rc};
+use std::{collections::HashMap, rc::Rc, time::Duration};
 
 use botcord_core::{
     guilds::{self, SidebarChannel},
-    messages::{self, Author, Body, ChatMessage, Segment},
-    session::Cache,
+    messages::{self, Author, Body, ChatMessage, ReplyPreview, Segment},
+    session::{Cache, ReplyTo},
 };
 use gpui_kit::assets::IconName;
 use gpui_kit::component::Icon;
-use gpui_kit::component::input::{InputEvent, Textarea, TextareaState};
+use gpui_kit::component::input::{InputEvent, MoveUp, Textarea, TextareaState};
 use gpui_kit::component::message_scroller::{MessageScroller, MessageScrollerState};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -26,8 +26,10 @@ use super::{
     DEVELOPER_PORTAL,
     avatar::Avatar,
     channel_sidebar::channel_icon,
+    delete_modal::DeleteModal,
     profile::{ProfilePopout, Side},
     rich_text::RichText,
+    tooltip::{Tooltip, TooltipExt as _},
 };
 use crate::{
     messages::{History, HistoryChanged, LoadStatus, MessageStore},
@@ -44,6 +46,33 @@ const COMPOSER_HEIGHT: Pixels = px(56.);
 const COMPOSER_TEXT_PADDING: Pixels = px(9.);
 /// How close to the top the list has to be before older messages load.
 const LOAD_OLDER_WITHIN_ROWS: usize = 5;
+/// The line above a reply that shows what it answers.
+const REPLY_HEIGHT: Pixels = px(22.);
+/// Where the middle of an author's picture is, from the row's left edge.
+const AVATAR_CENTER: Pixels = px(36.);
+
+/// What a message's buttons ask of the chat around the list.
+enum MessageAction {
+    Reply(Rc<ChatMessage>),
+    Delete(Rc<ChatMessage>),
+    /// Editing finished, so the message box can have the keyboard back.
+    EditEnded,
+}
+
+/// A message being answered from the message box.
+struct Replying {
+    message: Rc<ChatMessage>,
+    /// Whether its author gets pinged.
+    ping: bool,
+}
+
+/// A message being edited in place.
+struct Editing {
+    channel: Id<ChannelMarker>,
+    id: Id<MessageMarker>,
+    input: Entity<TextareaState>,
+    _subscription: Subscription,
+}
 
 /// One line of the message list.
 #[derive(Clone, PartialEq)]
@@ -95,6 +124,8 @@ pub struct ChatView {
     composer: Entity<TextareaState>,
     /// What was typed in channels other than the open one.
     drafts: HashMap<Id<ChannelMarker>, String>,
+    replying: Option<Replying>,
+    delete: Entity<DeleteModal>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -102,6 +133,7 @@ impl ChatView {
     pub fn new(
         session: Entity<SessionModel>,
         profile: Entity<ProfilePopout>,
+        delete: Entity<DeleteModal>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -118,6 +150,14 @@ impl ChatView {
                 InputEvent::Change => cx.notify(),
                 _ => {}
             }),
+            cx.subscribe_in(&messages, window, |this, _, action: &MessageAction, window, cx| match action {
+                MessageAction::Reply(message) => this.reply_to(message.clone(), window, cx),
+                MessageAction::Delete(message) => {
+                    let message = message.clone();
+                    this.delete.update(cx, |delete, cx| delete.show(message, window, cx));
+                }
+                MessageAction::EditEnded => this.composer.update(cx, |composer, cx| composer.focus(window, cx)),
+            }),
         ];
         let mut this = Self {
             session,
@@ -126,6 +166,8 @@ impl ChatView {
             messages,
             composer,
             drafts: HashMap::new(),
+            replying: None,
+            delete,
             _subscriptions: subscriptions,
         };
         this.follow_selection(window, cx);
@@ -139,6 +181,7 @@ impl ChatView {
             // Logged out: whatever comes next is a new session.
             self.drafts.clear();
             self.channel = None;
+            self.replying = None;
             self.composer.update(cx, |composer, cx| composer.set_value("", window, cx));
             self.messages.update(cx, |messages, cx| messages.reset(cx));
             return;
@@ -164,6 +207,7 @@ impl ChatView {
                 self.drafts.insert(previous, draft);
             }
         }
+        self.cancel_reply(cx);
         let draft = channel.and_then(|channel| self.drafts.get(&channel)).cloned().unwrap_or_default();
         let placeholder = match &open {
             Some(channel) => format!("Message #{}", channel.name),
@@ -213,9 +257,132 @@ impl ChatView {
         let Status::Ready(user) = &self.session.read(cx).status else { return };
         let author = Author { id: Id::new(user.id), name: user.name.clone(), avatar_url: user.avatar_url(80), bot: true };
         let content = content.to_owned();
-        self.store.update(cx, |store, cx| store.send(channel, content, author, cx));
+        let reply = self.replying.take().map(|replying| {
+            let original = &replying.message;
+            let preview = ReplyPreview::Message {
+                id: original.id,
+                author: original.author.clone(),
+                text: match &original.body {
+                    Body::Text(text) | Body::System(text) => text.split_whitespace().collect::<Vec<_>>().join(" "),
+                },
+                has_attachments: !original.attachments.is_empty(),
+                mentions: original.mentions.clone(),
+            };
+            (ReplyTo { message: original.id, ping: replying.ping }, preview)
+        });
+        self.messages.update(cx, |messages, cx| messages.set_replying(None, cx));
+        self.store.update(cx, |store, cx| store.send(channel, content, author, reply, cx));
         self.composer.update(cx, |composer, cx| composer.clean(window, cx));
         self.messages.update(cx, |messages, cx| messages.scroll_to_end(channel, cx));
+    }
+
+    /// Starts answering a message from the message box.
+    fn reply_to(&mut self, message: Rc<ChatMessage>, window: &mut Window, cx: &mut Context<Self>) {
+        if Some(message.channel_id) != self.channel || !self.can_send(cx) {
+            return;
+        }
+        // Discord pings the author unless it's yourself.
+        let ping = self.session.read(cx).viewer() != Some(message.author.id);
+        let id = message.id;
+        self.replying = Some(Replying { message, ping });
+        self.messages.update(cx, |messages, cx| messages.set_replying(Some(id), cx));
+        self.composer.update(cx, |composer, cx| composer.focus(window, cx));
+        cx.notify();
+    }
+
+    fn cancel_reply(&mut self, cx: &mut Context<Self>) {
+        if self.replying.take().is_some() {
+            self.messages.update(cx, |messages, cx| messages.set_replying(None, cx));
+            cx.notify();
+        }
+    }
+
+    /// Escape drops the reply.
+    fn composer_key(&mut self, event: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+        let keystroke = &event.keystroke;
+        if keystroke.key == "escape" && !keystroke.modifiers.modified() && self.replying.is_some() {
+            self.cancel_reply(cx);
+            cx.stop_propagation();
+        }
+    }
+
+    /// Up in an empty box edits the bot's last message, as in Discord. It's
+    /// caught on its way to the box, which would otherwise take it.
+    fn composer_up(&mut self, _: &MoveUp, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.composer.read(cx).value().is_empty() {
+            return;
+        }
+        let (Some(channel), Some(bot)) = (self.channel, self.session.read(cx).viewer()) else { return };
+        if self.messages.update(cx, |messages, cx| messages.edit_last(channel, bot, window, cx)) {
+            cx.stop_propagation();
+        }
+    }
+
+    fn render_reply_bar(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+        let replying = self.replying.as_ref()?;
+        let c = cx.colors();
+        let can_ping = self.session.read(cx).viewer() != Some(replying.message.author.id);
+        let ping = replying.ping;
+        let toggle = div()
+            .id("reply-ping")
+            .flex()
+            .items_center()
+            .gap(px(2.))
+            .cursor_pointer()
+            .font_weight(FontWeight::BOLD)
+            .text_color(if ping { c.accent } else { c.text_muted })
+            .child(Icon::new(IconName::AtSign).size(px(16.)))
+            .child(if ping { "ON" } else { "OFF" })
+            .on_click(cx.listener(|this, _, _, cx| {
+                if let Some(replying) = &mut this.replying {
+                    replying.ping = !replying.ping;
+                    cx.notify();
+                }
+            }));
+        let tip = if ping { "Click to disable pinging the original author." } else { "Click to enable pinging the original author." };
+        Some(
+            div()
+                .h(px(36.))
+                .pl_4()
+                .pr_3()
+                .flex()
+                .items_center()
+                .justify_between()
+                .rounded_t(px(10.))
+                .bg(c.sidebar)
+                .border_1()
+                .border_b_0()
+                .border_color(c.border)
+                .text_size(px(13.))
+                .text_color(c.text_muted)
+                .child(
+                    div()
+                        .flex()
+                        .gap_1()
+                        .min_w_0()
+                        .child("Replying to")
+                        .child(div().truncate().font_weight(FontWeight::SEMIBOLD).text_color(c.text).child(replying.message.author.name.clone())),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_3()
+                        .when(can_ping, |this| {
+                            this.child(toggle.with_tooltip("reply-ping-tip", Tooltip::text(tip)))
+                                .child(div().w(px(1.)).h(px(16.)).bg(c.border))
+                        })
+                        .child(
+                            div()
+                                .id("reply-cancel")
+                                .cursor_pointer()
+                                .text_color(c.text_muted)
+                                .hover(|this| this.text_color(c.text))
+                                .child(Icon::new(IconName::CircleX).size(px(18.)))
+                                .on_click(cx.listener(|this, _, _, cx| this.cancel_reply(cx))),
+                        ),
+                ),
+        )
     }
 
     fn render_composer(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -235,7 +402,13 @@ impl ChatView {
         });
 
         let field = if can_send {
-            div().flex_1().min_w_0().py(COMPOSER_TEXT_PADDING).child(Textarea::new(&self.composer).appearance(false))
+            div()
+                .flex_1()
+                .min_w_0()
+                .py(COMPOSER_TEXT_PADDING)
+                .capture_key_down(cx.listener(Self::composer_key))
+                .capture_action(cx.listener(Self::composer_up))
+                .child(Textarea::new(&self.composer).appearance(false))
         } else {
             let text = if self.channel.is_some() {
                 "You do not have permission to send messages in this channel."
@@ -252,15 +425,18 @@ impl ChatView {
                 .child(text)
         };
 
+        let reply_bar = if can_send { self.render_reply_bar(cx) } else { None };
+        let replying = reply_bar.is_some();
         // Bottom edge and height line up with the user panel on the left.
-        div().flex_none().px_4().pb(px(8.)).child(
+        div().flex_none().px_4().pb(px(8.)).children(reply_bar).child(
             div()
                 .relative()
                 .min_h(COMPOSER_HEIGHT)
                 .pr_3()
                 .flex()
                 .items_start()
-                .rounded(px(10.))
+                .rounded_b(px(10.))
+                .when(!replying, |this| this.rounded_t(px(10.)))
                 .bg(c.input)
                 .border_1()
                 .border_color(if remaining < 0 { c.danger } else { c.border })
@@ -294,8 +470,15 @@ struct MessagesView {
     content_intent: bool,
     lists: HashMap<Id<ChannelMarker>, ChannelList>,
     tz: TimeZone,
+    editing: Option<Editing>,
+    /// The message being answered, marked in the list.
+    replying: Option<Id<MessageMarker>>,
+    /// A message lit up for a moment after jumping to it.
+    flash: Option<Id<MessageMarker>>,
     _subscription: Subscription,
 }
+
+impl EventEmitter<MessageAction> for MessagesView {}
 
 impl MessagesView {
     fn new(
@@ -314,6 +497,9 @@ impl MessagesView {
             content_intent: true,
             lists: HashMap::new(),
             tz: TimeZone::system(),
+            editing: None,
+            replying: None,
+            flash: None,
             _subscription: subscription,
         }
     }
@@ -321,6 +507,8 @@ impl MessagesView {
     fn reset(&mut self, cx: &mut Context<Self>) {
         self.lists.clear();
         self.channel = None;
+        self.editing = None;
+        self.replying = None;
         cx.notify();
     }
 
@@ -347,6 +535,131 @@ impl MessagesView {
             self.guild = guild;
             cx.notify();
         }
+    }
+
+    fn set_replying(&mut self, id: Option<Id<MessageMarker>>, cx: &mut Context<Self>) {
+        if self.replying != id {
+            self.replying = id;
+            cx.notify();
+        }
+    }
+
+    /// Where a message is in a channel's list.
+    fn row_index(&self, channel: Id<ChannelMarker>, id: Id<MessageMarker>) -> Option<usize> {
+        self.lists.get(&channel)?.rows.iter().position(|row| row.key() == RowKey::Message(id))
+    }
+
+    /// Has a row laid out again after it changed without its message changing.
+    fn remeasure(&mut self, channel: Id<ChannelMarker>, id: Id<MessageMarker>, cx: &mut Context<Self>) {
+        if let Some(ix) = self.row_index(channel, id)
+            && let Some(list) = self.lists.get(&channel)
+        {
+            list.scroller.update(cx, |scroller, cx| {
+                scroller.remeasure_items(ix..ix + 1, cx);
+            });
+        }
+    }
+
+    fn start_edit(&mut self, message: &ChatMessage, window: &mut Window, cx: &mut Context<Self>) {
+        let Body::Text(text) = &message.body else { return };
+        let input = cx.new(|cx| TextareaState::new(window, cx).auto_grow(1, 12).submit_on_enter(true));
+        input.update(cx, |input, cx| {
+            input.set_value(text.clone(), window, cx);
+            input.focus(window, cx);
+        });
+        let subscription = cx.subscribe_in(&input, window, |this, _, event: &InputEvent, window, cx| match event {
+            InputEvent::PressEnter { shift: false, .. } => this.save_edit(window, cx),
+            // The box grows as lines are added.
+            InputEvent::Change => {
+                if let Some(editing) = &this.editing {
+                    let (channel, id) = (editing.channel, editing.id);
+                    this.remeasure(channel, id, cx);
+                }
+            }
+            _ => {}
+        });
+        let (channel, id) = (message.channel_id, message.id);
+        if let Some(previous) = self.editing.replace(Editing { channel, id, input, _subscription: subscription }) {
+            self.remeasure(previous.channel, previous.id, cx);
+        }
+        self.remeasure(channel, id, cx);
+        cx.notify();
+    }
+
+    /// Edits the bot's newest text message in a channel, if it has one there.
+    fn edit_last(&mut self, channel: Id<ChannelMarker>, bot: Id<UserMarker>, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(history) = self.store.read(cx).history(channel) else { return false };
+        let Some(message) = history
+            .messages
+            .iter()
+            .rev()
+            .find(|message| message.author.id == bot && matches!(message.body, Body::Text(_)))
+            .cloned()
+        else {
+            return false;
+        };
+        self.start_edit(&message, window, cx);
+        if let Some(ix) = self.row_index(channel, message.id)
+            && let Some(list) = self.lists.get(&channel)
+        {
+            list.scroller.update(cx, |scroller, cx| {
+                scroller.scroll_to_item(ix, cx);
+            });
+        }
+        true
+    }
+
+    fn end_edit(&mut self, cx: &mut Context<Self>) {
+        if let Some(editing) = self.editing.take() {
+            self.remeasure(editing.channel, editing.id, cx);
+            cx.emit(MessageAction::EditEnded);
+            cx.notify();
+        }
+    }
+
+    fn save_edit(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        let Some(editing) = &self.editing else { return };
+        let content = editing.input.read(cx).value().trim().to_owned();
+        let (channel, id) = (editing.channel, editing.id);
+        if content.chars().count() > messages::MAX_LENGTH {
+            return;
+        }
+        if content.is_empty() {
+            // Emptying a message asks to delete it, as in Discord.
+            let message = self.store.read(cx).history(channel).and_then(|history| {
+                history.messages.iter().find(|message| message.id == id).cloned()
+            });
+            self.end_edit(cx);
+            if let Some(message) = message {
+                cx.emit(MessageAction::Delete(Rc::new(message)));
+            }
+            return;
+        }
+        self.store.update(cx, |store, cx| store.edit(channel, id, content, cx));
+        self.end_edit(cx);
+    }
+
+    /// Scrolls to a message and lights it up for a moment.
+    fn jump_to(&mut self, channel: Id<ChannelMarker>, id: Id<MessageMarker>, cx: &mut Context<Self>) {
+        let Some(ix) = self.row_index(channel, id) else { return };
+        if let Some(list) = self.lists.get(&channel) {
+            list.scroller.update(cx, |scroller, cx| {
+                scroller.scroll_to_item(ix, cx);
+            });
+        }
+        self.flash = Some(id);
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(Duration::from_millis(1500)).await;
+            this.update(cx, |this, cx| {
+                if this.flash == Some(id) {
+                    this.flash = None;
+                    cx.notify();
+                }
+            })
+            .ok();
+        })
+        .detach();
     }
 
     fn scroll_to_end(&mut self, channel: Id<ChannelMarker>, cx: &mut Context<Self>) {
@@ -454,6 +767,15 @@ impl MessagesView {
         let rows = list.rows.clone();
         let store = self.store.clone();
         let channel_id = channel.id;
+        let model = self.session.read(cx);
+        let bot = model.viewer();
+        let (can_send, can_manage) = match (model.cache(), bot) {
+            (Some(cache), Some(bot)) => {
+                (guilds::can_send(cache, channel_id, bot), guilds::can_manage_messages(cache, channel_id, bot))
+            }
+            _ => (false, false),
+        };
+        let action_error = history.action_error.clone();
         let channel_name: SharedString = channel.name.clone().into();
         let context = RowContext {
             store: self.store.clone(),
@@ -463,6 +785,13 @@ impl MessagesView {
             profile: self.guild.map(|guild| (self.profile.clone(), guild)),
             session: self.session.clone(),
             guild: self.guild,
+            view: cx.weak_entity(),
+            bot,
+            can_send,
+            can_manage,
+            editing: self.editing.as_ref().map(|editing| (editing.id, editing.input.clone())),
+            replying: self.replying,
+            flash: self.flash,
         };
         let c = cx.colors();
 
@@ -503,6 +832,17 @@ impl MessagesView {
             })
             .when_some(top_notice, |this, notice| {
                 this.child(div().absolute().top_2().left_0().right_0().flex().justify_center().child(notice))
+            })
+            .when_some(action_error, |this, error| {
+                let close = div()
+                    .id("dismiss-action-error")
+                    .cursor_pointer()
+                    .child(Icon::new(IconName::X).size(px(14.)))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.store.update(cx, |store, cx| store.dismiss_error(channel_id, cx));
+                    }));
+                let notice = notice(error, cx).text_color(c.danger).child(close);
+                this.child(div().absolute().bottom_2().left_0().right_0().flex().justify_center().child(notice))
             })
             .into_any_element()
     }
@@ -679,10 +1019,19 @@ struct RowContext {
     /// For names in mentions, and opening mentioned channels.
     session: Entity<SessionModel>,
     guild: Option<Id<GuildMarker>>,
+    view: WeakEntity<MessagesView>,
+    /// The bot's own user.
+    bot: Option<Id<UserMarker>>,
+    can_send: bool,
+    /// Whether the bot may delete other people's messages here.
+    can_manage: bool,
+    editing: Option<(Id<MessageMarker>, Entity<TextareaState>)>,
+    replying: Option<Id<MessageMarker>>,
+    flash: Option<Id<MessageMarker>>,
 }
 
 fn message_row(
-    message: &ChatMessage,
+    message: &Rc<ChatMessage>,
     group_start: bool,
     state: &SendState,
     context: &RowContext,
@@ -692,6 +1041,10 @@ fn message_row(
     let (now, content_intent) = (*now, *content_intent);
     let c = cx.colors();
     let id = message.id.get();
+    let editing = context.editing.as_ref().filter(|(editing, _)| *editing == message.id).map(|(_, input)| input.clone());
+    // The message being answered, or one just jumped to, is lit up with a
+    // bar on its left like in Discord.
+    let marked = context.replying == Some(message.id) || context.flash == Some(message.id);
     let row = div()
         .id(("message", id))
         .group("message")
@@ -699,7 +1052,10 @@ fn message_row(
         .pl(GUTTER)
         .pr_12()
         .py(px(2.))
-        .hover(|this| this.bg(c.message_hover));
+        .map(|this| if marked || editing.is_some() { this.bg(c.accent.opacity(0.08)) } else { this.hover(|this| this.bg(c.message_hover)) })
+        .when(marked, |this| this.child(div().absolute().left_0().top_0().bottom_0().w(px(2.)).bg(c.accent)));
+    // Added last so it's drawn over the message.
+    let tools = if *state == SendState::Sent && editing.is_none() { toolbar(message, context, cx) } else { None };
 
     if let Body::System(text) = &message.body {
         return div().pt_2().child(
@@ -717,7 +1073,8 @@ fn message_row(
                 )
                 .child(div().font_weight(FontWeight::MEDIUM).child(message.author.name.clone()))
                 .child(div().text_color(c.text_muted).child(text.clone()))
-                .child(timestamp(messages::format_timestamp(message.timestamp, now, tz), cx)),
+                .child(timestamp(messages::format_timestamp(message.timestamp, now, tz), cx))
+                .children(tools),
         );
     }
 
@@ -730,8 +1087,9 @@ fn message_row(
         .flex_col()
         .gap_1()
         .min_w_0()
-        .when(!nothing_to_show, |this| this.children(message_text(message, context, cx)))
-        .when(nothing_to_show, |this| {
+        .when_some(editing.clone(), |this, input| this.child(edit_box(input, context.view.clone(), cx)))
+        .when(!nothing_to_show && editing.is_none(), |this| this.children(message_text(message, context, cx)))
+        .when(nothing_to_show && editing.is_none(), |this| {
             let text = if content_intent {
                 "No text to show"
             } else {
@@ -793,7 +1151,8 @@ fn message_row(
                     .group_hover("message", |this| this.opacity(1.))
                     .child(messages::format_time(message.timestamp, tz)),
             )
-            .child(content),
+            .child(content)
+            .children(tools),
         );
     }
 
@@ -807,10 +1166,13 @@ fn message_row(
             popout.update(cx, |popout, cx| popout.open(guild, user, at, Side::Right, window, cx));
         })
     };
+    let reply = message.reply.as_deref().map(|reply| reply_line(reply, message, context, cx));
+    let avatar_top = if reply.is_some() { px(4.) + REPLY_HEIGHT } else { px(4.) };
     div().pt_4().child(
-        row.child(open_profile(div().id(("author-avatar", id)).absolute().left_4().top(px(4.))).child(
+        row.child(open_profile(div().id(("author-avatar", id)).absolute().left_4().top(avatar_top)).child(
             Avatar::new(author.avatar_url.clone(), author.name.clone(), author.id.get()),
         ))
+        .children(reply)
         .child(
             div()
                 .flex()
@@ -820,8 +1182,219 @@ fn message_row(
                 .when(author.bot, |this| this.child(app_badge(cx)))
                 .child(timestamp(messages::format_timestamp(message.timestamp, now, tz), cx)),
         )
-        .child(content),
+        .child(content)
+        .children(tools),
     )
+}
+
+type ClickHandler = Box<dyn Fn(&ClickEvent, &mut Window, &mut App)>;
+
+/// The buttons that show at a message's top right while it's hovered.
+fn toolbar(message: &Rc<ChatMessage>, context: &RowContext, cx: &App) -> Option<impl IntoElement + use<>> {
+    let c = cx.colors();
+    let own = context.bot == Some(message.author.id);
+    let is_text = matches!(message.body, Body::Text(_));
+    let can_reply = is_text && context.can_send;
+    let can_edit = own && is_text;
+    let can_delete = own || context.can_manage;
+    if !(can_reply || can_edit || can_delete) {
+        return None;
+    }
+    let id = message.id.get();
+    let button = |name: &'static str, icon: IconName, tip: &'static str, danger: bool, on_click: ClickHandler| {
+        div()
+            .id((name, id))
+            .size(px(32.))
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded(px(6.))
+            .cursor_pointer()
+            .text_color(c.text_muted)
+            .hover(|this| this.bg(c.hover).text_color(if danger { c.danger } else { c.text }))
+            .child(Icon::new(icon).size(px(18.)))
+            .on_click(on_click)
+            .with_tooltip(SharedString::from(format!("{name}-tip-{id}")), Tooltip::text(tip))
+    };
+    let view = context.view.clone();
+    let store = context.store.clone();
+    let reply = can_reply.then(|| {
+        let (view, message) = (view.clone(), message.clone());
+        button("reply", IconName::Reply, "Reply", false, Box::new(move |_, _, cx| {
+            let message = message.clone();
+            view.update(cx, |_, cx| cx.emit(MessageAction::Reply(message))).ok();
+        }))
+    });
+    let edit = can_edit.then(|| {
+        let (view, message) = (view.clone(), message.clone());
+        button("edit", IconName::Pencil, "Edit", false, Box::new(move |_, window, cx| {
+            view.update(cx, |view, cx| view.start_edit(&message, window, cx)).ok();
+        }))
+    });
+    let delete = can_delete.then(|| {
+        let message = message.clone();
+        button("delete", IconName::Trash, "Delete Message", true, Box::new(move |event, _, cx| {
+            if event.modifiers().shift {
+                store.update(cx, |store, cx| store.delete(message.channel_id, message.id, cx));
+            } else {
+                let message = message.clone();
+                view.update(cx, |_, cx| cx.emit(MessageAction::Delete(message))).ok();
+            }
+        }))
+    });
+    Some(
+        div()
+            .absolute()
+            .top(px(-8.))
+            .right_4()
+            .p(px(2.))
+            .flex()
+            .rounded(px(8.))
+            .bg(c.card)
+            .border_1()
+            .border_color(c.border)
+            .shadow_sm()
+            // Hidden, not see-through, so its buttons can't be clicked
+            // while it isn't shown.
+            .invisible()
+            .group_hover("message", |mut style| {
+                style.visibility = Some(Visibility::Visible);
+                style
+            })
+            .children(reply)
+            .children(edit)
+            .children(delete),
+    )
+}
+
+/// The box a message is edited in, in place of its text.
+fn edit_box(input: Entity<TextareaState>, view: WeakEntity<MessagesView>, cx: &App) -> impl IntoElement {
+    let c = cx.colors();
+    let link = |name: &'static str, text: &'static str| {
+        div().id(name).text_color(c.link).cursor_pointer().hover(|this| this.underline()).child(text)
+    };
+    let cancel = {
+        let view = view.clone();
+        move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
+            view.update(cx, |view, cx| view.end_edit(cx)).ok();
+        }
+    };
+    let save = {
+        let view = view.clone();
+        move |_: &ClickEvent, window: &mut Window, cx: &mut App| {
+            view.update(cx, |view, cx| view.save_edit(window, cx)).ok();
+        }
+    };
+    div()
+        .flex()
+        .flex_col()
+        .gap_1()
+        .capture_key_down(move |event: &KeyDownEvent, _, cx| {
+            if event.keystroke.key == "escape" {
+                view.update(cx, |view, cx| view.end_edit(cx)).ok();
+                cx.stop_propagation();
+            }
+        })
+        .child(
+            div()
+                .px(px(4.))
+                .py(px(9.))
+                .rounded(px(8.))
+                .bg(c.input)
+                .border_1()
+                .border_color(c.border)
+                .child(Textarea::new(&input).appearance(false)),
+        )
+        .child(
+            div()
+                .flex()
+                .gap_1()
+                .text_size(px(12.))
+                .text_color(c.text_muted)
+                .child("escape to")
+                .child(link("edit-cancel", "cancel").on_click(cancel))
+                .child("• enter to")
+                .child(link("edit-save", "save").on_click(save)),
+        )
+}
+
+/// The line above a reply: who it answers and the start of what they said.
+/// Clicking it scrolls to that message.
+fn reply_line(reply: &ReplyPreview, message: &ChatMessage, context: &RowContext, cx: &App) -> impl IntoElement + use<> {
+    let c = cx.colors();
+    // The curve from above the author's picture to the line.
+    let spine = div()
+        .absolute()
+        .left(AVATAR_CENTER - GUTTER)
+        .top(px(11.))
+        .w(GUTTER - AVATAR_CENTER - px(4.))
+        .h(px(9.))
+        .border_l_2()
+        .border_t_2()
+        .rounded_tl(px(6.))
+        .border_color(c.text_muted.opacity(0.4));
+    let line = div()
+        .id(("reply-line", message.id.get()))
+        .relative()
+        .h(REPLY_HEIGHT)
+        .flex()
+        .items_center()
+        .gap_1()
+        .text_size(px(13.))
+        .text_color(c.text_muted)
+        .child(spine);
+    match reply {
+        ReplyPreview::Message { id, author, text, has_attachments, mentions } => {
+            let text = if text.is_empty() && *has_attachments {
+                "Click to see attachment".to_owned()
+            } else {
+                plain_text(text, mentions, context, cx)
+            };
+            let (view, channel, original) = (context.view.clone(), message.channel_id, *id);
+            line.cursor_pointer()
+                .child(Avatar::new(author.avatar_url.clone(), author.name.clone(), author.id.get()).size(px(16.)))
+                .child(div().flex_none().font_weight(FontWeight::MEDIUM).text_color(c.text).opacity(0.85).child(format!("@{}", author.name)))
+                .child(div().min_w_0().truncate().hover(|this| this.text_color(c.text)).child(text))
+                .on_click(move |_, _, cx| {
+                    view.update(cx, |view, cx| view.jump_to(channel, original, cx)).ok();
+                })
+        }
+        ReplyPreview::Deleted => line
+            .child(Icon::new(IconName::Reply).size(px(14.)))
+            .child(div().italic().child("Original message was deleted")),
+    }
+}
+
+/// Message text with mentions written out as names, for one-line previews.
+fn plain_text(text: &str, mentions: &[(Id<UserMarker>, String)], context: &RowContext, cx: &App) -> String {
+    let cache = context.session.read(cx).cache().cloned();
+    let cache = cache.as_deref();
+    let mut out = String::new();
+    for segment in messages::segments(text) {
+        match segment {
+            Segment::Text(text) | Segment::Link(text) | Segment::Everyone(text) => out.push_str(text),
+            Segment::User(user) => {
+                out.push('@');
+                out.push_str(&user_name(user, mentions, context.guild, cache));
+            }
+            Segment::Role(role) => {
+                let name = cache.and_then(|cache| cache.role(role)).map(|role| role.name.clone());
+                out.push('@');
+                out.push_str(name.as_deref().unwrap_or("deleted-role"));
+            }
+            Segment::Channel(channel) => {
+                let name = cache.and_then(|cache| cache.channel(channel)).and_then(|channel| channel.name.clone());
+                out.push('#');
+                out.push_str(name.as_deref().unwrap_or("unknown"));
+            }
+            Segment::Emoji { name, .. } => out.push_str(&format!(":{name}:")),
+            Segment::Timestamp { seconds, style } => {
+                out.push_str(&messages::format_mention_timestamp(seconds, style, context.now, &context.tz));
+            }
+            Segment::Command(name) => out.push_str(&format!("/{name}")),
+        }
+    }
+    out
 }
 
 /// The message text with its links, or nothing for a message that is only
@@ -843,7 +1416,7 @@ fn message_text(message: &ChatMessage, context: &RowContext, cx: &App) -> Option
             Segment::Text(text) => rich.text(text),
             Segment::Link(url) => rich.link(url, url.to_owned()),
             Segment::User(user) => {
-                let name = format!("@{}", user_name(user, message, context.guild, cache));
+                let name = format!("@{}", user_name(user, &message.mentions, context.guild, cache));
                 match context.profile.clone() {
                     Some((popout, guild)) => rich.action(
                         &name,
@@ -906,13 +1479,13 @@ fn message_text(message: &ChatMessage, context: &RowContext, cx: &App) -> Option
 
 /// What a mentioned user is called where the message is: their nickname,
 /// their display name, or what Discord sent with the message.
-fn user_name(user: Id<UserMarker>, message: &ChatMessage, guild: Option<Id<GuildMarker>>, cache: Option<&Cache>) -> String {
+fn user_name(user: Id<UserMarker>, mentions: &[(Id<UserMarker>, String)], guild: Option<Id<GuildMarker>>, cache: Option<&Cache>) -> String {
     let nick = guild.zip(cache).and_then(|(guild, cache)| cache.member(guild, user)?.nick().map(str::to_owned));
     let cached = || {
         let user = cache?.user(user)?;
         Some(user.global_name.clone().unwrap_or_else(|| user.name.clone()))
     };
-    let sent = || message.mentions.iter().find(|(id, _)| *id == user).map(|(_, name)| name.clone());
+    let sent = || mentions.iter().find(|(id, _)| *id == user).map(|(_, name)| name.clone());
     nick.or_else(cached).or_else(sent).unwrap_or_else(|| "unknown-user".to_owned())
 }
 

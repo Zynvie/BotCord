@@ -147,6 +147,11 @@ impl RenderOnce for WithTooltip {
                 let state = state.clone();
                 move |hovered, _, cx| set_hovered(&state, *hovered, delay, cx)
             })
+            // Clicking the element hides it, as tooltips do.
+            .on_mouse_down(MouseButton::Left, {
+                let state = state.clone();
+                move |_, _, cx| set_hovered(&state, false, delay, cx)
+            })
             .when(open, |this| {
                 let side = fitting_side(side, bounds, tooltip_size + Size::new(gap, gap), window.viewport_size());
                 let c = cx.colors();
@@ -169,6 +174,7 @@ impl RenderOnce for WithTooltip {
                 let arrow = svg().path(arrow).flex_none().w(arrow_size.width).h(arrow_size.height).text_color(c.tooltip);
                 let measure = {
                     let state = state.clone();
+                    let close = state.clone();
                     canvas(
                         move |bounds, _, cx| {
                             state.update(cx, |state, cx| {
@@ -178,7 +184,22 @@ impl RenderOnce for WithTooltip {
                                 }
                             })
                         },
-                        |_, _, _, _| {},
+                        // An element that stops being drawn under the mouse,
+                        // like a toolbar that hides, never hears the mouse
+                        // leave; the tooltip watches for that itself.
+                        move |_, _, window, cx| {
+                            // Or that moves away from under a still mouse.
+                            let now = close.read(cx).bounds;
+                            if !now.contains(&window.mouse_position()) {
+                                let close = close.clone();
+                                cx.defer(move |cx| set_hovered(&close, false, delay, cx));
+                            }
+                            window.on_mouse_event(move |event: &MouseMoveEvent, phase, _, cx| {
+                                if phase == DispatchPhase::Bubble && !bounds.contains(&event.position) {
+                                    set_hovered(&close, false, delay, cx);
+                                }
+                            });
+                        },
                     )
                     .absolute()
                     .top_0()

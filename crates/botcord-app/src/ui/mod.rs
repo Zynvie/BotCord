@@ -1,6 +1,7 @@
 pub mod avatar;
 mod channel_sidebar;
 mod chat;
+mod delete_modal;
 pub mod devtools;
 mod login;
 mod member_list;
@@ -38,6 +39,7 @@ pub struct AppShell {
     members: Entity<member_list::MemberList>,
     profile: Entity<profile::ProfilePopout>,
     settings: Entity<settings::SettingsModal>,
+    delete: Entity<delete_modal::DeleteModal>,
 }
 
 impl AppShell {
@@ -45,7 +47,9 @@ impl AppShell {
         let session = cx.new(|cx| SessionModel::new(source, cx));
         let login = cx.new(|cx| login::LoginView::new(session.clone(), window, cx));
         let profile = cx.new(|cx| profile::ProfilePopout::new(session.clone(), window, cx));
-        let chat = cx.new(|cx| chat::ChatView::new(session.clone(), profile.clone(), window, cx));
+        let store = session.read(cx).messages.clone();
+        let delete = cx.new(|cx| delete_modal::DeleteModal::new(store, cx));
+        let chat = cx.new(|cx| chat::ChatView::new(session.clone(), profile.clone(), delete.clone(), window, cx));
         let members = cx.new(|cx| member_list::MemberList::new(session.clone(), profile.clone(), cx));
         let settings = cx.new(|cx| settings::SettingsModal::new(session.clone(), window, cx));
         devtools::set_session(session.clone(), cx);
@@ -55,7 +59,7 @@ impl AppShell {
             this.chat.update(cx, |chat, cx| chat.insert_mention(*user, window, cx));
         })
         .detach();
-        Self { session, login, chat, members, profile, settings }
+        Self { session, login, chat, members, profile, settings, delete }
     }
 }
 
@@ -87,7 +91,7 @@ impl Render for AppShell {
                 .text_color(c.text)
                 .text_size(px(14.))
                 .child(title_bar::TitleBar::new(botcord_core::APP_NAME))
-                .child(div().relative().flex_1().min_h_0().child(body).child(self.settings.clone()))
+                .child(div().relative().flex_1().min_h_0().child(body).child(self.settings.clone()).child(self.delete.clone()))
                 .child(self.profile.clone()),
         )
     }

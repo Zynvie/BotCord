@@ -81,6 +81,11 @@ pub fn can_send(cache: &Cache, channel: Id<ChannelMarker>, viewer: Id<UserMarker
     })
 }
 
+/// Whether `viewer` may delete other people's messages in a channel.
+pub fn can_manage_messages(cache: &Cache, channel: Id<ChannelMarker>, viewer: Id<UserMarker>) -> bool {
+    cache.permissions().in_channel(viewer, channel).is_ok_and(|permissions| permissions.contains(Permissions::MANAGE_MESSAGES))
+}
+
 /// The channels `viewer` can see in a server, grouped by category in
 /// Discord's order.
 pub fn sidebar(cache: &Cache, guild: Id<GuildMarker>, viewer: Id<UserMarker>) -> Vec<ChannelGroup> {
