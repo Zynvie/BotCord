@@ -4,13 +4,14 @@
 use std::{
     collections::{HashMap, HashSet},
     sync::Arc,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use botcord_core::{
     accounts::{self, Accounts, SavedAccount},
     guilds,
     session::{self, Api, BotUser, Cache, EventReceiver, LoginError, PrivilegedIntents, Session, SessionEvent},
+    typing::TYPING_FOR,
     unread::{self, Unreads},
 };
 use gpui_kit::*;
@@ -60,6 +61,16 @@ pub struct SessionModel {
     pub new_since: Option<(Id<ChannelMarker>, u64)>,
     /// Writes `unread` to disk a moment after it last changed.
     save_unread: Option<Task<()>>,
+    /// Who's typing in each channel, in the order they started.
+    pub typing: HashMap<Id<ChannelMarker>, Vec<Typist>>,
+    /// Clears out typing that ran out.
+    expire_typing: Option<Task<()>>,
+}
+
+pub struct Typist {
+    pub user: Id<UserMarker>,
+    pub name: String,
+    until: Instant,
 }
 
 impl EventEmitter<MembersChanged> for SessionModel {}
@@ -82,6 +93,8 @@ impl SessionModel {
             unread: Unreads::default(),
             new_since: None,
             save_unread: None,
+            typing: HashMap::new(),
+            expire_typing: None,
         };
 
         if let Some(source) = source {
@@ -273,6 +286,53 @@ impl SessionModel {
         })
     }
 
+    /// The names of the people typing in a channel.
+    pub fn typing_names(&self, channel: Id<ChannelMarker>) -> Vec<String> {
+        self.typing.get(&channel).map(|typists| typists.iter().map(|typist| typist.name.clone()).collect()).unwrap_or_default()
+    }
+
+    fn started_typing(&mut self, event: &twilight_model::gateway::payload::incoming::TypingStart, cx: &mut Context<Self>) {
+        let cached = self.cache().and_then(|cache| {
+            let account = cache.user(event.user_id);
+            let nick = event.guild_id.and_then(|guild| cache.member(guild, event.user_id)).and_then(|member| member.nick().map(str::to_owned));
+            nick.or_else(|| account.map(|account| account.global_name.clone().unwrap_or_else(|| account.name.clone())))
+        });
+        let name = event
+            .member
+            .as_ref()
+            .and_then(|member| member.nick.clone().or_else(|| member.user.global_name.clone()).or_else(|| Some(member.user.name.clone())))
+            .or(cached)
+            .unwrap_or_else(|| "Someone".into());
+        let until = Instant::now() + TYPING_FOR;
+        let typists = self.typing.entry(event.channel_id).or_default();
+        match typists.iter_mut().find(|typist| typist.user == event.user_id) {
+            Some(typist) => typist.until = until,
+            None => typists.push(Typist { user: event.user_id, name, until }),
+        }
+        self.expire_typing_later(cx);
+    }
+
+    /// Wakes up when the next person stops counting as typing.
+    fn expire_typing_later(&mut self, cx: &mut Context<Self>) {
+        let Some(next) = self.typing.values().flatten().map(|typist| typist.until).min() else {
+            self.expire_typing = None;
+            return;
+        };
+        self.expire_typing = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(next.saturating_duration_since(Instant::now())).await;
+            this.update(cx, |this, cx| {
+                let now = Instant::now();
+                for typists in this.typing.values_mut() {
+                    typists.retain(|typist| typist.until > now);
+                }
+                this.typing.retain(|_, typists| !typists.is_empty());
+                this.expire_typing_later(cx);
+                cx.notify();
+            })
+            .ok();
+        }));
+    }
+
     pub fn toggle_category(&mut self, category: Id<ChannelMarker>, cx: &mut Context<Self>) {
         if !self.collapsed_categories.remove(&category) {
             self.collapsed_categories.insert(category);
@@ -309,6 +369,8 @@ impl SessionModel {
         self.guild_order.clear();
         self.selected_guild = None;
         self.selected_channels.clear();
+        self.typing.clear();
+        self.expire_typing = None;
     }
 
     fn handle(&mut self, event: SessionEvent, cx: &mut Context<Self>) {
@@ -377,13 +439,28 @@ impl SessionModel {
                     self.selected_guild = self.guild_order.first().copied();
                 }
             }
+            Event::TypingStart(typing) => {
+                if Some(typing.user_id) == me {
+                    return;
+                }
+                self.started_typing(typing, cx);
+            }
             Event::MessageCreate(message) => {
+                // Sending a message ends typing, as in Discord.
+                let mut stopped = false;
+                if let Some(typists) = self.typing.get_mut(&message.channel_id) {
+                    let before = typists.len();
+                    typists.retain(|typist| typist.user != message.author.id);
+                    stopped = typists.len() != before;
+                }
                 let open = self.selected_channel() == Some(message.channel_id);
                 let mentions = me.zip(self.cache()).is_some_and(|(me, cache)| guilds::mentions(cache, message, me));
                 let changed = self.unread.arrived(message.channel_id.get(), message.id.get(), message.author.id.get(), mentions, open);
                 self.messages.update(cx, |messages, cx| messages.handle(&event, me, cx));
                 if changed {
                     self.save_unread_later(cx);
+                }
+                if changed || stopped {
                     cx.notify();
                 }
                 return;

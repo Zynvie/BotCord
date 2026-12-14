@@ -6,10 +6,11 @@ use std::{
     path::PathBuf,
     rc::Rc,
     sync::Arc,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use botcord_core::{
+    typing::{self, RESEND_AFTER},
     guilds::{self, SidebarChannel},
     members,
     embeds, emoji,
@@ -171,6 +172,10 @@ pub struct ChatView {
     emoji_picker: Entity<EmojiPicker>,
     /// Emoji for the `:name` being typed, offered over the message box.
     suggesting: Option<Suggesting>,
+    /// Who's typing in the open channel, as last drawn.
+    typing_shown: Vec<String>,
+    /// When the bot last told Discord it's typing, and where.
+    typing_sent: Option<(Id<ChannelMarker>, Instant)>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -198,7 +203,14 @@ impl ChatView {
         });
         let emoji_picker = cx.new(|cx| EmojiPicker::new(session.clone(), window, cx));
         let subscriptions = vec![
-            cx.observe_in(&session, window, |this, _, window, cx| this.follow_selection(window, cx)),
+            cx.observe_in(&session, window, |this, session, window, cx| {
+                this.follow_selection(window, cx);
+                let names = this.channel.map(|channel| session.read(cx).typing_names(channel)).unwrap_or_default();
+                if names != this.typing_shown {
+                    this.typing_shown = names;
+                    cx.notify();
+                }
+            }),
             cx.subscribe_in(&emoji_picker, window, |this, _, event: &PickerEvent, window, cx| match event {
                 PickerEvent::Picked { text, close } => {
                     let text = text.clone();
@@ -223,7 +235,10 @@ impl ChatView {
             cx.subscribe_in(&composer, window, |this, _, event: &InputEvent, window, cx| match event {
                 InputEvent::PressEnter { shift: false, .. } => this.submit(window, cx),
                 // For the character counter.
-                InputEvent::Change => this.suggest(cx),
+                InputEvent::Change => {
+                    this.suggest(cx);
+                    this.send_typing(window, cx);
+                }
                 _ => {}
             }),
             cx.subscribe_in(&messages, window, |this, _, action: &MessageAction, window, cx| match action {
@@ -256,6 +271,8 @@ impl ChatView {
             typing_paste: false,
             emoji_picker,
             suggesting: None,
+            typing_shown: Vec::new(),
+            typing_sent: None,
             _subscriptions: subscriptions,
         };
         this.follow_selection(window, cx);
@@ -353,6 +370,9 @@ impl ChatView {
         if (content.is_empty() && !has_files) || content.chars().count() > messages::MAX_LENGTH || !self.can_send(cx) {
             return;
         }
+        // Discord stops showing typing once a message is sent, so the next
+        // key should start it again.
+        self.typing_sent = None;
         let Status::Ready(user) = &self.session.read(cx).status else { return };
         let author = Author { id: Id::new(user.id), name: user.name.clone(), avatar_url: user.avatar_url(128), bot: true };
         let content = self.with_emoji(content, cx);
@@ -559,6 +579,29 @@ impl ChatView {
     }
 
     /// Offers emoji for a `:name` typed just before the cursor.
+    /// Tells Discord the bot is typing while the person types, every few
+    /// seconds rather than on every key.
+    fn send_typing(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let Some(channel) = self.channel else { return };
+        let composer = self.composer.read(cx);
+        // Text put in by switching channels isn't typing.
+        if composer.value().trim().is_empty() || !composer.focus_handle(cx).is_focused(window) {
+            return;
+        }
+        if self.typing_sent.is_some_and(|(sent_in, at)| sent_in == channel && at.elapsed() < RESEND_AFTER) {
+            return;
+        }
+        let Some(api) = self.session.read(cx).api() else { return };
+        self.typing_sent = Some((channel, Instant::now()));
+        let request = session::runtime().spawn(api.typing(channel));
+        cx.background_spawn(async move {
+            if let Ok(Err(error)) = request.await {
+                tracing::debug!(%error, "could not show the bot typing");
+            }
+        })
+        .detach();
+    }
+
     fn suggest(&mut self, cx: &mut Context<Self>) {
         cx.notify();
         let composer = self.composer.read(cx);
@@ -886,9 +929,28 @@ impl ChatView {
                 .child(picker_button(Tab::Stickers, IconName::Sticker, "Open sticker picker", cx))
                 .child(picker_button(Tab::Emoji, IconName::FaceSlightlySmiling, "Select emoji", cx))
         });
+        let dots = typing_dots(cx);
+        let typing = typing::typing_text(&self.typing_shown).map(|(names, rest)| {
+            let mut line = div().flex().items_center().gap(px(6.)).child(dots);
+            let mut text = div().flex().truncate().min_w_0();
+            let count = names.len();
+            for (ix, name) in names.into_iter().enumerate() {
+                text = text.child(div().font_weight(FontWeight::BOLD).text_color(c.text).child(name));
+                if ix + 2 < count {
+                    text = text.child(",\u{a0}");
+                } else if ix + 2 == count {
+                    text = text.child("\u{a0}and\u{a0}");
+                }
+            }
+            line = line.child(text.child(rest.replace(' ', "\u{a0}")));
+            line
+        });
+        // Its row is always there, so the list doesn't jump when someone
+        // starts typing.
+        let typing = div().h(px(20.)).px_2().flex().items_center().text_size(px(13.)).text_color(c.text_muted).children(typing);
         let suggestions = if can_send { self.render_suggestions(cx) } else { None };
         // Bottom edge and height line up with the user panel on the left.
-        div().flex_none().px_4().pb(px(8.)).children(error).children(reply_bar).child(
+        div().flex_none().px_4().pb(px(8.)).child(typing).children(error).children(reply_bar).child(
             div()
                 .relative()
                 .children(suggestions)
@@ -1438,6 +1500,23 @@ impl Render for ChatView {
 /// marked as starting a group or continuing the one above.
 /// `new_since` is the last message read before the channel opened; what
 /// came after it gets a "NEW" line.
+/// Three dots that pulse one after another, as Discord's typing indicator does.
+fn typing_dots(cx: &App) -> impl IntoElement {
+    let c = cx.colors();
+    div().flex().gap(px(3.)).children((0..3usize).map(|ix| {
+        div().size(px(5.)).rounded_full().bg(c.text).with_animation(
+            ("typing-dot", ix),
+            Animation::new(Duration::from_millis(1200)).repeat(),
+            move |dot, t| {
+                // Each dot lights up in its own third of the cycle.
+                let phase = ((t * 3. - ix as f32).rem_euclid(3.)).min(1.);
+                let glow = (phase * std::f32::consts::PI).sin();
+                dot.opacity(0.3 + 0.7 * glow)
+            },
+        )
+    }))
+}
+
 fn build_rows(history: &History, tz: &TimeZone, new_since: Option<u64>) -> Vec<Row> {
     let mut rows = Vec::with_capacity(history.messages.len() + 8);
     if history.reached_start {

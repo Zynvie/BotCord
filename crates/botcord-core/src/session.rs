@@ -46,7 +46,9 @@ use twilight_model::{
 const BASE_INTENTS: Intents = Intents::GUILDS
     .union(Intents::GUILD_MESSAGES)
     .union(Intents::GUILD_EMOJIS_AND_STICKERS)
-    .union(Intents::GUILD_MESSAGE_REACTIONS);
+    .union(Intents::GUILD_MESSAGE_REACTIONS)
+    .union(Intents::GUILD_MESSAGE_TYPING)
+    .union(Intents::DIRECT_MESSAGE_TYPING);
 
 /// The intents Discord only gives a bot once they're turned on for it in the
 /// Developer Portal. BotCord asks for those it has and works without the rest.
@@ -323,6 +325,9 @@ pub trait Api: Send + Sync + 'static {
     /// Reacts to a message as the bot, or takes the bot's reaction back.
     fn react(&self, channel: Id<ChannelMarker>, message: Id<MessageMarker>, emoji: ReactionEmoji, add: bool) -> ApiFuture<()>;
 
+    /// Shows the bot as typing in a channel for the next ten seconds.
+    fn typing(&self, channel: Id<ChannelMarker>) -> ApiFuture<()>;
+
     /// Someone's account, with what the gateway leaves out: their banner
     /// and color.
     fn user(&self, user: Id<UserMarker>) -> ApiFuture<User>;
@@ -520,6 +525,14 @@ impl Api for HttpApi {
         })
     }
 
+    fn typing(&self, channel: Id<ChannelMarker>) -> ApiFuture<()> {
+        let client = self.0.clone();
+        Box::pin(async move {
+            client.create_typing_trigger(channel).await.map_err(api_error)?;
+            Ok(())
+        })
+    }
+
     fn user(&self, user: Id<UserMarker>) -> ApiFuture<User> {
         let client = self.0.clone();
         Box::pin(async move { client.user(user).await.map_err(api_error)?.model().await.map_err(model_error) })
@@ -691,6 +704,11 @@ impl Api for RecordingApi {
         let path = format!("channels/{channel}/messages/{message}/reactions/{}/@me", emoji.path());
         let call = self.0.react(channel, message, emoji, add);
         record(ApiSource::App, if add { "PUT" } else { "DELETE" }, path, None, call, |()| (Some(204), None))
+    }
+
+    fn typing(&self, channel: Id<ChannelMarker>) -> ApiFuture<()> {
+        let call = self.0.typing(channel);
+        record(ApiSource::App, "POST", format!("channels/{channel}/typing"), None, call, |()| (Some(204), None))
     }
 
     fn user(&self, user: Id<UserMarker>) -> ApiFuture<User> {
