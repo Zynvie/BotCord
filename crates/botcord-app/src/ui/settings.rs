@@ -12,6 +12,8 @@ use gpui_kit::component::{Disableable as _, Icon, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use crate::zoom::px;
+use std::{cell::Cell, rc::Rc};
+
 use twilight_model::user::User;
 
 use super::DEVELOPER_PORTAL;
@@ -21,6 +23,7 @@ use crate::{
     session::{SessionModel, Status},
     settings::{AppSettings, DEV_BUILD},
     theme::ActiveColors,
+    zoom,
 };
 
 const RADIUS: f32 = 12.;
@@ -28,16 +31,18 @@ const RADIUS: f32 = 12.;
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Section {
     MyBot,
+    Appearance,
     Advanced,
     About,
 }
 
 impl Section {
-    const ALL: [Self; 3] = [Self::MyBot, Self::Advanced, Self::About];
+    const ALL: [Self; 4] = [Self::MyBot, Self::Appearance, Self::Advanced, Self::About];
 
     fn title(self) -> &'static str {
         match self {
             Self::MyBot => "My Bot",
+            Self::Appearance => "Appearance",
             Self::Advanced => "Advanced",
             Self::About => "About BotCord",
         }
@@ -46,6 +51,7 @@ impl Section {
     fn icon(self) -> IconName {
         match self {
             Self::MyBot => IconName::Bot,
+            Self::Appearance => IconName::Palette,
             Self::Advanced => IconName::CodeXml,
             Self::About => IconName::Info,
         }
@@ -55,6 +61,7 @@ impl Section {
     fn keywords(self) -> &'static str {
         match self {
             Self::MyBot => "account profile username user id intents presence members message content",
+            Self::Appearance => "zoom scale size interface bigger smaller",
             Self::Advanced => "developer mode devtools console gateway api debug",
             Self::About => "version build platform github source",
         }
@@ -80,6 +87,12 @@ pub struct SettingsModal {
     /// The bot's account from the API, for its banner.
     account: Option<User>,
     copied: bool,
+    /// The zoom picked while dragging the slider, applied once it's let go:
+    /// zooming as it moves would resize the slider under the pointer.
+    zoom_drag: Option<u32>,
+    /// Where the slider's track was drawn, for working out the zoom under
+    /// the pointer.
+    zoom_track: Rc<Cell<Bounds<Pixels>>>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -111,6 +124,8 @@ impl SettingsModal {
             focus: cx.focus_handle(),
             account: None,
             copied: false,
+            zoom_drag: None,
+            zoom_track: Rc::default(),
             _subscriptions: subscriptions,
         }
     }
@@ -233,10 +248,11 @@ impl SettingsModal {
             items.push(label("Bot Settings").into_any_element());
             items.push(self.nav_item(Section::MyBot, cx).into_any_element());
         }
-        if shown(Section::Advanced) || shown(Section::About) {
+        let app_sections = [Section::Appearance, Section::Advanced, Section::About];
+        if app_sections.into_iter().any(shown) {
             items.push(label("App Settings").into_any_element());
         }
-        for section in [Section::Advanced, Section::About] {
+        for section in app_sections {
             if shown(section) {
                 items.push(self.nav_item(section, cx).into_any_element());
             }
@@ -321,6 +337,7 @@ impl SettingsModal {
         let c = cx.colors();
         let content = match self.section {
             Section::MyBot => self.render_my_bot(user, cx).into_any_element(),
+            Section::Appearance => self.render_appearance(cx).into_any_element(),
             Section::Advanced => self.render_advanced(cx).into_any_element(),
             Section::About => render_about(cx).into_any_element(),
         };
@@ -540,6 +557,144 @@ impl SettingsModal {
                     .child(intent_row("Presence", intents.presences, false))
                     .child(intent_row("Server Members", intents.members, false))
                     .child(intent_row("Message Content", intents.message_content, true)),
+            )
+    }
+
+    fn render_appearance(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let c = cx.colors();
+        div()
+            .flex()
+            .flex_col()
+            .child(div().text_size(px(16.)).font_weight(FontWeight::MEDIUM).child("Zoom Level"))
+            .child(
+                div()
+                    .mt(px(6.))
+                    .text_size(px(14.))
+                    .line_height(px(20.))
+                    .text_color(c.text_muted)
+                    .child("Adjust the size of the interface. You can also change this with Ctrl +/-, and Ctrl 0 puts it back to 100."),
+            )
+            .child(self.zoom_slider(cx))
+    }
+
+    /// Discord's zoom slider: a mark for each step with its number above,
+    /// snapping to the nearest one.
+    fn zoom_slider(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let c = cx.colors();
+        let (min, max) = (zoom::LEVELS[0] as f32, zoom::LEVELS[zoom::LEVELS.len() - 1] as f32);
+        let at = |level: u32| (level as f32 - min) / (max - min);
+        let current = self.zoom_drag.unwrap_or_else(zoom::percent);
+        let track = self.zoom_track.clone();
+        // The step under the pointer.
+        let level_at = move |x: Pixels| {
+            let bounds = track.get();
+            let fraction = (f32::from(x - bounds.left()) / f32::from(bounds.size.width).max(1.)).clamp(0., 1.);
+            zoom::nearest((min + fraction * (max - min)).round() as u32)
+        };
+        let dragging = self.zoom_drag.is_some();
+        let entity = cx.entity().downgrade();
+        let track = self.zoom_track.clone();
+
+        let marks = zoom::LEVELS.map(|level| {
+            div()
+                .absolute()
+                .top_0()
+                .bottom_0()
+                .left(relative(at(level)))
+                .w(px(40.))
+                .ml(px(-20.))
+                .flex()
+                .flex_col()
+                .items_center()
+                .child(
+                    div()
+                        .h(px(16.))
+                        .text_size(px(12.))
+                        .text_color(if level == zoom::DEFAULT { c.text } else { c.text_muted })
+                        .when(level == zoom::DEFAULT, |this| this.font_weight(FontWeight::SEMIBOLD))
+                        .child(level.to_string()),
+                )
+                .child(div().mt(px(6.)).w(px(2.)).h(px(24.)).rounded(px(1.)).bg(c.border))
+        });
+
+        div()
+            .id("zoom-slider")
+            .mt(px(16.))
+            .h(px(56.))
+            .px(px(10.))
+            .cursor_pointer()
+            .on_mouse_down(MouseButton::Left, cx.listener({
+                let level_at = level_at.clone();
+                move |this, event: &MouseDownEvent, _, cx| {
+                    this.zoom_drag = Some(level_at(event.position.x));
+                    cx.notify();
+                }
+            }))
+            // A quick click can be let go before the window-wide listener is
+            // in place.
+            .on_mouse_up(MouseButton::Left, cx.listener(|this, _: &MouseUpEvent, _, cx| {
+                if let Some(level) = this.zoom_drag.take() {
+                    AppSettings::set_zoom(level, cx);
+                }
+                cx.notify();
+            }))
+            .child(
+                div()
+                    .relative()
+                    .size_full()
+                    // Its bounds, and while dragging, following the pointer
+                    // anywhere in the window until it's let go.
+                    .child(
+                        canvas(
+                            move |bounds, _, _| track.set(bounds),
+                            move |_, _, window, _| {
+                                if !dragging {
+                                    return;
+                                }
+                                let moved = entity.clone();
+                                let level_at = level_at.clone();
+                                window.on_mouse_event(move |event: &MouseMoveEvent, phase, _, cx| {
+                                    if phase == DispatchPhase::Bubble {
+                                        moved.update(cx, |this, cx| {
+                                            let level = level_at(event.position.x);
+                                            if this.zoom_drag != Some(level) {
+                                                this.zoom_drag = Some(level);
+                                                cx.notify();
+                                            }
+                                        }).ok();
+                                    }
+                                });
+                                let released = entity.clone();
+                                window.on_mouse_event(move |event: &MouseUpEvent, phase, _, cx| {
+                                    if phase == DispatchPhase::Bubble && event.button == MouseButton::Left {
+                                        released.update(cx, |this, cx| {
+                                            if let Some(level) = this.zoom_drag.take() {
+                                                AppSettings::set_zoom(level, cx);
+                                            }
+                                            cx.notify();
+                                        }).ok();
+                                    }
+                                });
+                            },
+                        )
+                        .absolute()
+                        .inset_0(),
+                    )
+                    .children(marks)
+                    // The track, filled up to the knob.
+                    .child(div().absolute().left_0().right_0().top(px(30.)).h(px(8.)).rounded_full().bg(c.selected))
+                    .child(div().absolute().left_0().top(px(30.)).h(px(8.)).w(relative(at(current))).rounded_full().bg(rgb(0x5865f2)))
+                    .child(
+                        div()
+                            .absolute()
+                            .top(px(24.))
+                            .left(relative(at(current)))
+                            .ml(px(-10.))
+                            .size(px(20.))
+                            .rounded_full()
+                            .bg(white())
+                            .shadow_md(),
+                    ),
             )
     }
 

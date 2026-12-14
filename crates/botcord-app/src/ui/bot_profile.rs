@@ -407,7 +407,8 @@ impl Render for BotProfile {
 
         let header = div()
             .relative()
-            .child(div().h(px(64.)).bg(c.accent.opacity(0.55)))
+            // Rounded itself, as the popout can't clip: its flyouts stick out.
+            .child(div().h(px(64.)).rounded_tl(px(9.)).rounded_tr(px(9.)).bg(c.accent.opacity(0.55)))
             .child(
                 div()
                     .absolute()
