@@ -149,6 +149,9 @@ const DISCORD_EPOCH_MS: u64 = 1_420_070_400_000;
 
 impl EventEmitter<HistoryChanged> for MessageStore {}
 
+/// Messages Discord wouldn't delete, and why.
+type Refused = (Vec<Id<MessageMarker>>, ApiError);
+
 impl MessageStore {
     /// Starts over for a new session, or for none.
     pub fn reset(&mut self, api: Option<Arc<dyn Api>>) {
@@ -394,6 +397,53 @@ impl MessageStore {
                 }
                 history.action_error = Some(format!("Couldn't edit the message: {error}").into());
             }
+        }, cx);
+    }
+
+    /// Deletes several messages, taking them away at once. Those under two
+    /// weeks old go 100 at a time; Discord only deletes older ones one by
+    /// one. Any it refuses come back.
+    pub fn delete_many(&mut self, channel: Id<ChannelMarker>, ids: Vec<Id<MessageMarker>>, cx: &mut Context<Self>) {
+        let Some(api) = self.api.clone() else { return };
+        let Some(history) = self.channels.get_mut(&channel) else { return };
+        let removed: Vec<ChatMessage> = ids.iter().filter_map(|id| history.messages.binary_search_by_key(id, |m| m.id).ok().map(|ix| history.messages.remove(ix))).collect();
+        history.action_error = None;
+        cx.emit(HistoryChanged(channel));
+        // Discord's cutoff, with an hour to spare.
+        let cutoff = messages::now_micros() - (14 * 86_400 - 3600) * 1_000_000;
+        let (recent, old): (Vec<_>, Vec<_>) = ids.into_iter().partition(|id| messages::snowflake_micros(id.get()) > cutoff);
+        let request = session::runtime().spawn(async move {
+            let mut failed = Vec::new();
+            let mut first_error = None;
+            for chunk in recent.chunks(100) {
+                let result = match chunk {
+                    [one] => api.delete_message(channel, *one).await,
+                    many => api.delete_messages(channel, many.to_vec()).await,
+                };
+                if let Err(error) = result {
+                    failed.extend_from_slice(chunk);
+                    first_error.get_or_insert(error);
+                }
+            }
+            for id in old {
+                if let Err(error) = api.delete_message(channel, id).await {
+                    failed.push(id);
+                    first_error.get_or_insert(error);
+                }
+            }
+            Ok(first_error.map(|error| (failed, error)))
+        });
+        self.after(channel, request, move |history, result: Result<Option<Refused>, ApiError>| {
+            let Ok(Some((failed, error))) = result else { return };
+            tracing::warn!(%error, %channel, count = failed.len(), "could not delete some messages");
+            for message in removed.into_iter().filter(|message| failed.contains(&message.id)) {
+                history.upsert(message);
+            }
+            let text = match error {
+                ApiError::Forbidden => "The bot doesn't have permission to delete those messages.".to_owned(),
+                error => format!("Couldn't delete {} of the messages: {error}", failed.len()),
+            };
+            history.action_error = Some(text.into());
         }, cx);
     }
 

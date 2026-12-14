@@ -79,6 +79,8 @@ const AVATAR_CENTER: f32 = 36.;
 enum MessageAction {
     Reply(Rc<ChatMessage>),
     Delete(Rc<ChatMessage>),
+    /// Delete the message and every loaded one after it.
+    DeleteFrom(Rc<ChatMessage>),
     /// Open the emoji picker at `at` to react to the message.
     React(Rc<ChatMessage>, Point<Pixels>),
     /// Editing finished, so the message box can have the keyboard back.
@@ -301,6 +303,12 @@ impl ChatView {
                     let message = message.clone();
                     let look = look(&message.author, this.session.read(cx).selected_guild, &this.session, cx);
                     this.delete.update(cx, |delete, cx| delete.show(message, look, window, cx));
+                }
+                MessageAction::DeleteFrom(message) => {
+                    let message = message.clone();
+                    let ids: Vec<_> = this.store.read(cx).history(message.channel_id).map(|history| history.messages.iter().map(|m| m.id).filter(|id| *id >= message.id).collect()).unwrap_or_default();
+                    let look = look(&message.author, this.session.read(cx).selected_guild, &this.session, cx);
+                    this.delete.update(cx, |delete, cx| delete.show_bulk(message, look, ids, window, cx));
                 }
                 MessageAction::React(message, at) => {
                     let (channel, id, at) = (message.channel_id, message.id, *at);
@@ -3010,15 +3018,26 @@ fn message_menu(message: &Rc<ChatMessage>, context: &MenuContext, at: Point<Pixe
     if own || context.can_manage {
         let (store, message) = (context.store.clone(), message.clone());
         items.push(MenuItem::Separator);
-        items.push(MenuItem::action("Delete Message", move |window, cx| {
-            // Shift skips asking, as on the toolbar.
-            if window.modifiers().shift {
-                store.update(cx, |store, cx| store.delete(message.channel_id, message.id, cx));
-            } else {
+        {
+            let view = view.clone();
+            let message = message.clone();
+            items.push(MenuItem::action("Delete Message", move |window, cx| {
+                // Shift skips asking, as on the toolbar.
+                if window.modifiers().shift {
+                    store.update(cx, |store, cx| store.delete(message.channel_id, message.id, cx));
+                } else {
+                    let message = message.clone();
+                    view.update(cx, |_, cx| cx.emit(MessageAction::Delete(message))).ok();
+                }
+            }).icon(IconName::Trash).danger());
+        }
+        if context.can_manage && context.guild.is_some() {
+            let message = message.clone();
+            items.push(MenuItem::action("Delete From Here", move |_, cx| {
                 let message = message.clone();
-                view.update(cx, |_, cx| cx.emit(MessageAction::Delete(message))).ok();
-            }
-        }).icon(IconName::Trash).danger());
+                view.update(cx, |_, cx| cx.emit(MessageAction::DeleteFrom(message))).ok();
+            }).icon(IconName::Trash).danger());
+        }
     }
     items
 }

@@ -144,9 +144,12 @@ pub struct Moderation {
     pub kick: bool,
     pub ban: bool,
     pub timeout: bool,
+    /// Changing their nickname, or the bot's own.
+    pub nickname: bool,
 }
 
 impl Moderation {
+    /// Whether kicking, banning or timing out is allowed.
     pub fn any(self) -> bool {
         self.kick || self.ban || self.timeout
     }
@@ -155,7 +158,12 @@ impl Moderation {
 pub fn moderation(cache: &Cache, guild: Id<GuildMarker>, viewer: Id<UserMarker>, target: Id<UserMarker>) -> Moderation {
     let Some(server) = cache.guild(guild) else { return Moderation::default() };
     let owner = server.owner_id();
-    if target == viewer || target == owner {
+    let permissions = cache.permissions().root(viewer, guild).unwrap_or(Permissions::empty());
+    if target == viewer {
+        let nickname = permissions.intersects(Permissions::CHANGE_NICKNAME | Permissions::MANAGE_NICKNAMES);
+        return Moderation { nickname, ..Moderation::default() };
+    }
+    if target == owner {
         return Moderation::default();
     }
     let highest = |user: Id<UserMarker>| {
@@ -166,13 +174,13 @@ pub fn moderation(cache: &Cache, guild: Id<GuildMarker>, viewer: Id<UserMarker>,
     if viewer != owner && highest(viewer) <= highest(target) {
         return Moderation::default();
     }
-    let permissions = cache.permissions().root(viewer, guild).unwrap_or(Permissions::empty());
     // Timeouts can't be put on admins.
     let target_admin = cache.permissions().root(target, guild).is_ok_and(|permissions| permissions.contains(Permissions::ADMINISTRATOR));
     Moderation {
         kick: permissions.contains(Permissions::KICK_MEMBERS),
         ban: permissions.contains(Permissions::BAN_MEMBERS),
         timeout: permissions.contains(Permissions::MODERATE_MEMBERS) && !target_admin,
+        nickname: permissions.contains(Permissions::MANAGE_NICKNAMES),
     }
 }
 

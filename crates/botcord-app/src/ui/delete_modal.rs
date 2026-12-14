@@ -8,6 +8,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use crate::zoom::px;
 use jiff::tz::TimeZone;
+use twilight_model::id::{Id, marker::MessageMarker};
 
 use super::{avatar::Avatar, chat::Look};
 use crate::{messages::MessageStore, theme::ActiveColors};
@@ -15,19 +16,27 @@ use crate::{messages::MessageStore, theme::ActiveColors};
 pub struct DeleteModal {
     store: Entity<MessageStore>,
     message: Option<(Rc<ChatMessage>, Look)>,
+    /// For "Delete From Here": the message and all loaded after it.
+    bulk: Vec<Id<MessageMarker>>,
     focus: FocusHandle,
     tz: TimeZone,
 }
 
 impl DeleteModal {
     pub fn new(store: Entity<MessageStore>, cx: &mut Context<Self>) -> Self {
-        Self { store, message: None, focus: cx.focus_handle(), tz: TimeZone::system() }
+        Self { store, message: None, bulk: Vec::new(), focus: cx.focus_handle(), tz: TimeZone::system() }
     }
 
     pub fn show(&mut self, message: Rc<ChatMessage>, look: Look, window: &mut Window, cx: &mut Context<Self>) {
         self.message = Some((message, look));
+        self.bulk.clear();
         window.focus(&self.focus, cx);
         cx.notify();
+    }
+
+    pub fn show_bulk(&mut self, message: Rc<ChatMessage>, look: Look, ids: Vec<Id<MessageMarker>>, window: &mut Window, cx: &mut Context<Self>) {
+        self.show(message, look, window, cx);
+        self.bulk = ids;
     }
 
     fn close(&mut self, cx: &mut Context<Self>) {
@@ -38,7 +47,12 @@ impl DeleteModal {
 
     fn confirm(&mut self, cx: &mut Context<Self>) {
         if let Some((message, _)) = self.message.take() {
-            self.store.update(cx, |store, cx| store.delete(message.channel_id, message.id, cx));
+            let bulk = std::mem::take(&mut self.bulk);
+            if bulk.len() > 1 {
+                self.store.update(cx, |store, cx| store.delete_many(message.channel_id, bulk, cx));
+            } else {
+                self.store.update(cx, |store, cx| store.delete(message.channel_id, message.id, cx));
+            }
             cx.notify();
         }
     }
@@ -50,6 +64,12 @@ impl Render for DeleteModal {
             return div().into_any_element();
         };
         let c = cx.colors();
+        let count = self.bulk.len();
+        let (title, ask) = if count > 1 {
+            ("Delete Messages", format!("Are you sure you want to delete this message and the {} after it?", count - 1))
+        } else {
+            ("Delete Message", "Are you sure you want to delete this message?".to_owned())
+        };
         let text = match &message.body {
             Body::Text(text) => text.clone(),
             Body::System(text) => format!("{} {text}", message.author.name),
@@ -126,17 +146,17 @@ impl Render for DeleteModal {
             .child(
                 div()
                     .p_4()
-                    .child(div().text_size(px(20.)).font_weight(FontWeight::SEMIBOLD).child("Delete Message"))
-                    .child(div().mt_2().text_color(c.text_muted).child("Are you sure you want to delete this message?"))
+                    .child(div().text_size(px(20.)).font_weight(FontWeight::SEMIBOLD).child(title))
+                    .child(div().mt_2().text_color(c.text_muted).child(ask))
                     .child(preview)
-                    .child(
+                    .when(count <= 1, |this| this.child(
                         div()
                             .mt_4()
                             .text_size(px(12.))
                             .text_color(c.text_muted)
                             .child(div().text_color(c.success).font_weight(FontWeight::BOLD).child("PROTIP:"))
                             .child("You can hold down shift when clicking delete message to bypass this confirmation entirely."),
-                    ),
+                    )),
             )
             .child(
                 div()

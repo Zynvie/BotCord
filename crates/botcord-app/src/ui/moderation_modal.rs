@@ -19,6 +19,7 @@ pub enum Kind {
     Kick,
     Ban,
     Timeout,
+    Nickname,
 }
 
 /// How long a timeout lasts, in seconds.
@@ -43,6 +44,8 @@ struct Target {
     username: SharedString,
     avatar: Option<String>,
     server: SharedString,
+    /// Whether it's the bot itself, for changing its own nickname.
+    own: bool,
 }
 
 struct Modals(Entity<ModerationModal>);
@@ -97,13 +100,19 @@ impl ModerationModal {
         let name = look.as_ref().and_then(|look| look.name.clone()).unwrap_or_else(|| username.clone());
         let avatar = look.and_then(|look| look.avatar_url).or_else(|| account.map(|(_, avatar)| avatar_url(user, avatar, 64)));
         let server = cache.guild(guild).map_or_else(|| "the server".to_owned(), |guild| guild.name().to_owned());
-        self.target = Some(Target { kind, guild, user, name: name.into(), username: username.into(), avatar, server: server.into() });
+        let nick = cache.member(guild, user).and_then(|member| member.nick().map(str::to_owned)).unwrap_or_default();
+        let own = model.viewer() == Some(user);
+        let placeholder = cache.user(user).map(|user| user.global_name.clone().unwrap_or_else(|| user.name.clone())).unwrap_or_default();
+        self.target = Some(Target { kind, guild, user, name: name.into(), username: username.into(), avatar, server: server.into(), own });
         self.duration = 0;
         self.delete = 0;
         self.busy = false;
         self.error = None;
+        // The nickname box starts with the one they have.
+        let value = if kind == Kind::Nickname { nick } else { String::new() };
         self.reason.update(cx, |reason, cx| {
-            reason.set_value("", window, cx);
+            reason.set_value(value, window, cx);
+            reason.set_placeholder(if kind == Kind::Nickname { placeholder } else { String::new() }, window, cx);
             reason.focus(window, cx);
         });
         if kind == Kind::Timeout {
@@ -118,8 +127,47 @@ impl ModerationModal {
         }
     }
 
+    /// Saves `nick`, or with `None` goes back to their name.
+    fn save_nickname(&mut self, nick: Option<String>, cx: &mut Context<Self>) {
+        let Some(target) = &self.target else { return };
+        let Some(api) = self.session.read(cx).api() else { return };
+        if self.busy {
+            return;
+        }
+        let request = session::runtime().spawn(api.set_nickname(target.guild, target.user, target.own, nick));
+        self.busy = true;
+        self.error = None;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let result = request.await.map_err(|error| error.to_string()).and_then(|result| result.map_err(|error| match error {
+                session::ApiError::Forbidden => "The bot doesn't have permission to change this nickname.".to_owned(),
+                error => error.to_string(),
+            }));
+            this.update(cx, |this, cx| {
+                this.busy = false;
+                match result {
+                    Ok(()) => this.target = None,
+                    Err(error) => this.error = Some(format!("Couldn't change the nickname: {error}").into()),
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
     fn confirm(&mut self, cx: &mut Context<Self>) {
         let Some(target) = &self.target else { return };
+        if target.kind == Kind::Nickname {
+            let nick = self.reason.read(cx).value().trim().to_owned();
+            if nick.chars().count() > 32 {
+                self.error = Some("Nicknames can be at most 32 characters.".into());
+                cx.notify();
+                return;
+            }
+            self.save_nickname((!nick.is_empty()).then_some(nick), cx);
+            return;
+        }
         let Some(api) = self.session.read(cx).api() else { return };
         if self.busy {
             return;
@@ -134,11 +182,12 @@ impl ModerationModal {
                 let until = jiff::Timestamp::now().as_second() + DURATIONS[self.duration].1;
                 api.timeout(guild, user, Some(until))
             }
+            Kind::Nickname => return,
         };
         let what = match target.kind {
             Kind::Kick => "kick",
             Kind::Ban => "ban",
-            Kind::Timeout => "time out",
+            Kind::Timeout | Kind::Nickname => "time out",
         };
         self.busy = true;
         self.error = None;
@@ -183,7 +232,13 @@ impl Render for ModerationModal {
                 "Members who are in timeout are temporarily not allowed to chat or react in text channels, or to join voice.".to_owned(),
                 "Timeout",
             ),
+            Kind::Nickname => (
+                "Change Nickname".to_owned(),
+                if target.own { format!("How the bot shows up in {}.", target.server) } else { format!("How @{} shows up in {}.", target.username, target.server) },
+                "Save",
+            ),
         };
+        let nickname = target.kind == Kind::Nickname;
         let label = |text: &'static str| div().mt_4().mb_2().text_size(px(12.)).font_weight(FontWeight::BOLD).text_color(c.text_muted).child(text);
         let chip = |id: (&'static str, usize), text: &'static str, picked: bool| {
             div()
@@ -202,7 +257,7 @@ impl Render for ModerationModal {
                 .child(text)
         };
         let choices = match target.kind {
-            Kind::Kick => None,
+            Kind::Kick | Kind::Nickname => None,
             Kind::Ban => Some(
                 div()
                     .child(label("DELETE MESSAGE HISTORY"))
@@ -226,7 +281,23 @@ impl Render for ModerationModal {
         };
         // Discord's timeout endpoint takes a reason too, but BotCord's API
         // call doesn't send one yet, so it isn't asked for.
-        let reason = (target.kind != Kind::Timeout).then(|| div().child(label("REASON")).child(Input::new(&self.reason)));
+        let reason = match target.kind {
+            Kind::Timeout => None,
+            Kind::Nickname => Some(
+                div().child(label("NICKNAME")).child(Input::new(&self.reason)).child(
+                    div()
+                        .id("reset-nickname")
+                        .mt_2()
+                        .text_size(px(13.))
+                        .text_color(c.link)
+                        .cursor_pointer()
+                        .hover(|this| this.underline())
+                        .child("Reset Nickname")
+                        .on_click(cx.listener(|this, _, _, cx| this.save_nickname(None, cx))),
+                ),
+            ),
+            _ => Some(div().child(label("REASON")).child(Input::new(&self.reason))),
+        };
         let button = |id: &'static str, label: SharedString| {
             div().id(id).h(px(38.)).px_4().flex().items_center().rounded(px(8.)).cursor_pointer().font_weight(FontWeight::MEDIUM).text_size(px(14.)).child(label)
         };
@@ -267,7 +338,7 @@ impl Render for ModerationModal {
                     .child(button("moderation-cancel", "Cancel".into()).hover(|this| this.underline()).on_click(cx.listener(|this, _, _, cx| this.close(cx))))
                     .child(
                         button("moderation-confirm", if self.busy { "Working…".into() } else { action.into() })
-                            .bg(c.danger)
+                            .bg(if nickname { c.accent } else { c.danger })
                             .text_color(white())
                             .when(self.busy, |this| this.opacity(0.5))
                             .when(!self.busy, |this| this.hover(|this| this.opacity(0.85)))

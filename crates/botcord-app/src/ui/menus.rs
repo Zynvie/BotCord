@@ -56,6 +56,9 @@ impl UserMenu {
 
         if let (Some(guild), Some(cache), Some(viewer)) = (guild, cache, viewer) {
             let can = guilds::moderation(cache, guild, viewer, user);
+            if can.nickname {
+                items.push(MenuItem::action("Change Nickname", move |window, cx| moderation_modal::open(Kind::Nickname, guild, user, window, cx)).icon(IconName::Pencil));
+            }
             if can.any() {
                 items.push(MenuItem::Separator);
                 let now = jiff::Timestamp::now().as_second();
