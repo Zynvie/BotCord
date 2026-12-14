@@ -1122,7 +1122,7 @@ fn initials_tile(initials: SharedString) -> impl IntoElement {
 
 /// The username, with the badges after it in a small box, as in Discord.
 /// The box is taller than the line and hangs over it, so the line keeps its
-/// height; a little more room above keeps it off the display name.
+/// height.
 pub fn username_row(username: &str, badges: &[members::Badge], key: (&'static str, u64), cx: &App) -> impl IntoElement + use<> {
     let c = cx.colors();
     let (prefix, id) = key;
@@ -1151,7 +1151,7 @@ pub fn username_row(username: &str, badges: &[members::Badge], key: (&'static st
             }))
     });
     div()
-        .mt(px(if badges.is_empty() { 4. } else { 8. }))
+        .mt(px(4.))
         .h(px(20.))
         .flex()
         .items_center()
