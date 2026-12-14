@@ -259,6 +259,11 @@ pub struct Profile {
     pub banner_url: Option<String>,
     /// The colour shown when there's no banner, as 0xRRGGBB.
     pub accent_color: Option<u32>,
+    /// Servers both they and the bot are in, the open one first.
+    pub mutual: Vec<GuildSummary>,
+    /// A bot's description from its application. Bots can't read people's
+    /// bios.
+    pub bio: Option<String>,
 }
 
 /// What the REST API said about someone, for what the cache doesn't have.
@@ -267,6 +272,8 @@ pub struct Fetched {
     pub user: User,
     /// `None` if they aren't in the server (any more).
     pub member: Option<Member>,
+    /// For bots, their application's description.
+    pub bio: Option<String>,
 }
 
 /// The parts of a membership the profile uses, from the cache or the API.
@@ -342,6 +349,15 @@ pub fn profile(
     };
     let roles = all_roles.iter().filter(|role| member_roles.contains(&role.id)).map(chip).collect();
 
+    let mut mutual: Vec<GuildSummary> = cache
+        .iter()
+        .guilds()
+        .map(|cached| cached.id())
+        .filter(|id| *id == guild || cache.member(*id, user).is_some())
+        .filter_map(|id| guilds::guild(cache, id))
+        .collect();
+    mutual.sort_by_key(|summary| (summary.id != guild, summary.name.to_lowercase()));
+
     let owner = cache.guild(guild).is_some_and(|guild| guild.owner_id() == viewer);
     let can_manage = cache
         .permissions()
@@ -379,6 +395,8 @@ pub fn profile(
         // The gateway never sends these; only a fetched account has them.
         banner_url: fetched.and_then(|fetched| fetched.user.banner).map(|hash| banner_url(user, hash, 600)),
         accent_color: fetched.and_then(|fetched| fetched.user.accent_color),
+        mutual,
+        bio: fetched.and_then(|fetched| fetched.bio.clone()).filter(|bio| !bio.trim().is_empty()),
     })
 }
 

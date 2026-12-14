@@ -288,6 +288,22 @@ pub trait Api: Send + Sync + 'static {
     /// Sends someone a direct message from the bot.
     fn send_dm(&self, user: Id<UserMarker>, content: String) -> ApiFuture<Message>;
 
+    /// A bot's application description, which Discord shows as its bio.
+    /// `None` if it has none, or its application id isn't its user id
+    /// (true of some old bots).
+    fn bot_bio(&self, bot: Id<UserMarker>) -> ApiFuture<Option<String>> {
+        let request = self.raw(RawMethod::Get, format!("applications/{bot}/rpc"), None);
+        Box::pin(async move {
+            let response = request.await?;
+            if response.status != 200 {
+                return Ok(None);
+            }
+            let info: serde_json::Value =
+                serde_json::from_str(&response.body).map_err(|error| ApiError::Network(error.to_string()))?;
+            Ok(info["description"].as_str().map(str::to_owned))
+        })
+    }
+
     /// Gives a member a role.
     fn add_role(&self, guild: Id<GuildMarker>, user: Id<UserMarker>, role: Id<RoleMarker>) -> ApiFuture<()>;
 
@@ -590,6 +606,13 @@ impl Api for RecordingApi {
     fn add_role(&self, guild: Id<GuildMarker>, user: Id<UserMarker>, role: Id<RoleMarker>) -> ApiFuture<()> {
         let call = self.0.add_role(guild, user, role);
         record(ApiSource::App, "PUT", format!("guilds/{guild}/members/{user}/roles/{role}"), None, call, |()| (Some(204), None))
+    }
+
+    fn bot_bio(&self, bot: Id<UserMarker>) -> ApiFuture<Option<String>> {
+        let call = self.0.bot_bio(bot);
+        record(ApiSource::App, "GET", format!("applications/{bot}/rpc"), None, call, |bio| {
+            (Some(200), Some(serde_json::json!({ "description": bio }).to_string()))
+        })
     }
 
     fn raw(&self, method: RawMethod, path: String, body: Option<String>) -> ApiFuture<RawResponse> {

@@ -421,8 +421,8 @@ pub fn emoji_url(id: u64, animated: bool, size: u16) -> String {
     format!("{CDN}/emojis/{id}.{extension}?size={size}")
 }
 
-/// Splits text into plain parts and http(s) links.
-fn links(text: &str) -> Vec<Segment<'_>> {
+/// Splits text into plain parts and http(s) links, leaving mentions as typed.
+pub fn links(text: &str) -> Vec<Segment<'_>> {
     let mut out = Vec::new();
     let mut plain_start = 0;
     let mut i = 0;

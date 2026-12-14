@@ -21,17 +21,23 @@ use twilight_model::id::{
     marker::{GuildMarker, RoleMarker, UserMarker},
 };
 
-use super::avatar::{Avatar, fallback_color};
+use super::{
+    avatar::{Avatar, fallback_color},
+    rich_text::RichText,
+    tooltip::{Tooltip, TooltipExt as _},
+};
 use crate::{
     assets::LOGO,
     session::{MembersChanged, SessionModel},
     theme::ActiveColors,
 };
 
-const WIDTH: Pixels = px(300.);
+const WIDTH: Pixels = px(340.);
 const CARD_RADIUS: Pixels = px(10.);
-const BANNER_HEIGHT: Pixels = px(105.);
-const AVATAR_SIZE: Pixels = px(80.);
+const BANNER_HEIGHT: Pixels = px(120.);
+const AVATAR_SIZE: Pixels = px(84.);
+/// How many lines of a bio show before "View Full Bio".
+const BIO_LINES: usize = 3;
 /// The ring of card colour around the avatar.
 const AVATAR_RING: Pixels = px(6.);
 
@@ -62,6 +68,7 @@ struct Opened {
     adding_role: Option<Id<RoleMarker>>,
     role_error: Option<SharedString>,
     dm: DmState,
+    full_bio: bool,
 }
 
 /// What the REST API had to say about someone.
@@ -143,6 +150,7 @@ impl ProfilePopout {
             adding_role: None,
             role_error: None,
             dm: DmState::Idle,
+            full_bio: false,
         });
         if !same {
             self.dm.update(cx, |dm, cx| dm.set_value("", window, cx));
@@ -188,6 +196,7 @@ impl ProfilePopout {
         let cached = model.cache().is_some_and(|cache| cache.member(guild, user).is_some());
         self.fetched.insert(key, Fetch::Loading);
         let account = session::runtime().spawn(api.user(user));
+        let bio_api = api.clone();
         let member = (!cached).then(|| session::runtime().spawn(api.member(guild, user)));
         cx.spawn_in(window, async move |this, cx| {
             let account = account.await.map_err(|error| ApiError::Network(error.to_string())).and_then(|r| r);
@@ -195,8 +204,15 @@ impl ProfilePopout {
                 Some(member) => member.await.map_err(|error| ApiError::Network(error.to_string())).and_then(|r| r),
                 None => Ok(None),
             };
+            // Only bots have a bio a bot can read: their application's description.
+            let bio = match &account {
+                Ok(account) if account.bot => {
+                    session::runtime().spawn(bio_api.bot_bio(account.id)).await.ok().and_then(Result::ok).flatten()
+                }
+                _ => None,
+            };
             let fetch = match (account, member) {
-                (Ok(user), Ok(member)) => Fetch::Done(Box::new(Fetched { user, member })),
+                (Ok(user), Ok(member)) => Fetch::Done(Box::new(Fetched { user, member, bio })),
                 (Err(error), _) | (_, Err(error)) => {
                     tracing::warn!(%error, "couldn't load a profile");
                     Fetch::Failed(error.to_string().into())
@@ -426,8 +442,12 @@ impl ProfilePopout {
 
     fn render_body(&self, profile: &Profile, opened: &Opened, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let c = cx.colors();
-        let status = profile.presence.and_then(status_color);
 
+        // Offline is a hollow grey ring, like Discord's.
+        let status = profile.presence.map(|presence| match status_color(presence) {
+            Some(color) => div().size(px(16.)).rounded_full().bg(color),
+            None => div().size(px(16.)).rounded_full().border(px(4.)).border_color(rgb(0x82838b)),
+        });
         let avatar = div()
             .relative()
             .mt(-(AVATAR_SIZE / 2. + AVATAR_RING))
@@ -438,26 +458,26 @@ impl ProfilePopout {
             .items_center()
             .justify_center()
             .child(Avatar::new(profile.avatar_url.clone(), profile.name.clone(), profile.id.get()).size(AVATAR_SIZE))
-            .when_some(status, |this, color| {
+            .when_some(status, |this, dot| {
                 this.child(
                     div()
                         .absolute()
-                        .right(px(2.))
-                        .bottom(px(2.))
+                        .right(px(3.))
+                        .bottom(px(3.))
                         .size(px(26.))
                         .rounded_full()
                         .bg(c.card)
                         .flex()
                         .items_center()
                         .justify_center()
-                        .child(div().size(px(16.)).rounded_full().bg(color)),
+                        .child(dot),
                 )
             });
 
         let bubble = profile.activity.clone().map(|activity| {
             div()
                 .absolute()
-                .left(px(112.))
+                .left(px(120.))
                 .top(px(-14.))
                 .right(px(16.))
                 .px_3()
@@ -470,11 +490,11 @@ impl ProfilePopout {
         });
 
         let name = div()
-            .mt(px(10.))
+            .mt(px(12.))
             .flex()
             .items_center()
             .gap(px(6.))
-            .child(div().min_w_0().truncate().text_size(px(20.)).font_weight(FontWeight::BOLD).child(profile.name.clone()))
+            .child(div().min_w_0().truncate().text_size(px(20.)).line_height(px(24.)).font_weight(FontWeight::BOLD).child(profile.name.clone()))
             .when(profile.bot, |this| this.child(super::member_list::app_tag()));
 
         div()
@@ -484,20 +504,104 @@ impl ProfilePopout {
             .child(avatar)
             .children(bubble)
             .child(name)
-            .child(div().mt(px(2.)).text_size(px(14.)).text_color(c.text_muted).child(profile.username.clone()))
-            .child(
-                div()
-                    .mt(px(14.))
-                    .p_3()
-                    .rounded(px(8.))
-                    .bg(c.chat)
-                    .flex()
-                    .flex_col()
-                    .gap_3()
-                    .child(self.render_dates(profile, cx))
-                    .child(self.render_roles(profile, opened, cx)),
-            )
+            .child(div().mt(px(4.)).text_size(px(14.)).child(profile.username.clone()))
+            .child(self.render_mutual(profile, cx))
+            .children(self.render_bio(profile, opened, cx))
+            // Discord keeps this for the full profile; BotCord has no full
+            // profile, so it stays on the card.
+            .child(div().mt(px(14.)).p_3().rounded(px(8.)).bg(c.chat).child(self.render_dates(profile, cx)))
+            .child(self.render_roles(profile, opened, cx))
             .child(self.render_dm(opened, window, cx))
+    }
+
+    /// The servers they share with the bot: a few icons, then the count.
+    fn render_mutual(&self, profile: &Profile, cx: &App) -> impl IntoElement {
+        let c = cx.colors();
+        let count = profile.mutual.len();
+        let names = profile.mutual.iter().map(|guild| guild.name.as_str()).collect::<Vec<_>>().join(", ");
+        let icons = profile.mutual.iter().take(3).enumerate().map(|(ix, guild)| {
+            let initials: SharedString = guilds::initials(&guild.name).into();
+            let icon = match guild.icon_url.clone() {
+                Some(url) => img(url)
+                    .size_full()
+                    .rounded_full()
+                    .object_fit(ObjectFit::Cover)
+                    .with_fallback({
+                        let initials = initials.clone();
+                        move || initials_tile(initials.clone()).into_any_element()
+                    })
+                    .into_any_element(),
+                None => initials_tile(initials).into_any_element(),
+            };
+            // Each overlaps the one before, with a ring of card colour between.
+            div()
+                .size(px(20.))
+                .flex_none()
+                .when(ix > 0, |this| this.ml(px(-6.)))
+                .rounded_full()
+                .border_2()
+                .border_color(c.card)
+                .bg(c.card)
+                .overflow_hidden()
+                .child(icon)
+        });
+        let text = if count == 1 { "1 Mutual Server".to_owned() } else { format!("{count} Mutual Servers") };
+        div()
+            .id("profile-mutual")
+            .mt(px(12.))
+            .flex()
+            .items_center()
+            .gap(px(6.))
+            .text_size(px(14.))
+            .text_color(c.text_muted)
+            .child(div().flex().items_center().children(icons))
+            .child(text)
+            .with_tooltip("profile-mutual-tip", Tooltip::text(names))
+    }
+
+    /// A bot's description, cut to a few lines with a way to read the rest.
+    fn render_bio(&self, profile: &Profile, opened: &Opened, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+        let bio = profile.bio.as_deref()?;
+        let c = cx.colors();
+        let long = bio.lines().count() > BIO_LINES || bio.chars().count() > 120;
+        let mut text = RichText::new(SharedString::from(format!("profile-bio-{}", profile.id)));
+        for segment in messages::links(bio) {
+            text = match segment {
+                messages::Segment::Link(url) => text.link(url, url.to_owned()),
+                messages::Segment::Text(plain) => text.text(plain),
+                _ => text,
+            };
+        }
+        let body = div().text_size(px(14.)).line_height(px(18.)).child(text);
+        Some(
+            div()
+                .mt(px(12.))
+                .child(if opened.full_bio || !long {
+                    body.into_any_element()
+                } else {
+                    // A height of so many lines: clamping doesn't reach into the text's own element.
+                    body.max_h(px(18.) * BIO_LINES as f32).overflow_hidden().into_any_element()
+                })
+                .when(long, |this| {
+                    this.child(
+                        div()
+                            .id("profile-full-bio")
+                            .mt(px(10.))
+                            .text_size(px(14.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .cursor_pointer()
+                            .hover(|style| style.underline())
+                            .child(if opened.full_bio { "Show Less" } else { "View Full Bio" })
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                if let Some(opened) = &mut this.opened {
+                                    opened.full_bio = !opened.full_bio;
+                                    cx.notify();
+                                }
+                            })),
+                    )
+                })
+                .text_color(c.text),
+        )
     }
 
     fn render_dates(&self, profile: &Profile, cx: &App) -> impl IntoElement {
@@ -508,7 +612,7 @@ impl ProfilePopout {
         let initials: SharedString = guilds::initials(&guild.name).into();
         let server_icon = match guild.icon_url.clone() {
             Some(url) => img(url)
-                .size(px(18.))
+                .size_full()
                 .rounded(px(6.))
                 .object_fit(ObjectFit::Cover)
                 .with_fallback({
@@ -518,13 +622,14 @@ impl ProfilePopout {
                 .into_any_element(),
             None => initials_tile(initials).into_any_element(),
         };
+        let server_icon = div().size(px(18.)).flex_none().child(server_icon);
 
         let date = |icon: AnyElement, text: String| {
             div().flex().items_center().gap(px(6.)).child(icon).child(text)
         };
 
         div()
-            .child(section_title("Member since", cx))
+            .child(div().text_size(px(12.)).font_weight(FontWeight::SEMIBOLD).text_color(c.text_muted).child("Member Since"))
             .child(
                 div()
                     .mt_2()
@@ -535,7 +640,7 @@ impl ProfilePopout {
                     .child(date(svg().path(LOGO).size(px(18.)).text_color(c.text).into_any_element(), created))
                     .when_some(joined, |this, joined| {
                         this.child(div().size(px(4.)).rounded_full().bg(c.text_muted.opacity(0.6)))
-                            .child(date(server_icon, joined))
+                            .child(date(server_icon.into_any_element(), joined))
                     }),
             )
     }
@@ -584,10 +689,27 @@ impl ProfilePopout {
                 })
         });
 
+        // Without roles, Discord offers "+ Add role" in words.
+        let add_words = (can_add && profile.roles.is_empty()).then(|| {
+            div()
+                .id("add-role-words")
+                .flex()
+                .items_center()
+                .gap_1()
+                .text_size(px(14.))
+                .text_color(c.text_muted)
+                .cursor_pointer()
+                .hover(|style| style.text_color(c.text))
+                .on_click(cx.listener(|this, _, _, cx| this.toggle_roles(cx)))
+                .child(Icon::new(if opened.picking_role { IconName::Minus } else { IconName::Plus }).size(px(16.)))
+                .child("Add role")
+        });
+        let add = add.filter(|_| !profile.roles.is_empty());
         div()
+            .mt(px(14.))
             .when(!profile.roles.is_empty() || can_add, |this| {
                 this.child(section_title("Roles", cx))
-                    .child(div().mt_2().flex().flex_wrap().gap_1().children(chips).children(add))
+                    .child(div().mt_2().flex().flex_wrap().gap_1().children(chips).children(add).children(add_words))
             })
             .children(picker)
     }
@@ -678,8 +800,8 @@ pub fn status_color(presence: Presence) -> Option<Hsla> {
     }
 }
 
-fn section_title(text: &'static str, cx: &App) -> impl IntoElement {
-    div().text_size(px(12.)).font_weight(FontWeight::SEMIBOLD).text_color(cx.colors().text_muted).child(text)
+fn section_title(text: &'static str, _cx: &App) -> impl IntoElement {
+    div().text_size(px(14.)).font_weight(FontWeight::SEMIBOLD).child(text)
 }
 
 fn role_chip(role: &RoleChip, cx: &App) -> Div {
@@ -691,8 +813,10 @@ fn role_chip(role: &RoleChip, cx: &App) -> Div {
         .flex()
         .items_center()
         .gap(px(6.))
-        .rounded(px(6.))
+        .rounded(px(8.))
         .bg(c.selected)
+        .border_1()
+        .border_color(c.border)
         .text_size(px(12.))
         .font_weight(FontWeight::MEDIUM)
         .child(div().flex_none().size(px(10.)).rounded_full().bg(dot))
@@ -702,9 +826,9 @@ fn role_chip(role: &RoleChip, cx: &App) -> Div {
 /// A server without an icon, as a tiny version of its tile.
 fn initials_tile(initials: SharedString) -> impl IntoElement {
     div()
-        .size(px(18.))
+        .size_full()
         .flex_none()
-        .rounded(px(6.))
+        .rounded_full()
         .bg(rgb(0x6d74e8))
         .text_color(white())
         .text_size(px(8.))
