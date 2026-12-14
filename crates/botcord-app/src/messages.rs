@@ -674,7 +674,7 @@ mod tests {
         ChatMessage {
             id: Id::new(id),
             channel_id: Id::new(1),
-            author: Author { id: Id::new(1), name: "someone".into(), avatar_url: String::new(), bot: false },
+            author: Author { id: Id::new(1), name: "someone".into(), avatar_url: String::new(), bot: false, verified: false },
             body: Body::Text(text.into()),
             timestamp: 0,
             edited: false,

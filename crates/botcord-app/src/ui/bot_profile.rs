@@ -168,7 +168,7 @@ impl BotProfile {
 }
 
 fn account_user(account: &SavedAccount) -> BotUser {
-    BotUser { id: account.id, name: account.name.clone(), username: account.name.clone(), avatar: account.avatar.clone() }
+    BotUser { id: account.id, name: account.name.clone(), username: account.name.clone(), avatar: account.avatar.clone(), verified: account.verified }
 }
 
 impl Render for BotProfile {
@@ -184,7 +184,7 @@ impl Render for BotProfile {
         let mut accounts = model.accounts.clone();
         // The bot in use is always listed, even if saving it failed.
         if !accounts.iter().any(|account| account.id == user.id) {
-            accounts.insert(0, SavedAccount { id: user.id, name: user.name.clone(), avatar: user.avatar.clone(), presence: presence.clone() });
+            accounts.insert(0, SavedAccount { id: user.id, name: user.name.clone(), avatar: user.avatar.clone(), verified: user.verified, presence: presence.clone() });
         }
 
         let row = |id: &'static str, icon: AnyElement, label: SharedString, open: Option<bool>| {
@@ -425,7 +425,7 @@ impl Render for BotProfile {
         let names = div()
             .px_4()
             .pb_3()
-            .child(div().flex().items_center().gap_1().child(div().text_size(px(20.)).font_weight(FontWeight::BOLD).truncate().child(user.name.clone())).child(app_tag()))
+            .child(div().flex().items_center().gap_1().child(div().text_size(px(20.)).font_weight(FontWeight::BOLD).truncate().child(user.name.clone())).child(app_tag(user.verified, "bot-profile-app-tag")))
             .child(div().text_size(px(13.)).text_color(c.text_muted).child(user.username.clone()));
         let card = div()
             .mx_3()

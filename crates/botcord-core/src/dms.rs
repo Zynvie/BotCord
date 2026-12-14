@@ -23,6 +23,8 @@ pub struct DmChannel {
     pub avatar: Option<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub bot: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub verified: bool,
     /// The newest message in it, for the order of the list.
     #[serde(default)]
     pub last_message: u64,
@@ -37,6 +39,7 @@ impl DmChannel {
             username: user.name.clone(),
             avatar: user.avatar.map(|hash| hash.to_string()),
             bot: user.bot,
+            verified: crate::members::verified_bot(user),
             last_message: 0,
         }
     }

@@ -549,7 +549,7 @@ impl ChatView {
         // key should start it again.
         self.typing_sent = None;
         let Status::Ready(user) = &self.session.read(cx).status else { return };
-        let author = Author { id: Id::new(user.id), name: user.name.clone(), avatar_url: user.avatar_url(128), bot: true };
+        let author = Author { id: Id::new(user.id), name: user.name.clone(), avatar_url: user.avatar_url(128), bot: true, verified: user.verified };
         let content = self.with_emoji(content, cx);
         let reply = self.replying.take().map(|replying| {
             let original = &replying.message;
@@ -1552,9 +1552,9 @@ impl MessagesView {
                 _ => Vec::new(),
             };
             let owner = thread.as_ref().and_then(|thread| thread.owner).map(|owner| {
-                let cached = model.cache().and_then(|cache| cache.user(owner).map(|user| (user.name.clone(), user.global_name.clone(), user.avatar, user.bot)));
-                let (name, global, avatar, bot) = cached.unwrap_or_else(|| ("Someone".into(), None, None, false));
-                let author = Author { id: owner, name: global.unwrap_or(name), avatar_url: messages::avatar_url(owner, avatar, 64), bot };
+                let cached = model.cache().and_then(|cache| cache.user(owner).map(|user| (user.name.clone(), user.global_name.clone(), user.avatar, user.bot, members::verified_bot(&user))));
+                let (name, global, avatar, bot, verified) = cached.unwrap_or_else(|| ("Someone".into(), None, None, false, false));
+                let author = Author { id: owner, name: global.unwrap_or(name), avatar_url: messages::avatar_url(owner, avatar, 64), bot, verified };
                 look(&author, self.guild, &self.session, cx)
             });
             ThreadIntro { name: channel.name.clone().into(), parent: parent_channel.map(|(name, _)| name.into()), forum, tags, owner }
@@ -2377,7 +2377,7 @@ fn message_row(
                         .hover(|this| this.underline())
                         .child(author_look.name.clone()),
                 )
-                .when(author.bot, |this| this.child(app_badge(cx)))
+                .when(author.bot, |this| this.child(super::member_list::app_tag(author.verified, ("message-app-tag", message.id.get()))))
                 .child(timestamp(messages::format_timestamp(message.timestamp, now, tz), cx)),
         )
         .child(content)
@@ -3246,17 +3246,6 @@ fn send_failed(message: &ChatMessage, error: SharedString, store: Entity<Message
 
 fn timestamp(text: String, cx: &App) -> impl IntoElement {
     div().text_size(px(12.)).text_color(cx.colors().text_muted).child(text)
-}
-
-fn app_badge(cx: &App) -> impl IntoElement {
-    div()
-        .px(px(4.))
-        .rounded(px(4.))
-        .bg(cx.colors().accent)
-        .text_size(px(10.))
-        .font_weight(FontWeight::SEMIBOLD)
-        .text_color(white())
-        .child("APP")
 }
 
 fn placeholder(text: String, cx: &App) -> impl IntoElement {

@@ -125,6 +125,7 @@ pub struct BotUser {
     pub name: String,
     pub username: String,
     pub avatar: Option<String>,
+    pub verified: bool,
 }
 
 impl BotUser {
@@ -141,6 +142,7 @@ impl From<&CurrentUser> for BotUser {
             name: user.global_name.clone().unwrap_or_else(|| user.name.clone()),
             username: user.name.clone(),
             avatar: user.avatar.map(|hash| hash.to_string()),
+            verified: user.public_flags.is_some_and(|flags| flags.contains(twilight_model::user::UserFlags::VERIFIED_BOT)),
         }
     }
 }

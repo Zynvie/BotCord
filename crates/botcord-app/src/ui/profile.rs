@@ -591,7 +591,7 @@ impl ProfilePopout {
             .items_center()
             .gap(px(6.))
             .child(div().min_w_0().truncate().text_size(px(20.)).line_height(px(24.)).font_weight(FontWeight::BOLD).child(profile.name.clone()))
-            .when(profile.bot, |this| this.child(super::member_list::app_tag()));
+            .when(profile.bot, |this| this.child(super::member_list::app_tag(profile.verified, ("profile-app-tag", profile.id.get()))));
 
         div()
             .relative()

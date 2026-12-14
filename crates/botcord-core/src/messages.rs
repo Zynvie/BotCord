@@ -29,6 +29,8 @@ pub struct Author {
     pub name: String,
     pub avatar_url: String,
     pub bot: bool,
+    /// A bot Discord has verified, shown with a check in its APP tag.
+    pub verified: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -145,7 +147,7 @@ fn author(message: &Message) -> Author {
         (Some(hash), Some(guild)) => member_avatar_url(guild, user.id, hash, 128),
         _ => avatar_url(user.id, user.avatar, 128),
     };
-    Author { id: user.id, name, avatar_url, bot: user.bot }
+    Author { id: user.id, name, avatar_url, bot: user.bot, verified: crate::members::verified_bot(user) }
 }
 
 /// An emoji a message was reacted with.
@@ -760,7 +762,7 @@ mod tests {
         ChatMessage {
             id: Id::new(1),
             channel_id: Id::new(1),
-            author: Author { id: Id::new(author), name: "someone".into(), avatar_url: String::new(), bot: false },
+            author: Author { id: Id::new(author), name: "someone".into(), avatar_url: String::new(), bot: false, verified: false },
             body: Body::Text("hi".into()),
             timestamp,
             edited: false,

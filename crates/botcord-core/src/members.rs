@@ -6,7 +6,7 @@ use std::cmp::Reverse;
 use twilight_model::{
     gateway::presence::{Activity, ActivityType, Status},
     guild::{Member, Permissions},
-    user::User,
+    user::{User, UserFlags},
     util::ImageHash,
     id::{
         Id,
@@ -51,8 +51,55 @@ pub struct MemberEntry {
     /// The color of their highest colored role, as 0xRRGGBB.
     pub color: Option<u32>,
     pub bot: bool,
+    pub verified: bool,
     /// `None` without the Presence intent: nobody's status is known.
     pub presence: Option<Presence>,
+    /// What shows under their name: their custom status, else what they're
+    /// doing.
+    pub activity: Option<ActivityLine>,
+}
+
+/// The line under a name in the member list, like "Playing **Minecraft**".
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActivityLine {
+    /// "Playing", "Listening to" and so on; empty for a custom status.
+    pub verb: &'static str,
+    /// The custom status, or the game or app's name, which goes in bold.
+    pub text: String,
+}
+
+/// Whether Discord has verified this bot.
+pub fn verified_bot(user: &User) -> bool {
+    user.bot && user.public_flags.is_some_and(|flags| flags.contains(UserFlags::VERIFIED_BOT))
+}
+
+/// Whether the cache knows `user` as a verified bot, the bot itself
+/// included.
+pub fn verified(cache: &Cache, user: Id<UserMarker>) -> bool {
+    match cache.user(user) {
+        Some(cached) => verified_bot(&cached),
+        None => cache.current_user().is_some_and(|me| {
+            me.id == user && me.bot && me.public_flags.is_some_and(|flags| flags.contains(UserFlags::VERIFIED_BOT))
+        }),
+    }
+}
+
+/// The member list's line for someone's activities.
+pub fn activity_line(activities: &[Activity]) -> Option<ActivityLine> {
+    if let Some(text) = custom_status(activities) {
+        return Some(ActivityLine { verb: "", text });
+    }
+    activities.iter().find_map(|activity| {
+        let verb = match activity.kind {
+            ActivityType::Playing => "Playing",
+            ActivityType::Streaming => "Streaming",
+            ActivityType::Listening => "Listening to",
+            ActivityType::Watching => "Watching",
+            ActivityType::Competing => "Competing in",
+            _ => return None,
+        };
+        (!activity.name.trim().is_empty()).then(|| ActivityLine { verb, text: activity.name.clone() })
+    })
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -130,13 +177,12 @@ pub fn member_list(
                 Some(hash) => member_avatar_url(guild, id, hash, 64),
                 None => avatar_url(id, user.avatar, 64),
             };
-            let presence = presences.then(|| {
-                cache
-                    .presence(guild, id)
-                    .map_or(Presence::Offline, |presence| Presence::from_status(presence.status()))
-            });
+            let cached = presences.then(|| cache.presence(guild, id)).flatten();
+            let presence = presences.then(|| cached.as_ref().map_or(Presence::Offline, |presence| Presence::from_status(presence.status())));
+            // Offline people show no activity, as on Discord.
+            let activity = cached.as_ref().filter(|_| presence != Some(Presence::Offline)).and_then(|presence| activity_line(presence.activities()));
             Some(ListMember {
-                entry: MemberEntry { id, name, avatar_url, color: None, bot: user.bot, presence },
+                entry: MemberEntry { id, name, avatar_url, color: None, bot: user.bot, verified: verified_bot(&user), presence, activity },
                 roles: member.roles().to_vec(),
             })
         })
@@ -205,6 +251,7 @@ pub struct Person {
     pub username: String,
     pub avatar_url: String,
     pub bot: bool,
+    pub verified: bool,
     pub servers: Vec<String>,
 }
 
@@ -234,7 +281,7 @@ pub fn find_people(cache: &Cache, order: &[Id<GuildMarker>], query: &str, viewer
                 }
             }).min();
             let Some(rank) = rank else { continue };
-            found.push((rank, Person { id, name, username: user.name.clone(), avatar_url: avatar_url(id, user.avatar, 64), bot: user.bot, servers: Vec::new() }));
+            found.push((rank, Person { id, name, username: user.name.clone(), avatar_url: avatar_url(id, user.avatar, 64), bot: user.bot, verified: verified_bot(&user), servers: Vec::new() }));
         }
     }
     found.sort_by(|(a, x), (b, y)| a.cmp(b).then_with(|| x.name.to_lowercase().cmp(&y.name.to_lowercase())));
@@ -335,6 +382,7 @@ pub struct Profile {
     pub username: String,
     pub avatar_url: String,
     pub bot: bool,
+    pub verified: bool,
     /// `None` without the Presence intent.
     pub presence: Option<Presence>,
     /// Their custom status, with its emoji if it's a plain one.
@@ -491,6 +539,7 @@ pub fn profile(
         username,
         avatar_url,
         bot: account.bot,
+        verified: verified_bot(account),
         presence,
         custom_status,
         activities,
@@ -583,7 +632,9 @@ mod tests {
                 avatar_url: String::new(),
                 color: None,
                 bot: false,
+                verified: false,
                 presence,
+                activity: None,
             },
             roles: roles.iter().map(|id| Id::new(*id)).collect(),
         }
@@ -654,6 +705,14 @@ mod tests {
             Some("exams")
         );
         assert_eq!(custom_status(&[activity(ActivityType::Playing, "/help", None, None)]), None);
+        let line = activity_line(&[activity(ActivityType::Listening, "Spotify", Some("Song"), None)]).unwrap();
+        assert_eq!((line.verb, line.text.as_str()), ("Listening to", "Spotify"));
+        let line = activity_line(&[
+            activity(ActivityType::Playing, "Minecraft", None, None),
+            activity(ActivityType::Custom, "Custom Status", None, Some("exams")),
+        ])
+        .unwrap();
+        assert_eq!((line.verb, line.text.as_str()), ("", "exams"));
     }
 
     #[test]

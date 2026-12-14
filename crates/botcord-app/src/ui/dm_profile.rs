@@ -209,7 +209,7 @@ fn header(dm: &DmChannel, presence: Option<Presence>, cx: &App) -> impl IntoElem
                 .items_center()
                 .gap_2()
                 .child(div().min_w_0().truncate().text_size(px(20.)).font_weight(FontWeight::BOLD).child(dm.name.clone()))
-                .when(dm.bot, |this| this.child(app_tag())),
+                .when(dm.bot, |this| this.child(app_tag(dm.verified, ("dm-profile-app-tag", dm.user)))),
         )
         .child(div().text_size(px(14.)).text_color(c.text_muted).child(dm.username.clone()))
 }

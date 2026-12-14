@@ -2,7 +2,8 @@ use std::{rc::Rc, time::Duration};
 
 use botcord_core::members::{self, MemberEntry, MemberRow, Presence};
 use gpui_kit::component::scroll::{Scrollbar, ScrollbarMode};
-use gpui_kit::component::window_corner_radii;
+use gpui_kit::assets::IconName;
+use gpui_kit::component::{Icon, window_corner_radii};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use twilight_model::id::{
@@ -17,6 +18,7 @@ use super::{
     menus::UserMenu,
     profile::{self, ProfilePopout},
     rich_text::RichText,
+    tooltip::{Side, Tooltip, TooltipExt as _},
 };
 use crate::{
     session::{MembersChanged, SessionModel},
@@ -255,20 +257,47 @@ fn member_row(
                         .flex_1()
                         .min_w_0()
                         .flex()
-                        .items_center()
-                        .gap_1()
+                        .flex_col()
                         .child(
                             div()
                                 .min_w_0()
-                                .truncate()
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_size(px(15.))
-                                .text_color(name_color)
-                                .child(member.name.clone()),
+                                .flex()
+                                .items_center()
+                                .gap_1()
+                                .child(
+                                    div()
+                                        .min_w_0()
+                                        .truncate()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_size(px(15.))
+                                        .line_height(px(20.))
+                                        .text_color(name_color)
+                                        .child(member.name.clone()),
+                                )
+                                .when(member.bot, |this| this.child(app_tag(member.verified, ("member-app-tag", member.id.get())))),
                         )
-                        .when(member.bot, |this| this.child(app_tag())),
+                        .when_some(member.activity.as_ref(), |this, activity| this.child(activity_line(activity, cx))),
                 ),
         )
+}
+
+/// What they're up to, under their name: "Playing **Minecraft**", or their
+/// custom status.
+fn activity_line(activity: &members::ActivityLine, cx: &App) -> impl IntoElement {
+    let c = cx.colors();
+    div()
+        .min_w_0()
+        .truncate()
+        .text_size(px(12.))
+        .line_height(px(16.))
+        .text_color(c.text_muted)
+        .child(if activity.verb.is_empty() {
+            StyledText::new(activity.text.clone())
+        } else {
+            let text = format!("{} {}", activity.verb, activity.text);
+            let bold = HighlightStyle { font_weight: Some(FontWeight::SEMIBOLD), ..Default::default() };
+            StyledText::new(text.clone()).with_highlights([(activity.verb.len() + 1..text.len(), bold)])
+        })
 }
 
 /// Their picture with a status dot cut into its bottom-right corner.
@@ -297,20 +326,29 @@ fn avatar_with_status(member: &MemberEntry, cx: &App) -> impl IntoElement {
         })
 }
 
-/// The small "APP" badge Discord puts after bots' names.
-pub fn app_tag() -> impl IntoElement {
-    div()
+/// The small "APP" badge Discord puts after bots' names, with a check for
+/// bots Discord has verified. `id` must be unique on screen, for the
+/// tooltip.
+pub fn app_tag(verified: bool, id: impl Into<ElementId>) -> AnyElement {
+    let tag = div()
         .flex_none()
         .px(px(4.))
         .h(px(15.))
         .flex()
         .items_center()
+        .gap(px(2.))
         .rounded(px(4.))
         .bg(rgb(0x5865f2))
         .text_color(white())
         .text_size(px(10.))
         .font_weight(FontWeight::SEMIBOLD)
-        .child("APP")
+        .when(verified, |this| this.pl(px(2.)).child(Icon::new(IconName::Check).size(px(11.)).text_color(white())))
+        .child("APP");
+    if verified {
+        tag.with_tooltip(id, Tooltip::text("Verified App").side(Side::Top)).into_any_element()
+    } else {
+        tag.into_any_element()
+    }
 }
 
 /// Explains why only some members are listed without Server Members.

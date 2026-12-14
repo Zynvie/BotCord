@@ -81,7 +81,7 @@ impl Render for ManageAccountsModal {
         let mut accounts: Vec<BotUser> = model
             .accounts
             .iter()
-            .map(|account| BotUser { id: account.id, name: account.name.clone(), username: account.name.clone(), avatar: account.avatar.clone() })
+            .map(|account| BotUser { id: account.id, name: account.name.clone(), username: account.name.clone(), avatar: account.avatar.clone(), verified: account.verified })
             .collect();
         // The bot in use is always listed, even if saving it failed.
         if let Some(user) = &current
@@ -114,7 +114,7 @@ impl Render for ManageAccountsModal {
                     div()
                         .flex_1()
                         .min_w_0()
-                        .child(div().flex().items_center().gap_1().child(div().truncate().font_weight(FontWeight::SEMIBOLD).child(account.name.clone())).child(app_tag()))
+                        .child(div().flex().items_center().gap_1().child(div().truncate().font_weight(FontWeight::SEMIBOLD).child(account.name.clone())).child(app_tag(account.verified, ("manage-app-tag", account.id))))
                         .child(div().text_size(px(12.)).text_color(if is_current { c.success } else { c.text_muted }).child(if is_current { "Active account" } else { "Saved" })),
                 )
                 .child(

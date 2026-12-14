@@ -304,7 +304,7 @@ impl SessionModel {
             };
             let id = user.id;
             let previous = this.read_with(cx, |this, _| this.accounts.iter().find(|account| account.id == id).map(|account| account.presence.clone())).ok().flatten();
-            let saved = SavedAccount { id, name: user.name.clone(), avatar: user.avatar.clone(), presence: previous.unwrap_or_default() };
+            let saved = SavedAccount { id, name: user.name.clone(), avatar: user.avatar.clone(), verified: user.verified, presence: previous.unwrap_or_default() };
             let stored = session::runtime()
                 .spawn_blocking(move || -> Result<Accounts, accounts::AccountsError> {
                     accounts::save_token(saved.id, &token)?;
@@ -483,9 +483,9 @@ impl SessionModel {
                 let mut dm = match recipient {
                     Some(recipient) => DmChannel::new(channel.id.get(), &recipient),
                     None => {
-                        let cached = this.cache().and_then(|cache| cache.user(user).map(|user| (user.name.clone(), user.global_name.clone(), user.avatar, user.bot)));
-                        let (username, global, avatar, bot) = cached.unwrap_or_else(|| (user.to_string(), None, None, false));
-                        DmChannel { channel: channel.id.get(), user: user.get(), name: global.unwrap_or_else(|| username.clone()), username, avatar: avatar.map(|hash| hash.to_string()), bot, last_message: 0 }
+                        let cached = this.cache().and_then(|cache| cache.user(user).map(|user| (user.name.clone(), user.global_name.clone(), user.avatar, user.bot, botcord_core::members::verified_bot(&user))));
+                        let (username, global, avatar, bot, verified) = cached.unwrap_or_else(|| (user.to_string(), None, None, false, false));
+                        DmChannel { channel: channel.id.get(), user: user.get(), name: global.unwrap_or_else(|| username.clone()), username, avatar: avatar.map(|hash| hash.to_string()), bot, verified, last_message: 0 }
                     }
                 };
                 dm.last_message = channel.last_message_id.map_or(0, |id| id.get());
@@ -638,7 +638,7 @@ impl SessionModel {
                 if !new.forum && !content.trim().is_empty()
                     && let Status::Ready(user) = &this.status
                 {
-                    let author = Author { id: Id::new(user.id), name: user.name.clone(), avatar_url: user.avatar_url(64), bot: true };
+                    let author = Author { id: Id::new(user.id), name: user.name.clone(), avatar_url: user.avatar_url(64), bot: true, verified: user.verified };
                     let outgoing = Outgoing { content, reply: None, uploads: Vec::new(), stickers: Vec::new() };
                     this.messages.update(cx, |messages, cx| {
                         messages.start_empty(thread.id);
@@ -895,7 +895,28 @@ impl SessionModel {
                     self.home = false;
                     self.new_since = None;
                 }
-                self.status = Status::Ready(BotUser::from(&ready.user));
+                let user = BotUser::from(&ready.user);
+                // The bot may have been renamed or verified since it was saved.
+                if let Some(account) = self.accounts.iter_mut().find(|account| account.id == user.id)
+                    && (account.name != user.name || account.avatar != user.avatar || account.verified != user.verified)
+                {
+                    account.name = user.name.clone();
+                    account.avatar = user.avatar.clone();
+                    account.verified = user.verified;
+                    let user = user.clone();
+                    session::runtime().spawn_blocking(move || {
+                        let saved = Accounts::load().and_then(|mut accounts| {
+                            if accounts.refresh(user.id, &user.name, user.avatar.as_deref(), user.verified) {
+                                accounts.save()?;
+                            }
+                            Ok(())
+                        });
+                        if let Err(error) = saved {
+                            tracing::warn!(%error, "could not update the saved bot");
+                        }
+                    });
+                }
+                self.status = Status::Ready(user);
             }
             Event::GuildCreate(guild) => {
                 if let twilight_model::gateway::payload::incoming::GuildCreate::Available(guild) = &**guild {

@@ -307,7 +307,7 @@ fn dm_row(
                                 .text_color(if selected || unread { c.text } else { c.text_muted })
                                 .child(dm.name.clone()),
                         )
-                        .when(dm.bot, |this| this.child(app_tag())),
+                        .when(dm.bot, |this| this.child(app_tag(dm.verified, ("dm-app-tag", dm.channel)))),
                 )
                 .child(div().truncate().text_size(px(12.)).text_color(c.text_muted).child(subtitle)),
         )

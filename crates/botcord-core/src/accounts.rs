@@ -12,6 +12,8 @@ pub struct SavedAccount {
     pub id: u64,
     pub name: String,
     pub avatar: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub verified: bool,
     /// The status and activity last set for it.
     #[serde(default)]
     pub presence: BotPresence,
@@ -92,6 +94,19 @@ impl Accounts {
         }
     }
 
+    /// Brings a saved bot's name, picture and verified mark up to date.
+    /// Gives whether anything changed.
+    pub fn refresh(&mut self, id: u64, name: &str, avatar: Option<&str>, verified: bool) -> bool {
+        let Some(saved) = self.saved.iter_mut().find(|saved| saved.id == id) else { return false };
+        if saved.name == name && saved.avatar.as_deref() == avatar && saved.verified == verified {
+            return false;
+        }
+        saved.name = name.to_owned();
+        saved.avatar = avatar.map(str::to_owned);
+        saved.verified = verified;
+        true
+    }
+
     /// Forgets an account entirely; it no longer shows in the switcher.
     pub fn remove(&mut self, id: u64) {
         self.saved.retain(|saved| saved.id != id);
@@ -136,9 +151,9 @@ mod tests {
         let path = dir.join("accounts.toml");
 
         let mut accounts = Accounts::default();
-        accounts.set_current(SavedAccount { id: 1, name: "One".into(), avatar: None, presence: BotPresence::default() });
-        accounts.set_current(SavedAccount { id: 2, name: "Two".into(), avatar: Some("abc".into()), presence: BotPresence::default() });
-        accounts.set_current(SavedAccount { id: 1, name: "One renamed".into(), avatar: None, presence: BotPresence::default() });
+        accounts.set_current(SavedAccount { id: 1, name: "One".into(), avatar: None, verified: false, presence: BotPresence::default() });
+        accounts.set_current(SavedAccount { id: 2, name: "Two".into(), avatar: Some("abc".into()), verified: false, presence: BotPresence::default() });
+        accounts.set_current(SavedAccount { id: 1, name: "One renamed".into(), avatar: None, verified: false, presence: BotPresence::default() });
         accounts.save_to(&path).unwrap();
 
         let loaded = Accounts::load_from(&path).unwrap();

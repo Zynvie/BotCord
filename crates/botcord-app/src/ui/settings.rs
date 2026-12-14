@@ -447,7 +447,7 @@ impl SettingsModal {
                                     .items_center()
                                     .gap(px(6.))
                                     .child(div().text_size(px(20.)).font_weight(FontWeight::SEMIBOLD).child(user.name.clone()))
-                                    .child(super::member_list::app_tag()),
+                                    .child(super::member_list::app_tag(user.verified, "settings-app-tag")),
                             ),
                     )
                     .child(
