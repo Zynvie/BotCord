@@ -48,7 +48,7 @@ pub struct MemberEntry {
     /// Their nickname here, else their display name, else their username.
     pub name: String,
     pub avatar_url: String,
-    /// The colour of their highest coloured role, as 0xRRGGBB.
+    /// The color of their highest colored role, as 0xRRGGBB.
     pub color: Option<u32>,
     pub bot: bool,
     /// `None` without the Presence intent: nobody's status is known.
@@ -146,7 +146,7 @@ pub fn member_list(
 }
 
 /// How someone looks in a server's chat, as far as the cache knows: their
-/// name there, their picture and the colour of their highest coloured role.
+/// name there, their picture and the color of their highest colored role.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AuthorLook {
     pub name: Option<String>,
@@ -156,7 +156,7 @@ pub struct AuthorLook {
 
 /// `None` if they aren't a cached member of the server. Message history
 /// from Discord carries no member info, so this is where nicknames, server
-/// pictures and role colours come from.
+/// pictures and role colors come from.
 pub fn author_look(cache: &Cache, guild: Id<GuildMarker>, user: Id<UserMarker>, size: u16) -> Option<AuthorLook> {
     let member = cache.member(guild, user)?;
     let account = cache.user(user);
@@ -171,7 +171,7 @@ pub fn author_look(cache: &Cache, guild: Id<GuildMarker>, user: Id<UserMarker>, 
     Some(AuthorLook { name, avatar_url, color: role_color(cache, member.roles()) })
 }
 
-/// The colour of the highest role that has one, like names in Discord.
+/// The color of the highest role that has one, like names in Discord.
 pub fn role_color(cache: &Cache, roles: &[Id<RoleMarker>]) -> Option<u32> {
     roles
         .iter()
@@ -274,7 +274,7 @@ pub struct Profile {
     pub joined: Option<i64>,
     pub guild: GuildSummary,
     pub banner_url: Option<String>,
-    /// The colour shown when there's no banner, as 0xRRGGBB.
+    /// The color shown when there's no banner, as 0xRRGGBB.
     pub accent_color: Option<u32>,
     /// Servers both they and the bot are in, the open one first.
     pub mutual: Vec<GuildSummary>,
@@ -519,7 +519,7 @@ mod tests {
         let roles = [
             role(1, "Admin", 10, 0xff0000, true),
             role(2, "Mod", 5, 0x00ff00, true),
-            role(3, "Colour", 7, 0x0000ff, false),
+            role(3, "Color", 7, 0x0000ff, false),
         ];
         let members = vec![
             member(10, "zed", &[2], Some(Online)),

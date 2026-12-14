@@ -39,7 +39,7 @@ const BANNER_HEIGHT: Pixels = px(120.);
 const AVATAR_SIZE: Pixels = px(84.);
 /// How many lines of a bio show before "View Full Bio".
 const BIO_LINES: usize = 3;
-/// The ring of card colour around the avatar.
+/// The ring of card color around the avatar.
 const AVATAR_RING: Pixels = px(6.);
 
 /// Which way the card opens from the point it was asked for.
@@ -471,7 +471,7 @@ impl Render for ProfilePopout {
 
 impl ProfilePopout {
     fn render_banner(&self, profile: &Profile, cx: &mut Context<Self>) -> impl IntoElement {
-        // Like Discord: their banner, else the colour they picked, else one
+        // Like Discord: their banner, else the color they picked, else one
         // that goes with their default picture.
         let color: Hsla = match profile.accent_color {
             Some(color) => rgb(color).into(),
@@ -524,7 +524,7 @@ impl ProfilePopout {
     fn render_body(&self, profile: &Profile, opened: &Opened, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let c = cx.colors();
 
-        // Offline is a hollow grey ring, like Discord's.
+        // Offline is a hollow gray ring, like Discord's.
         let status = profile.presence.map(|presence| match status_color(presence) {
             Some(color) => div().size(px(16.)).rounded_full().bg(color),
             None => div().size(px(16.)).rounded_full().border(px(4.)).border_color(rgb(0x82838b)),
@@ -615,7 +615,7 @@ impl ProfilePopout {
                     .into_any_element(),
                 None => initials_tile(initials).into_any_element(),
             };
-            // Each overlaps the one before, with a ring of card colour between.
+            // Each overlaps the one before, with a ring of card color between.
             div()
                 .size(px(20.))
                 .flex_none()

@@ -1,7 +1,7 @@
 //! Text with inline links, clickable mentions and markdown.
 //!
 //! GPUI's own `InteractiveText` maps the mouse to a character without taking
-//! centred or right-aligned text into account, so its links react in the
+//! centered or right-aligned text into account, so its links react in the
 //! wrong place there. [`RichText`] does that mapping itself.
 
 use std::{collections::HashSet, ops::Range, rc::Rc};
@@ -28,7 +28,7 @@ pub struct Format {
 
 enum Kind {
     Plain(HighlightStyle),
-    /// Link colour, underlined while hovered.
+    /// Link color, underlined while hovered.
     Link(SharedString),
     /// Mentions: `style`, or `hover` while the mouse is over it.
     Action { style: HighlightStyle, hover: HighlightStyle, action: Action },
@@ -159,11 +159,11 @@ impl RenderOnce for RichText {
                 continue;
             }
             // GPUI draws an underline that carries on past a line wrap from the
-            // wrong x in centred text. One that ends at the wrap and starts again
+            // wrong x in centered text. One that ends at the wrap and starts again
             // is drawn right, so split the link there.
-            // Equal neighbouring styles get merged back together, so every
-            // other piece names the underline colour explicitly. It's the same
-            // colour either way.
+            // Equal neighboring styles get merged back together, so every
+            // other piece names the underline color explicitly. It's the same
+            // color either way.
             let piece = |n: usize| HighlightStyle {
                 underline: style.underline.map(|underline| UnderlineStyle {
                     color: (n % 2 == 1).then_some(link_color),

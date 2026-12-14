@@ -2,9 +2,9 @@ use std::borrow::Cow;
 
 use gpui_kit::{App, AssetSource, Result, SharedString};
 
-/// The full-colour app icon (black circle with the logo).
+/// The full-color app icon (black circle with the logo).
 pub const APP_ICON: &str = "botcord/icon.png";
-/// Just the logo glyph, drawn in the current text colour.
+/// Just the logo glyph, drawn in the current text color.
 pub const LOGO: &str = "botcord/logo.svg";
 
 /// Tooltip arrows, named by the way they point.

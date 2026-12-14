@@ -1379,7 +1379,7 @@ fn message_row(
                     .justify_center()
                     .text_size(px(11.))
                     .text_color(c.text_muted)
-                    // Opacity, not colour: text colour is fixed when the text
+                    // Opacity, not color: text color is fixed when the text
                     // is laid out, before group hover is known.
                     .opacity(0.)
                     .group_hover("message", |this| this.opacity(1.))
@@ -1436,7 +1436,7 @@ pub struct Look {
     pub color: Option<Hsla>,
 }
 
-/// The author's nickname, server picture and role colour from the cache,
+/// The author's nickname, server picture and role color from the cache,
 /// falling back to what came with the message: fetched history doesn't say
 /// who's a member of what.
 pub fn look(author: &Author, guild: Option<Id<GuildMarker>>, session: &Entity<SessionModel>, cx: &App) -> Look {

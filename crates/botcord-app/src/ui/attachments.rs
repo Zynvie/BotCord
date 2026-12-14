@@ -27,7 +27,7 @@ const PICTURE_MAX: (f32, f32) = (400., 300.);
 const EMBED_MAX_WIDTH: Pixels = px(516.);
 /// The small picture in an embed's top right corner.
 const THUMBNAIL_MAX: f32 = 80.;
-/// The colour of an embed's bar when it doesn't pick one.
+/// The color of an embed's bar when it doesn't pick one.
 const EMBED_BAR: u32 = 0x4e5058;
 
 /// How long a player scrolled out of sight is kept before it's dropped.
@@ -419,7 +419,7 @@ fn gif_badge() -> impl IntoElement {
         .child("GIF")
 }
 
-/// An embed as a card with a coloured bar, like Discord's.
+/// An embed as a card with a colored bar, like Discord's.
 fn card(
     key: &str,
     message: &ChatMessage,

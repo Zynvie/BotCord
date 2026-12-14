@@ -313,7 +313,7 @@ pub trait Api: Send + Sync + 'static {
     fn delete_message(&self, channel: Id<ChannelMarker>, message: Id<MessageMarker>) -> ApiFuture<()>;
 
     /// Someone's account, with what the gateway leaves out: their banner
-    /// and colour.
+    /// and color.
     fn user(&self, user: Id<UserMarker>) -> ApiFuture<User>;
 
     /// Someone's membership of a server, or `None` if they aren't in it.

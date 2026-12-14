@@ -104,7 +104,7 @@ pub fn api() -> Option<&'static Api> {
 }
 
 fn load(name: &str) -> Option<Api> {
-    // SAFETY: loading libmpv runs only its own initialisers, and each symbol
+    // SAFETY: loading libmpv runs only its own initializers, and each symbol
     // is given the signature it has in libmpv's headers (client.h and
     // render.h, API version 2).
     unsafe {

@@ -116,7 +116,7 @@ pub fn sidebar(cache: &Cache, guild: Id<GuildMarker>, viewer: Id<UserMarker>) ->
     group_channels(channels, can_view)
 }
 
-/// Sorts and groups channels: uncategorised ones first, then each category
+/// Sorts and groups channels: uncategorized ones first, then each category
 /// by position; inside each, text channels above voice channels, then by
 /// position and id. Categories with nothing visible in them are left out.
 pub fn group_channels(

@@ -237,7 +237,7 @@ impl TileContent {
     }
 }
 
-/// Blends two colours; `t` of 0 is `from` and 1 is `to`.
+/// Blends two colors; `t` of 0 is `from` and 1 is `to`.
 fn mix(from: Hsla, to: Hsla, t: f32) -> Hsla {
     let (a, b) = (from.to_rgb(), to.to_rgb());
     let lerp = |x: f32, y: f32| x + (y - x) * t;

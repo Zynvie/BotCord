@@ -1,7 +1,7 @@
 use gpui_kit::component::Theme;
 use gpui_kit::{App, Global, Hsla, rgb, white};
 
-/// The colours every view draws with. Only a dark theme for now.
+/// The colors every view draws with. Only a dark theme for now.
 #[derive(Clone, Copy)]
 pub struct Colors {
     /// Title bar and server bar.
@@ -61,7 +61,7 @@ impl ActiveColors for App {
     }
 }
 
-/// Makes GPUI Kit's buttons, inputs and focus rings use our accent colour.
+/// Makes GPUI Kit's buttons, inputs and focus rings use our accent color.
 pub fn apply_to_components(colors: &Colors, cx: &mut App) {
     let accent = colors.accent;
     Theme::update(cx, |theme| {
