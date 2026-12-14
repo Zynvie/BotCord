@@ -66,10 +66,7 @@ impl History {
     }
 
     fn take_pending(&mut self, nonce: u64) -> Option<Pending> {
-        let index = self
-            .pending
-            .iter()
-            .position(|p| p.message.id.get() == nonce)?;
+        let index = self.pending.iter().position(|p| p.message.id.get() == nonce)?;
         Some(self.pending.remove(index))
     }
 
@@ -147,20 +144,11 @@ impl MessageStore {
     }
 
     /// Sends a message, showing it right away while Discord confirms it.
-    pub fn send(
-        &mut self,
-        channel: Id<ChannelMarker>,
-        content: String,
-        author: Author,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(history) = self.channels.get_mut(&channel) else {
-            return;
-        };
+    pub fn send(&mut self, channel: Id<ChannelMarker>, content: String, author: Author, cx: &mut Context<Self>) {
+        let Some(history) = self.channels.get_mut(&channel) else { return };
         let now = messages::now_micros();
         // A snowflake for now, as Discord makes them, so it sorts like one.
-        let nonce =
-            (((now / 1000) as u64).saturating_sub(DISCORD_EPOCH_MS) << 22) | (self.sent & 0xfff);
+        let nonce = (((now / 1000) as u64).saturating_sub(DISCORD_EPOCH_MS) << 22) | (self.sent & 0xfff);
         self.sent += 1;
         let message = ChatMessage {
             id: Id::new(nonce.max(1)),
@@ -175,27 +163,15 @@ impl MessageStore {
             stickers: Vec::new(),
             mentions: Vec::new(),
         };
-        history.pending.push(Pending {
-            message,
-            content,
-            error: None,
-        });
+        history.pending.push(Pending { message, content, error: None });
         cx.emit(HistoryChanged(channel));
         self.post(channel, nonce, cx);
     }
 
     /// Tries a failed message again.
     pub fn retry(&mut self, channel: Id<ChannelMarker>, nonce: u64, cx: &mut Context<Self>) {
-        let Some(history) = self.channels.get_mut(&channel) else {
-            return;
-        };
-        let Some(pending) = history
-            .pending
-            .iter_mut()
-            .find(|p| p.message.id.get() == nonce)
-        else {
-            return;
-        };
+        let Some(history) = self.channels.get_mut(&channel) else { return };
+        let Some(pending) = history.pending.iter_mut().find(|p| p.message.id.get() == nonce) else { return };
         if pending.error.take().is_none() {
             return;
         }
@@ -233,9 +209,7 @@ impl MessageStore {
                 if this.generation != generation {
                     return;
                 }
-                let Some(history) = this.channels.get_mut(&channel) else {
-                    return;
-                };
+                let Some(history) = this.channels.get_mut(&channel) else { return };
                 match result {
                     Ok(message) => {
                         history.take_pending(nonce);
@@ -244,16 +218,10 @@ impl MessageStore {
                     Err(error) => {
                         tracing::warn!(%error, %channel, "could not send a message");
                         let text = match error {
-                            ApiError::Forbidden => {
-                                "The bot doesn't have permission to send messages here.".into()
-                            }
+                            ApiError::Forbidden => "The bot doesn't have permission to send messages here.".into(),
                             error => error.to_string(),
                         };
-                        if let Some(pending) = history
-                            .pending
-                            .iter_mut()
-                            .find(|p| p.message.id.get() == nonce)
-                        {
+                        if let Some(pending) = history.pending.iter_mut().find(|p| p.message.id.get() == nonce) {
                             pending.error = Some(text.into());
                         }
                     }
@@ -267,27 +235,18 @@ impl MessageStore {
 
     /// Fetches the page before the oldest message held, if there is one.
     pub fn load_older(&mut self, channel: Id<ChannelMarker>, cx: &mut Context<Self>) {
-        let Some(history) = self.channels.get_mut(&channel) else {
-            return;
-        };
+        let Some(history) = self.channels.get_mut(&channel) else { return };
         if history.status != LoadStatus::Loaded || history.reached_start || history.loading_older {
             return;
         }
-        let Some(oldest) = history.messages.first().map(|m| m.id) else {
-            return;
-        };
+        let Some(oldest) = history.messages.first().map(|m| m.id) else { return };
         history.loading_older = true;
         history.older_error = None;
         cx.emit(HistoryChanged(channel));
         self.fetch(channel, Some(oldest), cx);
     }
 
-    fn fetch(
-        &mut self,
-        channel: Id<ChannelMarker>,
-        before: Option<Id<MessageMarker>>,
-        cx: &mut Context<Self>,
-    ) {
+    fn fetch(&mut self, channel: Id<ChannelMarker>, before: Option<Id<MessageMarker>>, cx: &mut Context<Self>) {
         let Some(api) = self.api.clone() else { return };
         let generation = self.generation;
         let request = session::runtime().spawn(api.channel_messages(channel, before, PAGE_SIZE));
@@ -313,9 +272,7 @@ impl MessageStore {
         result: Result<Vec<Message>, ApiError>,
         cx: &mut Context<Self>,
     ) {
-        let Some(history) = self.channels.get_mut(&channel) else {
-            return;
-        };
+        let Some(history) = self.channels.get_mut(&channel) else { return };
         match result {
             Ok(page) => {
                 if page.len() < usize::from(PAGE_SIZE) {
@@ -352,16 +309,12 @@ impl MessageStore {
     pub fn handle(&mut self, event: &Event, cx: &mut Context<Self>) {
         let channel = match event {
             Event::MessageCreate(create) => {
-                let Some(history) = self.channels.get_mut(&create.message.channel_id) else {
-                    return;
-                };
+                let Some(history) = self.channels.get_mut(&create.message.channel_id) else { return };
                 let message = ChatMessage::from_message(&create.message);
                 // Our own message can arrive here before the reply to sending
                 // it does; it replaces the copy shown while sending.
                 if let Some(index) = history.pending.iter().position(|p| {
-                    p.error.is_none()
-                        && p.message.author.id == message.author.id
-                        && p.content == create.message.content
+                    p.error.is_none() && p.message.author.id == message.author.id && p.content == create.message.content
                 }) {
                     history.pending.remove(index);
                 }
@@ -369,34 +322,24 @@ impl MessageStore {
                 create.message.channel_id
             }
             Event::MessageUpdate(update) => {
-                let Some(history) = self.channels.get_mut(&update.0.channel_id) else {
-                    return;
-                };
+                let Some(history) = self.channels.get_mut(&update.0.channel_id) else { return };
                 // Only replace what is held: an edit of an older message can
                 // arrive for one that was never fetched.
-                if history
-                    .messages
-                    .binary_search_by_key(&update.0.id, |m| m.id)
-                    .is_err()
-                {
+                if history.messages.binary_search_by_key(&update.0.id, |m| m.id).is_err() {
                     return;
                 }
                 history.upsert(ChatMessage::from_message(&update.0));
                 update.0.channel_id
             }
             Event::MessageDelete(delete) => {
-                let Some(history) = self.channels.get_mut(&delete.channel_id) else {
-                    return;
-                };
+                let Some(history) = self.channels.get_mut(&delete.channel_id) else { return };
                 if !history.remove(delete.id) {
                     return;
                 }
                 delete.channel_id
             }
             Event::MessageDeleteBulk(delete) => {
-                let Some(history) = self.channels.get_mut(&delete.channel_id) else {
-                    return;
-                };
+                let Some(history) = self.channels.get_mut(&delete.channel_id) else { return };
                 let mut removed = false;
                 for id in &delete.ids {
                     removed |= history.remove(*id);
@@ -423,12 +366,7 @@ mod tests {
         ChatMessage {
             id: Id::new(id),
             channel_id: Id::new(1),
-            author: Author {
-                id: Id::new(1),
-                name: "someone".into(),
-                avatar_url: String::new(),
-                bot: false,
-            },
+            author: Author { id: Id::new(1), name: "someone".into(), avatar_url: String::new(), bot: false },
             body: Body::Text(text.into()),
             timestamp: 0,
             edited: false,

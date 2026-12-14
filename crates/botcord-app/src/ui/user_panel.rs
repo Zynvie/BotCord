@@ -38,14 +38,7 @@ impl RenderOnce for UserPanel {
             .border_1()
             .border_color(c.border)
             .shadow_lg()
-            .child(
-                Avatar::new(
-                    self.user.avatar_url(64),
-                    self.user.name.clone(),
-                    self.user.id,
-                )
-                .size(px(32.)),
-            )
+            .child(Avatar::new(self.user.avatar_url(64), self.user.name.clone(), self.user.id).size(px(32.)))
             .child(
                 div()
                     .flex_1()
@@ -59,12 +52,7 @@ impl RenderOnce for UserPanel {
                             .truncate()
                             .child(self.user.name),
                     )
-                    .child(
-                        div()
-                            .text_size(px(12.))
-                            .text_color(c.text_muted)
-                            .child("Online"),
-                    ),
+                    .child(div().text_size(px(12.)).text_color(c.text_muted).child("Online")),
             )
             .child(
                 icon_button("log-out", IconName::LogOut, c.hover, c.text_muted)
@@ -73,18 +61,14 @@ impl RenderOnce for UserPanel {
             )
             .child(
                 icon_button("settings", IconName::Settings, c.hover, c.text_muted)
-                    .on_click(move |_, window, cx| {
-                        settings.update(cx, |settings, cx| settings.show(window, cx))
-                    })
+                    .on_click(move |_, window, cx| settings.update(cx, |settings, cx| settings.show(window, cx)))
                     .with_tooltip("settings-tooltip", button_tooltip("User Settings")),
             )
     }
 }
 
 fn button_tooltip(text: &'static str) -> Tooltip {
-    Tooltip::text(text)
-        .side(Side::Top)
-        .delay(Duration::from_millis(300))
+    Tooltip::text(text).side(Side::Top).delay(Duration::from_millis(300))
 }
 
 fn icon_button(id: &'static str, icon: IconName, hover: Hsla, color: Hsla) -> Stateful<Div> {

@@ -7,12 +7,10 @@ use std::{
     sync::{Arc, LazyLock, Mutex},
 };
 
-use futures_util::StreamExt as _;
 use tokio::{runtime::Runtime, sync::mpsc, task::JoinHandle};
 use twilight_cache_inmemory::InMemoryCache;
-use twilight_gateway::{
-    Event, EventTypeFlags, Intents, Message as GatewayMessage, MessageSender, Shard, ShardId,
-};
+use futures_util::StreamExt as _;
+use twilight_gateway::{Event, EventTypeFlags, Intents, Message as GatewayMessage, MessageSender, Shard, ShardId};
 use twilight_http::{
     Client,
     error::ErrorType,
@@ -23,11 +21,11 @@ use twilight_http::{
 use crate::devtools::{ApiSource, recorder};
 use twilight_model::{
     channel::Message,
+    guild::Member,
     gateway::{
         CloseCode,
         payload::{incoming::PresenceUpdate, outgoing::RequestGuildMembers},
     },
-    guild::Member,
     id::{
         Id,
         marker::{ChannelMarker, GuildMarker, MessageMarker, RoleMarker, UserMarker},
@@ -53,32 +51,20 @@ pub struct PrivilegedIntents {
 }
 
 impl PrivilegedIntents {
-    pub const ALL: Self = Self {
-        members: true,
-        message_content: true,
-        presences: true,
-    };
-    pub const NONE: Self = Self {
-        members: false,
-        message_content: false,
-        presences: false,
-    };
+    pub const ALL: Self = Self { members: true, message_content: true, presences: true };
+    pub const NONE: Self = Self { members: false, message_content: false, presences: false };
 
     /// Reads them from the bot's application flags. The "limited" flags are
     /// what bots in under 100 servers get, and count the same.
     pub fn from_flags(flags: ApplicationFlags) -> Self {
         Self {
-            members: flags.intersects(
-                ApplicationFlags::GATEWAY_GUILD_MEMBERS
-                    | ApplicationFlags::GATEWAY_GUILD_MEMBERS_LIMITED,
-            ),
+            members: flags
+                .intersects(ApplicationFlags::GATEWAY_GUILD_MEMBERS | ApplicationFlags::GATEWAY_GUILD_MEMBERS_LIMITED),
             message_content: flags.intersects(
-                ApplicationFlags::GATEWAY_MESSAGE_CONTENT
-                    | ApplicationFlags::GATEWAY_MESSAGE_CONTENT_LIMITED,
+                ApplicationFlags::GATEWAY_MESSAGE_CONTENT | ApplicationFlags::GATEWAY_MESSAGE_CONTENT_LIMITED,
             ),
-            presences: flags.intersects(
-                ApplicationFlags::GATEWAY_PRESENCE | ApplicationFlags::GATEWAY_PRESENCE_LIMITED,
-            ),
+            presences: flags
+                .intersects(ApplicationFlags::GATEWAY_PRESENCE | ApplicationFlags::GATEWAY_PRESENCE_LIMITED),
         }
     }
 
@@ -126,10 +112,7 @@ pub struct BotUser {
 
 impl BotUser {
     pub fn avatar_url(&self, size: u16) -> String {
-        let hash = self
-            .avatar
-            .as_deref()
-            .and_then(|hash| ImageHash::parse(hash.as_bytes()).ok());
+        let hash = self.avatar.as_deref().and_then(|hash| ImageHash::parse(hash.as_bytes()).ok());
         crate::messages::avatar_url(Id::new(self.id), hash, size)
     }
 }
@@ -138,10 +121,7 @@ impl From<&CurrentUser> for BotUser {
     fn from(user: &CurrentUser) -> Self {
         Self {
             id: user.id.get(),
-            name: user
-                .global_name
-                .clone()
-                .unwrap_or_else(|| user.name.clone()),
+            name: user.global_name.clone().unwrap_or_else(|| user.name.clone()),
             username: user.name.clone(),
             avatar: user.avatar.map(|hash| hash.to_string()),
         }
@@ -150,9 +130,7 @@ impl From<&CurrentUser> for BotUser {
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum LoginError {
-    #[error(
-        "That token isn't valid. Copy it again from the Bot page in the Discord Developer Portal."
-    )]
+    #[error("That token isn't valid. Copy it again from the Bot page in the Discord Developer Portal.")]
     InvalidToken,
     #[error(
         "The bot is missing privileged intents. Turn on Server Members Intent and Message Content Intent on the Bot page in the Discord Developer Portal."
@@ -204,27 +182,17 @@ pub enum SessionEvent {
 /// Accepts a token pasted with or without the `Bot ` prefix.
 pub fn clean_token(token: &str) -> String {
     let token = token.trim();
-    token
-        .strip_prefix("Bot ")
-        .unwrap_or(token)
-        .trim()
-        .to_owned()
+    token.strip_prefix("Bot ").unwrap_or(token).trim().to_owned()
 }
 
 /// Checks a token against `/users/@me` and returns the bot it belongs to.
 pub fn check_token(token: String) -> JoinHandle<Result<BotUser, LoginError>> {
     runtime().spawn(async move {
-        let response =
-            Client::new(token)
-                .current_user()
-                .await
-                .map_err(|error| match error.kind() {
-                    ErrorType::Unauthorized => LoginError::InvalidToken,
-                    ErrorType::Response { status, .. } if status.get() == 401 => {
-                        LoginError::InvalidToken
-                    }
-                    _ => LoginError::Network(error_chain(&error)),
-                })?;
+        let response = Client::new(token).current_user().await.map_err(|error| match error.kind() {
+            ErrorType::Unauthorized => LoginError::InvalidToken,
+            ErrorType::Response { status, .. } if status.get() == 401 => LoginError::InvalidToken,
+            _ => LoginError::Network(error_chain(&error)),
+        })?;
         let user = response
             .model()
             .await
@@ -274,12 +242,7 @@ pub trait Api: Send + Sync + 'static {
     ) -> ApiFuture<Vec<Message>>;
 
     /// Posts a message, tagged with `nonce` so it can be told apart.
-    fn create_message(
-        &self,
-        channel: Id<ChannelMarker>,
-        content: String,
-        nonce: u64,
-    ) -> ApiFuture<Message>;
+    fn create_message(&self, channel: Id<ChannelMarker>, content: String, nonce: u64) -> ApiFuture<Message>;
 
     /// Someone's account, with what the gateway leaves out: their banner
     /// and colour.
@@ -292,22 +255,13 @@ pub trait Api: Send + Sync + 'static {
     fn send_dm(&self, user: Id<UserMarker>, content: String) -> ApiFuture<Message>;
 
     /// Gives a member a role.
-    fn add_role(
-        &self,
-        guild: Id<GuildMarker>,
-        user: Id<UserMarker>,
-        role: Id<RoleMarker>,
-    ) -> ApiFuture<()>;
+    fn add_role(&self, guild: Id<GuildMarker>, user: Id<UserMarker>, role: Id<RoleMarker>) -> ApiFuture<()>;
 
     /// Any request, for the DevTools console. The token is added without
     /// ever being shown; an error status is an answer, not an [`ApiError`].
     fn raw(&self, method: RawMethod, path: String, body: Option<String>) -> ApiFuture<RawResponse> {
         let _ = (method, path, body);
-        Box::pin(async {
-            Err(ApiError::Rejected(
-                "This session can't send requests of its own.".into(),
-            ))
-        })
+        Box::pin(async { Err(ApiError::Rejected("This session can't send requests of its own.".into())) })
     }
 }
 
@@ -369,14 +323,13 @@ pub fn api_path(path: &str) -> String {
         .unwrap_or(path);
     let path = path.trim_start_matches('/');
     let path = match path.strip_prefix("api/") {
-        Some(rest) => rest
-            .strip_prefix('v')
-            .and_then(|rest| rest.split_once('/'))
-            .map_or(rest, |(_, rest)| rest),
+        Some(rest) => rest.strip_prefix('v').and_then(|rest| rest.split_once('/')).map_or(rest, |(_, rest)| rest),
         None => path,
     };
     path.to_owned()
 }
+
+
 
 struct HttpApi(Arc<Client>);
 
@@ -395,19 +348,11 @@ impl Api for HttpApi {
                 None => request.await,
             }
             .map_err(api_error)?;
-            response
-                .models()
-                .await
-                .map_err(|error| ApiError::Network(error_chain(&error)))
+            response.models().await.map_err(|error| ApiError::Network(error_chain(&error)))
         })
     }
 
-    fn create_message(
-        &self,
-        channel: Id<ChannelMarker>,
-        content: String,
-        nonce: u64,
-    ) -> ApiFuture<Message> {
+    fn create_message(&self, channel: Id<ChannelMarker>, content: String, nonce: u64) -> ApiFuture<Message> {
         let client = self.0.clone();
         Box::pin(async move {
             let response = client
@@ -416,24 +361,13 @@ impl Api for HttpApi {
                 .nonce(nonce)
                 .await
                 .map_err(api_error)?;
-            response
-                .model()
-                .await
-                .map_err(|error| ApiError::Network(error_chain(&error)))
+            response.model().await.map_err(|error| ApiError::Network(error_chain(&error)))
         })
     }
 
     fn user(&self, user: Id<UserMarker>) -> ApiFuture<User> {
         let client = self.0.clone();
-        Box::pin(async move {
-            client
-                .user(user)
-                .await
-                .map_err(api_error)?
-                .model()
-                .await
-                .map_err(model_error)
-        })
+        Box::pin(async move { client.user(user).await.map_err(api_error)?.model().await.map_err(model_error) })
     }
 
     fn member(&self, guild: Id<GuildMarker>, user: Id<UserMarker>) -> ApiFuture<Option<Member>> {
@@ -452,34 +386,17 @@ impl Api for HttpApi {
     fn send_dm(&self, user: Id<UserMarker>, content: String) -> ApiFuture<Message> {
         let client = self.0.clone();
         Box::pin(async move {
-            let channel = client
-                .create_private_channel(user)
-                .await
-                .map_err(api_error)?
-                .model()
-                .await
-                .map_err(model_error)?;
-            let response = client
-                .create_message(channel.id)
-                .content(&content)
-                .await
-                .map_err(api_error)?;
+            let channel =
+                client.create_private_channel(user).await.map_err(api_error)?.model().await.map_err(model_error)?;
+            let response = client.create_message(channel.id).content(&content).await.map_err(api_error)?;
             response.model().await.map_err(model_error)
         })
     }
 
-    fn add_role(
-        &self,
-        guild: Id<GuildMarker>,
-        user: Id<UserMarker>,
-        role: Id<RoleMarker>,
-    ) -> ApiFuture<()> {
+    fn add_role(&self, guild: Id<GuildMarker>, user: Id<UserMarker>, role: Id<RoleMarker>) -> ApiFuture<()> {
         let client = self.0.clone();
         Box::pin(async move {
-            client
-                .add_guild_member_role(guild, user, role)
-                .await
-                .map_err(api_error)?;
+            client.add_guild_member_role(guild, user, role).await.map_err(api_error)?;
             Ok(())
         })
     }
@@ -492,23 +409,17 @@ impl Api for HttpApi {
                 // Twilight marks a body as JSON itself.
                 request = request.body(body.into_bytes());
             }
-            let request = request
-                .build()
-                .map_err(|error| ApiError::Rejected(error_chain(&error)))?;
+            let request = request.build().map_err(|error| ApiError::Rejected(error_chain(&error)))?;
             match client.request::<EmptyBody>(request).await {
                 Ok(response) => {
                     let status = response.status().get();
                     let body = response.bytes().await.map_err(model_error)?;
-                    Ok(RawResponse {
-                        status,
-                        body: String::from_utf8_lossy(&body).into_owned(),
-                    })
+                    Ok(RawResponse { status, body: String::from_utf8_lossy(&body).into_owned() })
                 }
                 Err(error) => match error.kind() {
-                    ErrorType::Response { body, status, .. } => Ok(RawResponse {
-                        status: status.get(),
-                        body: String::from_utf8_lossy(body).into_owned(),
-                    }),
+                    ErrorType::Response { body, status, .. } => {
+                        Ok(RawResponse { status: status.get(), body: String::from_utf8_lossy(body).into_owned() })
+                    }
                     _ => Err(ApiError::Network(error_chain(&error))),
                 },
             }
@@ -570,103 +481,44 @@ impl Api for RecordingApi {
         if let Some(before) = before {
             path.push_str(&format!("&before={before}"));
         }
-        record(
-            ApiSource::App,
-            "GET",
-            path,
-            None,
-            self.0.channel_messages(channel, before, limit),
-            json_answer,
-        )
+        record(ApiSource::App, "GET", path, None, self.0.channel_messages(channel, before, limit), json_answer)
     }
 
-    fn create_message(
-        &self,
-        channel: Id<ChannelMarker>,
-        content: String,
-        nonce: u64,
-    ) -> ApiFuture<Message> {
-        let body =
-            serde_json::json!({ "content": content, "nonce": nonce.to_string() }).to_string();
+    fn create_message(&self, channel: Id<ChannelMarker>, content: String, nonce: u64) -> ApiFuture<Message> {
+        let body = serde_json::json!({ "content": content, "nonce": nonce.to_string() }).to_string();
         let call = self.0.create_message(channel, content, nonce);
-        record(
-            ApiSource::App,
-            "POST",
-            format!("channels/{channel}/messages"),
-            Some(&body),
-            call,
-            json_answer,
-        )
+        record(ApiSource::App, "POST", format!("channels/{channel}/messages"), Some(&body), call, json_answer)
     }
 
     fn user(&self, user: Id<UserMarker>) -> ApiFuture<User> {
-        record(
-            ApiSource::App,
-            "GET",
-            format!("users/{user}"),
-            None,
-            self.0.user(user),
-            json_answer,
-        )
+        record(ApiSource::App, "GET", format!("users/{user}"), None, self.0.user(user), json_answer)
     }
 
     fn member(&self, guild: Id<GuildMarker>, user: Id<UserMarker>) -> ApiFuture<Option<Member>> {
         let call = self.0.member(guild, user);
-        record(
-            ApiSource::App,
-            "GET",
-            format!("guilds/{guild}/members/{user}"),
-            None,
-            call,
-            |member| match member {
-                Some(member) => json_answer(member),
-                None => (Some(404), None),
-            },
-        )
+        record(ApiSource::App, "GET", format!("guilds/{guild}/members/{user}"), None, call, |member| match member {
+            Some(member) => json_answer(member),
+            None => (Some(404), None),
+        })
     }
 
     fn send_dm(&self, user: Id<UserMarker>, content: String) -> ApiFuture<Message> {
-        let body =
-            serde_json::json!({ "recipient_id": user.to_string(), "content": content }).to_string();
+        let body = serde_json::json!({ "recipient_id": user.to_string(), "content": content }).to_string();
         let call = self.0.send_dm(user, content);
         // Two requests really: opening the DM channel, then posting in it.
-        record(
-            ApiSource::App,
-            "POST",
-            "users/@me/channels → channels/{dm}/messages".into(),
-            Some(&body),
-            call,
-            json_answer,
-        )
+        record(ApiSource::App, "POST", "users/@me/channels → channels/{dm}/messages".into(), Some(&body), call, json_answer)
     }
 
-    fn add_role(
-        &self,
-        guild: Id<GuildMarker>,
-        user: Id<UserMarker>,
-        role: Id<RoleMarker>,
-    ) -> ApiFuture<()> {
+    fn add_role(&self, guild: Id<GuildMarker>, user: Id<UserMarker>, role: Id<RoleMarker>) -> ApiFuture<()> {
         let call = self.0.add_role(guild, user, role);
-        record(
-            ApiSource::App,
-            "PUT",
-            format!("guilds/{guild}/members/{user}/roles/{role}"),
-            None,
-            call,
-            |()| (Some(204), None),
-        )
+        record(ApiSource::App, "PUT", format!("guilds/{guild}/members/{user}/roles/{role}"), None, call, |()| (Some(204), None))
     }
 
     fn raw(&self, method: RawMethod, path: String, body: Option<String>) -> ApiFuture<RawResponse> {
         let call = self.0.raw(method, path.clone(), body.clone());
-        record(
-            ApiSource::Console,
-            method.name(),
-            api_path(&path),
-            body.as_deref(),
-            call,
-            |response| (Some(response.status), Some(response.body.clone())),
-        )
+        record(ApiSource::Console, method.name(), api_path(&path), body.as_deref(), call, |response| {
+            (Some(response.status), Some(response.body.clone()))
+        })
     }
 }
 
@@ -677,10 +529,9 @@ fn model_error(error: twilight_http::response::DeserializeBodyError) -> ApiError
 fn api_error(error: twilight_http::Error) -> ApiError {
     match error.kind() {
         ErrorType::Response { status, .. } if status.get() == 403 => ApiError::Forbidden,
-        ErrorType::Response {
-            error: twilight_http::api_error::ApiError::General(error),
-            ..
-        } => ApiError::Rejected(error.message.clone()),
+        ErrorType::Response { error: twilight_http::api_error::ApiError::General(error), .. } => {
+            ApiError::Rejected(error.message.clone())
+        }
         _ => ApiError::Network(error_chain(&error)),
     }
 }
@@ -695,10 +546,7 @@ struct GatewayLink {
 }
 
 impl GatewayLink {
-    const CLOSED: Self = Self {
-        sender: None,
-        intents: Intents::empty(),
-    };
+    const CLOSED: Self = Self { sender: None, intents: Intents::empty() };
 }
 
 /// A running connection. Dropping it disconnects.
@@ -733,9 +581,7 @@ impl Session {
                     && link.intents.contains(Intents::GUILD_MEMBERS)
                 {
                     let presences = link.intents.contains(Intents::GUILD_PRESENCES);
-                    let request = RequestGuildMembers::builder(guild)
-                        .presences(presences)
-                        .query("", None);
+                    let request = RequestGuildMembers::builder(guild).presences(presences).query("", None);
                     match sender.command(&request) {
                         Ok(()) => {
                             if recorder().is_enabled()
@@ -750,27 +596,14 @@ impl Session {
             })
         };
         let task = runtime().spawn(run_gateway(token, client, cache.clone(), events, link));
-        (
-            Self {
-                cache,
-                api,
-                task,
-                request_members,
-            },
-            receiver,
-        )
+        (Self { cache, api, task, request_members }, receiver)
     }
 
     /// A session fed by something other than Discord, for example a
     /// recorded set of events. `task` sends the events and must apply each
     /// to `cache` first; `api` answers requests.
     pub fn from_parts(cache: Arc<Cache>, api: Arc<dyn Api>, task: JoinHandle<()>) -> Self {
-        Self {
-            cache,
-            api: RecordingApi::wrap(api),
-            task,
-            request_members: Arc::new(|_| {}),
-        }
+        Self { cache, api: RecordingApi::wrap(api), task, request_members: Arc::new(|_| {}) }
     }
 
     /// Answers [`Session::request_members`] some other way.
@@ -838,21 +671,13 @@ async fn run_gateway(
 
 /// Which privileged intents the bot has turned on.
 async fn privileged_intents(client: &Client) -> Result<PrivilegedIntents, LoginError> {
-    let response = client
-        .current_user_application()
-        .await
-        .map_err(|error| match error.kind() {
-            ErrorType::Unauthorized => LoginError::InvalidToken,
-            ErrorType::Response { status, .. } if status.get() == 401 => LoginError::InvalidToken,
-            _ => LoginError::Network(error_chain(&error)),
-        })?;
-    let application = response
-        .model()
-        .await
-        .map_err(|error| LoginError::Network(error_chain(&error)))?;
-    Ok(PrivilegedIntents::from_flags(
-        application.flags.unwrap_or_else(ApplicationFlags::empty),
-    ))
+    let response = client.current_user_application().await.map_err(|error| match error.kind() {
+        ErrorType::Unauthorized => LoginError::InvalidToken,
+        ErrorType::Response { status, .. } if status.get() == 401 => LoginError::InvalidToken,
+        _ => LoginError::Network(error_chain(&error)),
+    })?;
+    let application = response.model().await.map_err(|error| LoginError::Network(error_chain(&error)))?;
+    Ok(PrivilegedIntents::from_flags(application.flags.unwrap_or_else(ApplicationFlags::empty)))
 }
 
 /// Runs one gateway connection until it ends: with the error it closed
@@ -865,10 +690,7 @@ async fn run_shard(
     link: &Mutex<GatewayLink>,
 ) -> Option<LoginError> {
     let mut shard = Shard::new(ShardId::ONE, token, intents);
-    *link.lock().unwrap() = GatewayLink {
-        sender: Some(shard.sender()),
-        intents,
-    };
+    *link.lock().unwrap() = GatewayLink { sender: Some(shard.sender()), intents };
     let result = next_events(&mut shard, cache, events).await;
     *link.lock().unwrap() = GatewayLink::CLOSED;
     result
@@ -928,10 +750,7 @@ fn fatal_close(code: u16, reason: &str) -> Option<LoginError> {
     Some(match close_code {
         CloseCode::AuthenticationFailed => LoginError::InvalidToken,
         CloseCode::InvalidIntents | CloseCode::DisallowedIntents => LoginError::MissingIntents,
-        _ => LoginError::Closed {
-            code,
-            reason: reason.to_owned(),
-        },
+        _ => LoginError::Closed { code, reason: reason.to_owned() },
     })
 }
 
@@ -947,22 +766,10 @@ mod tests {
 
     #[test]
     fn reads_privileged_intents_from_flags() {
-        let flags =
-            ApplicationFlags::GATEWAY_GUILD_MEMBERS_LIMITED | ApplicationFlags::GATEWAY_PRESENCE;
+        let flags = ApplicationFlags::GATEWAY_GUILD_MEMBERS_LIMITED | ApplicationFlags::GATEWAY_PRESENCE;
         let privileged = PrivilegedIntents::from_flags(flags);
-        assert_eq!(
-            privileged,
-            PrivilegedIntents {
-                members: true,
-                message_content: false,
-                presences: true
-            }
-        );
-        assert!(
-            privileged
-                .intents()
-                .contains(Intents::GUILD_MEMBERS | Intents::GUILD_PRESENCES)
-        );
+        assert_eq!(privileged, PrivilegedIntents { members: true, message_content: false, presences: true });
+        assert!(privileged.intents().contains(Intents::GUILD_MEMBERS | Intents::GUILD_PRESENCES));
         assert!(!privileged.intents().contains(Intents::MESSAGE_CONTENT));
         assert_eq!(PrivilegedIntents::NONE.intents(), BASE_INTENTS);
     }
@@ -971,10 +778,7 @@ mod tests {
     fn reads_api_paths_however_they_are_typed() {
         assert_eq!(api_path("/users/@me"), "users/@me");
         assert_eq!(api_path("users/@me"), "users/@me");
-        assert_eq!(
-            api_path("https://discord.com/api/v10/channels/1/messages?limit=5"),
-            "channels/1/messages?limit=5"
-        );
+        assert_eq!(api_path("https://discord.com/api/v10/channels/1/messages?limit=5"), "channels/1/messages?limit=5");
         assert_eq!(api_path("/api/guilds/2"), "guilds/2");
         assert_eq!(RawMethod::parse("patch"), Some(RawMethod::Patch));
         assert_eq!(RawMethod::parse("FETCH"), None);
@@ -1004,9 +808,7 @@ mod network_tests {
     #[test]
     #[ignore]
     fn rejects_a_fake_token() {
-        let result = runtime()
-            .block_on(check_token("not.a.real-token".into()))
-            .unwrap();
+        let result = runtime().block_on(check_token("not.a.real-token".into())).unwrap();
         assert_eq!(result, Err(LoginError::InvalidToken));
     }
 }

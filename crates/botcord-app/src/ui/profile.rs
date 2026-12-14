@@ -90,11 +90,7 @@ impl EventEmitter<Mention> for ProfilePopout {}
 
 impl ProfilePopout {
     pub fn new(session: Entity<SessionModel>, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let dm = cx.new(|cx| {
-            TextareaState::new(window, cx)
-                .auto_grow(1, 4)
-                .submit_on_enter(true)
-        });
+        let dm = cx.new(|cx| TextareaState::new(window, cx).auto_grow(1, 4).submit_on_enter(true));
         let subscriptions = vec![
             cx.observe(&session, |this, session, cx| {
                 if session.read(cx).cache().is_none() {
@@ -105,11 +101,7 @@ impl ProfilePopout {
                 cx.notify();
             }),
             cx.subscribe(&session, |this, _, MembersChanged(guild), cx| {
-                if this
-                    .opened
-                    .as_ref()
-                    .is_some_and(|opened| opened.guild == *guild)
-                {
+                if this.opened.as_ref().is_some_and(|opened| opened.guild == *guild) {
                     cx.notify();
                 }
             }),
@@ -140,10 +132,7 @@ impl ProfilePopout {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let same = self
-            .opened
-            .as_ref()
-            .is_some_and(|opened| opened.user == user);
+        let same = self.opened.as_ref().is_some_and(|opened| opened.user == user);
         self.opened = Some(Opened {
             guild,
             user,
@@ -178,58 +167,32 @@ impl ProfilePopout {
             Some(Fetch::Done(fetched)) => Some(&**fetched),
             _ => None,
         };
-        members::profile(
-            model.cache()?,
-            opened.guild,
-            opened.user,
-            viewer,
-            model.intents.presences,
-            fetched,
-        )
+        members::profile(model.cache()?, opened.guild, opened.user, viewer, model.intents.presences, fetched)
     }
 
     fn update_placeholder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(profile) = self.profile(cx) {
-            self.dm.update(cx, |dm, cx| {
-                dm.set_placeholder(format!("Message @{}", profile.name), window, cx)
-            });
+            self.dm.update(cx, |dm, cx| dm.set_placeholder(format!("Message @{}", profile.name), window, cx));
         }
     }
 
     /// Gets their account (the gateway leaves out banners) and, if the
     /// cache doesn't have it, their membership.
-    fn fetch(
-        &mut self,
-        guild: Id<GuildMarker>,
-        user: Id<UserMarker>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    fn fetch(&mut self, guild: Id<GuildMarker>, user: Id<UserMarker>, window: &mut Window, cx: &mut Context<Self>) {
         let key = (guild, user);
-        if matches!(
-            self.fetched.get(&key),
-            Some(Fetch::Loading | Fetch::Done(_))
-        ) {
+        if matches!(self.fetched.get(&key), Some(Fetch::Loading | Fetch::Done(_))) {
             return;
         }
         let model = self.session.read(cx);
         let Some(api) = model.api() else { return };
-        let cached = model
-            .cache()
-            .is_some_and(|cache| cache.member(guild, user).is_some());
+        let cached = model.cache().is_some_and(|cache| cache.member(guild, user).is_some());
         self.fetched.insert(key, Fetch::Loading);
         let account = session::runtime().spawn(api.user(user));
         let member = (!cached).then(|| session::runtime().spawn(api.member(guild, user)));
         cx.spawn_in(window, async move |this, cx| {
-            let account = account
-                .await
-                .map_err(|error| ApiError::Network(error.to_string()))
-                .and_then(|r| r);
+            let account = account.await.map_err(|error| ApiError::Network(error.to_string())).and_then(|r| r);
             let member = match member {
-                Some(member) => member
-                    .await
-                    .map_err(|error| ApiError::Network(error.to_string()))
-                    .and_then(|r| r),
+                Some(member) => member.await.map_err(|error| ApiError::Network(error.to_string())).and_then(|r| r),
                 None => Ok(None),
             };
             let fetch = match (account, member) {
@@ -243,11 +206,7 @@ impl ProfilePopout {
                 // Not if logged out in the meantime.
                 if let Some(slot) = this.fetched.get_mut(&key) {
                     *slot = fetch;
-                    if this
-                        .opened
-                        .as_ref()
-                        .is_some_and(|opened| (opened.guild, opened.user) == key)
-                    {
+                    if this.opened.as_ref().is_some_and(|opened| (opened.guild, opened.user) == key) {
                         this.update_placeholder(window, cx);
                     }
                     cx.notify();
@@ -260,26 +219,16 @@ impl ProfilePopout {
 
     fn send_dm(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let content = self.dm.read(cx).value().trim().to_owned();
-        let Some(opened) = &mut self.opened else {
-            return;
-        };
+        let Some(opened) = &mut self.opened else { return };
         if content.is_empty() || opened.dm == DmState::Sending {
             return;
         }
         if content.chars().count() > messages::MAX_LENGTH {
-            opened.dm = DmState::Failed(
-                format!(
-                    "Messages can be at most {} characters.",
-                    messages::MAX_LENGTH
-                )
-                .into(),
-            );
+            opened.dm = DmState::Failed(format!("Messages can be at most {} characters.", messages::MAX_LENGTH).into());
             cx.notify();
             return;
         }
-        let Some(api) = self.session.read(cx).api() else {
-            return;
-        };
+        let Some(api) = self.session.read(cx).api() else { return };
         let user = opened.user;
         opened.dm = DmState::Sending;
         cx.notify();
@@ -291,9 +240,7 @@ impl ProfilePopout {
                 Err(error) => Err(ApiError::Network(error.to_string())),
             };
             this.update_in(cx, |this, window, cx| {
-                let Some(opened) = this.opened.as_mut().filter(|opened| opened.user == user) else {
-                    return;
-                };
+                let Some(opened) = this.opened.as_mut().filter(|opened| opened.user == user) else { return };
                 match result {
                     Ok(()) => {
                         opened.dm = DmState::Sent;
@@ -309,12 +256,8 @@ impl ProfilePopout {
     }
 
     fn add_role(&mut self, role: Id<RoleMarker>, cx: &mut Context<Self>) {
-        let Some(opened) = &mut self.opened else {
-            return;
-        };
-        let Some(api) = self.session.read(cx).api() else {
-            return;
-        };
+        let Some(opened) = &mut self.opened else { return };
+        let Some(api) = self.session.read(cx).api() else { return };
         if opened.adding_role.is_some() {
             return;
         }
@@ -330,9 +273,7 @@ impl ProfilePopout {
                 Err(error) => Err(ApiError::Network(error.to_string())),
             };
             this.update(cx, |this, cx| {
-                let Some(opened) = this.opened.as_mut().filter(|opened| opened.user == user) else {
-                    return;
-                };
+                let Some(opened) = this.opened.as_mut().filter(|opened| opened.user == user) else { return };
                 opened.adding_role = None;
                 match result {
                     // The member update from the gateway shows the new role.
@@ -396,21 +337,13 @@ impl Render for ProfilePopout {
                 .child(self.render_body(&profile, opened, window, cx)),
             None => {
                 let text: SharedString = match self.fetched.get(&(opened.guild, opened.user)) {
-                    Some(Fetch::Failed(error)) => {
-                        format!("Couldn't load this profile. {error}").into()
-                    }
+                    Some(Fetch::Failed(error)) => format!("Couldn't load this profile. {error}").into(),
                     _ => "Loading profile…".into(),
                 };
-                card.p_4()
-                    .text_size(px(14.))
-                    .text_color(c.text_muted)
-                    .child(text)
+                card.p_4().text_size(px(14.)).text_color(c.text_muted).child(text)
             }
         };
-        let menu = self
-            .profile(cx)
-            .filter(|_| opened.menu)
-            .map(|profile| self.render_menu(&profile, cx).into_any_element());
+        let menu = self.profile(cx).filter(|_| opened.menu).map(|profile| self.render_menu(&profile, cx).into_any_element());
 
         let popout = div()
             .id("profile-popout")
@@ -487,21 +420,11 @@ impl ProfilePopout {
                     .items_center()
                     .justify_center()
                     .on_click(cx.listener(|this, _, _, cx| this.toggle_menu(cx)))
-                    .child(
-                        Icon::new(IconName::Ellipsis)
-                            .size(px(18.))
-                            .text_color(white()),
-                    ),
+                    .child(Icon::new(IconName::Ellipsis).size(px(18.)).text_color(white())),
             )
     }
 
-    fn render_body(
-        &self,
-        profile: &Profile,
-        opened: &Opened,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
+    fn render_body(&self, profile: &Profile, opened: &Opened, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let c = cx.colors();
         let status = profile.presence.and_then(status_color);
 
@@ -514,14 +437,7 @@ impl ProfilePopout {
             .flex()
             .items_center()
             .justify_center()
-            .child(
-                Avatar::new(
-                    profile.avatar_url.clone(),
-                    profile.name.clone(),
-                    profile.id.get(),
-                )
-                .size(AVATAR_SIZE),
-            )
+            .child(Avatar::new(profile.avatar_url.clone(), profile.name.clone(), profile.id.get()).size(AVATAR_SIZE))
             .when_some(status, |this, color| {
                 this.child(
                     div()
@@ -558,17 +474,8 @@ impl ProfilePopout {
             .flex()
             .items_center()
             .gap(px(6.))
-            .child(
-                div()
-                    .min_w_0()
-                    .truncate()
-                    .text_size(px(20.))
-                    .font_weight(FontWeight::BOLD)
-                    .child(profile.name.clone()),
-            )
-            .when(profile.bot, |this| {
-                this.child(super::member_list::app_tag())
-            });
+            .child(div().min_w_0().truncate().text_size(px(20.)).font_weight(FontWeight::BOLD).child(profile.name.clone()))
+            .when(profile.bot, |this| this.child(super::member_list::app_tag()));
 
         div()
             .relative()
@@ -577,13 +484,7 @@ impl ProfilePopout {
             .child(avatar)
             .children(bubble)
             .child(name)
-            .child(
-                div()
-                    .mt(px(2.))
-                    .text_size(px(14.))
-                    .text_color(c.text_muted)
-                    .child(profile.username.clone()),
-            )
+            .child(div().mt(px(2.)).text_size(px(14.)).text_color(c.text_muted).child(profile.username.clone()))
             .child(
                 div()
                     .mt(px(14.))
@@ -602,9 +503,7 @@ impl ProfilePopout {
     fn render_dates(&self, profile: &Profile, cx: &App) -> impl IntoElement {
         let c = cx.colors();
         let created = messages::format_date(profile.created, &self.tz);
-        let joined = profile
-            .joined
-            .map(|joined| messages::format_date(joined, &self.tz));
+        let joined = profile.joined.map(|joined| messages::format_date(joined, &self.tz));
         let guild = &profile.guild;
         let initials: SharedString = guilds::initials(&guild.name).into();
         let server_icon = match guild.icon_url.clone() {
@@ -621,53 +520,30 @@ impl ProfilePopout {
         };
 
         let date = |icon: AnyElement, text: String| {
-            div()
-                .flex()
-                .items_center()
-                .gap(px(6.))
-                .child(icon)
-                .child(text)
+            div().flex().items_center().gap(px(6.)).child(icon).child(text)
         };
 
-        div().child(section_title("Member since", cx)).child(
-            div()
-                .mt_2()
-                .flex()
-                .items_center()
-                .gap(px(10.))
-                .text_size(px(13.))
-                .child(date(
-                    svg()
-                        .path(LOGO)
-                        .size(px(18.))
-                        .text_color(c.text)
-                        .into_any_element(),
-                    created,
-                ))
-                .when_some(joined, |this, joined| {
-                    this.child(
-                        div()
-                            .size(px(4.))
-                            .rounded_full()
-                            .bg(c.text_muted.opacity(0.6)),
-                    )
-                    .child(date(server_icon, joined))
-                }),
-        )
+        div()
+            .child(section_title("Member since", cx))
+            .child(
+                div()
+                    .mt_2()
+                    .flex()
+                    .items_center()
+                    .gap(px(10.))
+                    .text_size(px(13.))
+                    .child(date(svg().path(LOGO).size(px(18.)).text_color(c.text).into_any_element(), created))
+                    .when_some(joined, |this, joined| {
+                        this.child(div().size(px(4.)).rounded_full().bg(c.text_muted.opacity(0.6)))
+                            .child(date(server_icon, joined))
+                    }),
+            )
     }
 
-    fn render_roles(
-        &self,
-        profile: &Profile,
-        opened: &Opened,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
+    fn render_roles(&self, profile: &Profile, opened: &Opened, cx: &mut Context<Self>) -> impl IntoElement {
         let c = cx.colors();
         let can_add = !profile.assignable.is_empty();
-        let chips = profile
-            .roles
-            .iter()
-            .map(|role| role_chip(role, cx).into_any_element());
+        let chips = profile.roles.iter().map(|role| role_chip(role, cx).into_any_element());
         let add = can_add.then(|| {
             div()
                 .id("add-role")
@@ -681,14 +557,7 @@ impl ProfilePopout {
                 .items_center()
                 .justify_center()
                 .on_click(cx.listener(|this, _, _, cx| this.toggle_roles(cx)))
-                .child(
-                    Icon::new(if opened.picking_role {
-                        IconName::Minus
-                    } else {
-                        IconName::Plus
-                    })
-                    .size(px(14.)),
-                )
+                .child(Icon::new(if opened.picking_role { IconName::Minus } else { IconName::Plus }).size(px(14.)))
         });
 
         let picker = opened.picking_role.then(|| {
@@ -698,14 +567,9 @@ impl ProfilePopout {
                 .pt_2()
                 .border_t_1()
                 .border_color(c.border)
+                .child(div().text_size(px(12.)).text_color(c.text_muted).child("Give them a role"))
                 .child(
-                    div()
-                        .text_size(px(12.))
-                        .text_color(c.text_muted)
-                        .child("Give them a role"),
-                )
-                .child(div().mt(px(6.)).flex().flex_wrap().gap_1().children(
-                    profile.assignable.iter().map(|role| {
+                    div().mt(px(6.)).flex().flex_wrap().gap_1().children(profile.assignable.iter().map(|role| {
                         let id = role.id;
                         role_chip(role, cx)
                             .id(("assign-role", id.get()))
@@ -713,30 +577,17 @@ impl ProfilePopout {
                             .hover(|style| style.bg(c.hover))
                             .when(adding == Some(id), |this| this.opacity(0.5))
                             .on_click(cx.listener(move |this, _, _, cx| this.add_role(id, cx)))
-                    }),
-                ))
+                    })),
+                )
                 .when_some(opened.role_error.clone(), |this, error| {
-                    this.child(
-                        div()
-                            .mt(px(6.))
-                            .text_size(px(12.))
-                            .text_color(c.danger)
-                            .child(error),
-                    )
+                    this.child(div().mt(px(6.)).text_size(px(12.)).text_color(c.danger).child(error))
                 })
         });
 
         div()
             .when(!profile.roles.is_empty() || can_add, |this| {
-                this.child(section_title("Roles", cx)).child(
-                    div()
-                        .mt_2()
-                        .flex()
-                        .flex_wrap()
-                        .gap_1()
-                        .children(chips)
-                        .children(add),
-                )
+                this.child(section_title("Roles", cx))
+                    .child(div().mt_2().flex().flex_wrap().gap_1().children(chips).children(add))
             })
             .children(picker)
     }
@@ -762,22 +613,10 @@ impl ProfilePopout {
                     .border_1()
                     .border_color(c.border)
                     .text_size(px(14.))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .py(px(2.))
-                            .child(Textarea::new(&self.dm).appearance(false)),
-                    ),
+                    .child(div().flex_1().min_w_0().py(px(2.)).child(Textarea::new(&self.dm).appearance(false))),
             )
             .when_some(status, |this, (text, color)| {
-                this.child(
-                    div()
-                        .mt(px(6.))
-                        .text_size(px(12.))
-                        .text_color(color)
-                        .child(text),
-                )
+                this.child(div().mt(px(6.)).text_size(px(12.)).text_color(color).child(text))
             })
     }
 
@@ -812,30 +651,20 @@ impl ProfilePopout {
             .border_1()
             .border_color(c.border)
             .shadow_lg()
-            .child(
-                item("profile-mention", IconName::AtSign, "Mention").on_click(cx.listener(
-                    move |this, _, _, cx| {
-                        cx.emit(Mention(user));
-                        this.close(cx);
-                    },
-                )),
-            )
-            .child(
-                item("profile-copy-id", IconName::Copy, "Copy user ID").on_click(cx.listener(
-                    move |this, _, _, cx| {
-                        cx.write_to_clipboard(ClipboardItem::new_string(user.to_string()));
-                        this.toggle_menu(cx);
-                    },
-                )),
-            )
-            .child(
-                item("profile-copy-name", IconName::Copy, "Copy username").on_click(cx.listener(
-                    move |this, _, _, cx| {
-                        cx.write_to_clipboard(ClipboardItem::new_string(username.clone()));
-                        this.toggle_menu(cx);
-                    },
-                )),
-            )
+            .child(item("profile-mention", IconName::AtSign, "Mention").on_click(cx.listener(move |this, _, _, cx| {
+                cx.emit(Mention(user));
+                this.close(cx);
+            })))
+            .child(item("profile-copy-id", IconName::Copy, "Copy user ID").on_click(cx.listener(move |this, _, _, cx| {
+                cx.write_to_clipboard(ClipboardItem::new_string(user.to_string()));
+                this.toggle_menu(cx);
+            })))
+            .child(item("profile-copy-name", IconName::Copy, "Copy username").on_click(cx.listener(
+                move |this, _, _, cx| {
+                    cx.write_to_clipboard(ClipboardItem::new_string(username.clone()));
+                    this.toggle_menu(cx);
+                },
+            )))
     }
 }
 
@@ -850,11 +679,7 @@ pub fn status_color(presence: Presence) -> Option<Hsla> {
 }
 
 fn section_title(text: &'static str, cx: &App) -> impl IntoElement {
-    div()
-        .text_size(px(12.))
-        .font_weight(FontWeight::SEMIBOLD)
-        .text_color(cx.colors().text_muted)
-        .child(text)
+    div().text_size(px(12.)).font_weight(FontWeight::SEMIBOLD).text_color(cx.colors().text_muted).child(text)
 }
 
 fn role_chip(role: &RoleChip, cx: &App) -> Div {

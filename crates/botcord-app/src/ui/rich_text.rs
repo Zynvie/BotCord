@@ -40,31 +40,15 @@ pub struct RichText {
 
 impl RichText {
     pub fn new(id: impl Into<ElementId>) -> Self {
-        Self {
-            id: id.into(),
-            text: String::new(),
-            links: Vec::new(),
-            spans: Vec::new(),
-            align: TextAlign::Left,
-        }
+        Self { id: id.into(), text: String::new(), links: Vec::new(), spans: Vec::new(), align: TextAlign::Left }
     }
 
     /// Text in `style`, or `hover` while the mouse is over it, that runs
     /// `action` when clicked. Mentions are made of these.
-    pub fn action(
-        mut self,
-        text: &str,
-        style: HighlightStyle,
-        hover: HighlightStyle,
-        action: Action,
-    ) -> Self {
+    pub fn action(mut self, text: &str, style: HighlightStyle, hover: HighlightStyle, action: Action) -> Self {
         let start = self.text.len();
         self.text.push_str(text);
-        self.links.push(Clickable {
-            range: start..self.text.len(),
-            target: Target::Action(action),
-            styles: Some((style, hover)),
-        });
+        self.links.push(Clickable { range: start..self.text.len(), target: Target::Action(action), styles: Some((style, hover)) });
         self
     }
 
@@ -76,11 +60,7 @@ impl RichText {
     pub fn link(mut self, text: &str, url: impl Into<SharedString>) -> Self {
         let start = self.text.len();
         self.text.push_str(text);
-        self.links.push(Clickable {
-            range: start..self.text.len(),
-            target: Target::Url(url.into()),
-            styles: None,
-        });
+        self.links.push(Clickable { range: start..self.text.len(), target: Target::Url(url.into()), styles: None });
         self
     }
 
@@ -119,10 +99,7 @@ impl RenderOnce for RichText {
             }
             let style = HighlightStyle {
                 color: Some(link_color),
-                underline: hovered.then(|| UnderlineStyle {
-                    thickness: px(1.),
-                    ..Default::default()
-                }),
+                underline: hovered.then(|| UnderlineStyle { thickness: px(1.), ..Default::default() }),
                 ..Default::default()
             };
             // GPUI draws an underline that carries on past a line wrap from the
@@ -140,10 +117,7 @@ impl RenderOnce for RichText {
             };
             let mut start = range.start;
             let mut n = 0;
-            for &wrap in wraps
-                .iter()
-                .filter(|&&wrap| hovered && range.start < wrap && wrap < range.end)
-            {
+            for &wrap in wraps.iter().filter(|&&wrap| hovered && range.start < wrap && wrap < range.end) {
                 highlights.push((start..wrap, piece(n)));
                 start = wrap;
                 n += 1;
@@ -158,8 +132,7 @@ impl RenderOnce for RichText {
         let hovered = state;
         let align = self.align;
         let ranges: Vec<_> = self.links.iter().map(|link| link.range.clone()).collect();
-        let targets: Rc<Vec<Target>> =
-            Rc::new(self.links.into_iter().map(|link| link.target).collect());
+        let targets: Rc<Vec<Target>> = Rc::new(self.links.into_iter().map(|link| link.target).collect());
 
         div()
             .id(self.id)
@@ -229,11 +202,7 @@ fn wrap_indices(layout: &TextLayout) -> Vec<usize> {
 
 /// The byte index of the character under `position`, if any, for text laid
 /// out with the given alignment.
-fn index_for_position(
-    layout: &TextLayout,
-    position: Point<Pixels>,
-    align: TextAlign,
-) -> Option<usize> {
+fn index_for_position(layout: &TextLayout, position: Point<Pixels>, align: TextAlign) -> Option<usize> {
     let bounds = layout.bounds();
     let line_height = layout.line_height();
     if position.y < bounds.top() {
@@ -253,15 +222,9 @@ fn index_for_position(
 
         let row = (((position.y - line_top) / line_height) as usize).min(rows - 1);
         let glyph_x = |boundary: &WrapBoundary| {
-            line.unwrapped_layout.runs[boundary.run_ix].glyphs[boundary.glyph_ix]
-                .position
-                .x
+            line.unwrapped_layout.runs[boundary.run_ix].glyphs[boundary.glyph_ix].position.x
         };
-        let row_start = if row == 0 {
-            px(0.)
-        } else {
-            glyph_x(&line.wrap_boundaries[row - 1])
-        };
+        let row_start = if row == 0 { px(0.) } else { glyph_x(&line.wrap_boundaries[row - 1]) };
         let row_end = line
             .wrap_boundaries
             .get(row)
@@ -273,9 +236,7 @@ fn index_for_position(
             TextAlign::Center => (bounds.size.width - row_width) / 2.,
             TextAlign::Right => bounds.size.width - row_width,
         };
-        return layout
-            .index_for_position(point(position.x - shift, position.y))
-            .ok();
+        return layout.index_for_position(point(position.x - shift, position.y)).ok();
     }
     None
 }

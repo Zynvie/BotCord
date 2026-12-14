@@ -14,8 +14,8 @@ use gpui_kit::*;
 use twilight_model::user::User;
 
 use super::DEVELOPER_PORTAL;
-use super::avatar::{Avatar, fallback_color};
 use super::rich_text::RichText;
+use super::avatar::{Avatar, fallback_color};
 use crate::{
     session::{SessionModel, Status},
     settings::{AppSettings, DEV_BUILD},
@@ -53,9 +53,7 @@ impl Section {
     /// What the search box finds it by, besides its title.
     fn keywords(self) -> &'static str {
         match self {
-            Self::MyBot => {
-                "account profile username user id intents presence members message content"
-            }
+            Self::MyBot => "account profile username user id intents presence members message content",
             Self::Advanced => "developer mode devtools console gateway api debug",
             Self::About => "version build platform github source",
         }
@@ -65,10 +63,7 @@ impl Section {
         let query = query.trim().to_lowercase();
         query.is_empty()
             || self.title().to_lowercase().contains(&query)
-            || self
-                .keywords()
-                .split(' ')
-                .any(|word| word.starts_with(&query))
+            || self.keywords().split(' ').any(|word| word.starts_with(&query))
     }
 }
 
@@ -122,8 +117,7 @@ impl SettingsModal {
     pub fn show(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.open = true;
         self.copied = false;
-        self.search
-            .update(cx, |search, cx| search.set_value("", window, cx));
+        self.search.update(cx, |search, cx| search.set_value("", window, cx));
         window.focus(&self.focus, cx);
         self.fetch_account(window, cx);
         cx.notify();
@@ -141,9 +135,7 @@ impl SettingsModal {
             return;
         }
         let model = self.session.read(cx);
-        let (Some(api), Some(viewer)) = (model.api(), model.viewer()) else {
-            return;
-        };
+        let (Some(api), Some(viewer)) = (model.api(), model.viewer()) else { return };
         let task = session::runtime().spawn(api.user(viewer));
         cx.spawn_in(window, async move |this, cx| {
             if let Ok(Ok(user)) = task.await {
@@ -161,9 +153,7 @@ impl SettingsModal {
     fn show_first_match(&mut self, cx: &mut Context<Self>) {
         let query = self.search.read(cx).value();
         if !self.section.matches(&query)
-            && let Some(section) = Section::ALL
-                .into_iter()
-                .find(|section| section.matches(&query))
+            && let Some(section) = Section::ALL.into_iter().find(|section| section.matches(&query))
         {
             self.section = section;
         }
@@ -208,10 +198,7 @@ impl Render for SettingsModal {
                     cx.stop_propagation();
                 }
             }))
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, _, _, cx| this.close(cx)),
-            )
+            .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| this.close(cx)))
             .bg(hsla(0., 0., 0., 0.62))
             .px(px(48.))
             .py(px(36.))
@@ -283,11 +270,7 @@ impl SettingsModal {
                     .small()
                     .cleanable(true)
                     .aria_label("Search settings")
-                    .prefix(
-                        Icon::new(IconName::Search)
-                            .size(px(14.))
-                            .text_color(c.text_muted),
-                    ),
+                    .prefix(Icon::new(IconName::Search).size(px(14.)).text_color(c.text_muted)),
             )
             .child(
                 div()
@@ -297,42 +280,22 @@ impl SettingsModal {
                     .px(px(10.))
                     .pt(px(14.))
                     .pb(px(6.))
-                    .child(
-                        Avatar::new(user.avatar_url(64), user.name.clone(), user.id).size(px(36.)),
-                    )
+                    .child(Avatar::new(user.avatar_url(64), user.name.clone(), user.id).size(px(36.)))
                     .child(
                         div()
                             .min_w_0()
                             .flex()
                             .flex_col()
-                            .child(
-                                div()
-                                    .text_size(px(15.))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .truncate()
-                                    .child(user.name.clone()),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(12.))
-                                    .text_color(c.text_muted)
-                                    .truncate()
-                                    .child(user.username.clone()),
-                            ),
+                            .child(div().text_size(px(15.)).font_weight(FontWeight::SEMIBOLD).truncate().child(user.name.clone()))
+                            .child(div().text_size(px(12.)).text_color(c.text_muted).truncate().child(user.username.clone())),
                     ),
             )
             .children(items)
             .child(div().flex_1().min_h(px(16.)))
             .child(div().h(px(1.)).mx(px(10.)).my(px(8.)).bg(c.border))
             .child(
-                nav_button(
-                    "settings-log-out",
-                    IconName::LogOut,
-                    "Log Out",
-                    c.danger,
-                    c.hover,
-                )
-                .on_click(move |_, _, cx| session.update(cx, |session, cx| session.log_out(cx))),
+                nav_button("settings-log-out", IconName::LogOut, "Log Out", c.danger, c.hover)
+                    .on_click(move |_, _, cx| session.update(cx, |session, cx| session.log_out(cx))),
             )
     }
 
@@ -414,11 +377,7 @@ impl SettingsModal {
     fn render_my_bot(&self, user: &BotUser, cx: &mut Context<Self>) -> impl IntoElement {
         let c = cx.colors();
         let intents = self.session.read(cx).intents;
-        let banner_color: Hsla = match self
-            .account
-            .as_ref()
-            .and_then(|account| account.accent_color)
-        {
+        let banner_color: Hsla = match self.account.as_ref().and_then(|account| account.accent_color) {
             Some(color) => rgb(color).into(),
             None => {
                 let mut color = fallback_color(user.id);
@@ -444,14 +403,7 @@ impl SettingsModal {
                     .rounded_t(px(8.))
                     .bg(banner_color)
                     .when_some(banner, |this, url| {
-                        this.child(
-                            img(url)
-                                .absolute()
-                                .inset_0()
-                                .size_full()
-                                .rounded_t(px(8.))
-                                .object_fit(ObjectFit::Cover),
-                        )
+                        this.child(img(url).absolute().inset_0().size_full().rounded_t(px(8.)).object_fit(ObjectFit::Cover))
                     }),
             )
             .child(
@@ -473,14 +425,7 @@ impl SettingsModal {
                                     .flex()
                                     .items_center()
                                     .justify_center()
-                                    .child(
-                                        Avatar::new(
-                                            user.avatar_url(128),
-                                            user.name.clone(),
-                                            user.id,
-                                        )
-                                        .size(px(80.)),
-                                    )
+                                    .child(Avatar::new(user.avatar_url(128), user.name.clone(), user.id).size(px(80.)))
                                     .child(
                                         div()
                                             .absolute()
@@ -492,9 +437,7 @@ impl SettingsModal {
                                             .flex()
                                             .items_center()
                                             .justify_center()
-                                            .child(
-                                                div().size(px(16.)).rounded_full().bg(c.success),
-                                            ),
+                                            .child(div().size(px(16.)).rounded_full().bg(c.success)),
                                     ),
                             )
                             .child(
@@ -503,12 +446,7 @@ impl SettingsModal {
                                     .flex()
                                     .items_center()
                                     .gap(px(6.))
-                                    .child(
-                                        div()
-                                            .text_size(px(20.))
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .child(user.name.clone()),
-                                    )
+                                    .child(div().text_size(px(20.)).font_weight(FontWeight::SEMIBOLD).child(user.name.clone()))
                                     .child(super::member_list::app_tag()),
                             ),
                     )
@@ -544,9 +482,7 @@ impl SettingsModal {
                                             .font_weight(FontWeight::MEDIUM)
                                             .child(if copied { "Copied!" } else { "Copy" })
                                             .on_click(cx.listener(move |this, _, _, cx| {
-                                                cx.write_to_clipboard(ClipboardItem::new_string(
-                                                    id.clone(),
-                                                ));
+                                                cx.write_to_clipboard(ClipboardItem::new_string(id.clone()));
                                                 this.copied = true;
                                                 cx.notify();
                                             })),
@@ -568,11 +504,7 @@ impl SettingsModal {
                     div()
                         .text_size(px(13.))
                         .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(if on {
-                            rgb(0x57c26d).into()
-                        } else {
-                            c.text_muted
-                        })
+                        .text_color(if on { rgb(0x57c26d).into() } else { c.text_muted })
                         .child(if on { "Enabled" } else { "Off" }),
                 )
         };
@@ -595,12 +527,10 @@ impl SettingsModal {
                     .text_size(px(14.))
                     .line_height(px(20.))
                     .text_color(c.text_muted)
-                    .child(
-                        RichText::new("settings-intents-hint")
+                    .child(RichText::new("settings-intents-hint")
                             .text("What this bot connected with. Change them in the ")
                             .link("Developer Portal", DEVELOPER_PORTAL)
-                            .text(", then log in again."),
-                    ),
+                            .text(", then log in again.")),
             )
             .child(
                 div()
@@ -759,10 +689,7 @@ fn render_about(cx: &App) -> impl IntoElement {
     };
     let platform = format!("{} {}", platform_name(), std::env::consts::ARCH);
     let build = if DEV_BUILD { "Development" } else { "Release" };
-    let source = RichText::new("settings-source").link(
-        "github.com/Zynvie/BotCord",
-        "https://github.com/Zynvie/BotCord",
-    );
+    let source = RichText::new("settings-source").link("github.com/Zynvie/BotCord", "https://github.com/Zynvie/BotCord");
 
     div()
         .flex()
@@ -810,13 +737,7 @@ fn field(name: &'static str, value: String, cx: &App) -> impl IntoElement {
         .child(div().text_size(px(15.)).child(value))
 }
 
-fn nav_button(
-    id: impl Into<ElementId>,
-    icon: IconName,
-    text: &'static str,
-    color: Hsla,
-    hover: Hsla,
-) -> Stateful<Div> {
+fn nav_button(id: impl Into<ElementId>, icon: IconName, text: &'static str, color: Hsla, hover: Hsla) -> Stateful<Div> {
     div()
         .id(id)
         .flex()

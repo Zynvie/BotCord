@@ -50,11 +50,7 @@ pub struct MemberList {
 }
 
 impl MemberList {
-    pub fn new(
-        session: Entity<SessionModel>,
-        profile: Entity<ProfilePopout>,
-        cx: &mut Context<Self>,
-    ) -> Self {
+    pub fn new(session: Entity<SessionModel>, profile: Entity<ProfilePopout>, cx: &mut Context<Self>) -> Self {
         let subscriptions = [
             cx.observe(&session, |this, _, cx| this.follow_selection(cx)),
             cx.subscribe(&session, |this, _, MembersChanged(guild), cx| {
@@ -131,16 +127,10 @@ impl Render for MemberList {
         let rows = self.rows.clone();
         let profile = self.profile.clone();
         let guild = self.shown.map(|shown| shown.guild);
-        let mode = if self.hovered {
-            ScrollbarMode::Always
-        } else {
-            ScrollbarMode::Scrolling
-        };
+        let mode = if self.hovered { ScrollbarMode::Always } else { ScrollbarMode::Scrolling };
 
         let list = uniform_list("members", rows.len(), move |range, _, cx| {
-            range
-                .map(|index| member_list_row(&rows[index], index, guild, &profile, cx))
-                .collect()
+            range.map(|index| member_list_row(&rows[index], index, guild, &profile, cx)).collect()
         })
         .size_full()
         .pb_2()
@@ -156,9 +146,7 @@ impl Render for MemberList {
             .rounded_br(radii.bottom_right)
             .border_t_1()
             .border_color(c.border)
-            .when(!members_intent, |this| {
-                this.child(members_intent_notice(cx))
-            })
+            .when(!members_intent, |this| this.child(members_intent_notice(cx)))
             .child(
                 div()
                     .id("member-list")
@@ -193,9 +181,7 @@ fn member_list_row(
 ) -> AnyElement {
     match row {
         MemberRow::Section { name, count } => section_row(name, *count, cx).into_any_element(),
-        MemberRow::Member(member) => {
-            member_row(member, index, guild, profile.clone(), cx).into_any_element()
-        }
+        MemberRow::Member(member) => member_row(member, index, guild, profile.clone(), cx).into_any_element(),
     }
 }
 
@@ -225,50 +211,51 @@ fn member_row(
     let offline = member.presence == Some(Presence::Offline);
     let name_color = member.color.map_or(c.text_muted, |color| rgb(color).into());
 
-    div().id(("member", index)).h(ROW_HEIGHT).py(px(1.)).child(
-        div()
-            .id(("member-inner", member.id.get()))
-            .size_full()
-            .flex()
-            .items_center()
-            .gap_3()
-            .px_2()
-            .rounded(px(6.))
-            .cursor_pointer()
-            .when(offline, |this| this.opacity(0.35))
-            .hover(|style| style.bg(c.hover).opacity(1.))
-            .when_some(guild, |this, guild| {
-                this.on_click(move |event, window, cx| {
-                    // Opens to the left of the list, level with the row.
-                    let at = point(
-                        window.viewport_size().width - px(252.),
-                        event.position().y - px(20.),
-                    );
-                    profile.update(cx, |profile, cx| {
-                        profile.open(guild, user, at, profile::Side::Left, window, cx)
-                    });
+    div()
+        .id(("member", index))
+        .h(ROW_HEIGHT)
+        .py(px(1.))
+        .child(
+            div()
+                .id(("member-inner", member.id.get()))
+                .size_full()
+                .flex()
+                .items_center()
+                .gap_3()
+                .px_2()
+                .rounded(px(6.))
+                .cursor_pointer()
+                .when(offline, |this| this.opacity(0.35))
+                .hover(|style| style.bg(c.hover).opacity(1.))
+                .when_some(guild, |this, guild| {
+                    this.on_click(move |event, window, cx| {
+                        // Opens to the left of the list, level with the row.
+                        let at = point(window.viewport_size().width - px(252.), event.position().y - px(20.));
+                        profile.update(cx, |profile, cx| {
+                            profile.open(guild, user, at, profile::Side::Left, window, cx)
+                        });
+                    })
                 })
-            })
-            .child(avatar_with_status(member, cx))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .flex()
-                    .items_center()
-                    .gap_1()
-                    .child(
-                        div()
-                            .min_w_0()
-                            .truncate()
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_size(px(15.))
-                            .text_color(name_color)
-                            .child(member.name.clone()),
-                    )
-                    .when(member.bot, |this| this.child(app_tag())),
-            ),
-    )
+                .child(avatar_with_status(member, cx))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .items_center()
+                        .gap_1()
+                        .child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_size(px(15.))
+                                .text_color(name_color)
+                                .child(member.name.clone()),
+                        )
+                        .when(member.bot, |this| this.child(app_tag())),
+                ),
+        )
 }
 
 /// Their picture with a status dot cut into its bottom-right corner.
@@ -279,14 +266,7 @@ fn avatar_with_status(member: &MemberEntry, cx: &App) -> impl IntoElement {
         .relative()
         .flex_none()
         .size(px(32.))
-        .child(
-            Avatar::new(
-                member.avatar_url.clone(),
-                member.name.clone(),
-                member.id.get(),
-            )
-            .size(px(32.)),
-        )
+        .child(Avatar::new(member.avatar_url.clone(), member.name.clone(), member.id.get()).size(px(32.)))
         .when_some(status, |this, color| {
             this.child(
                 div()

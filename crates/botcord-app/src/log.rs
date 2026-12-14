@@ -9,9 +9,7 @@ use tracing_subscriber::{EnvFilter, Layer, layer::Context, prelude::*};
 
 pub fn init() {
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| {
-        EnvFilter::new(
-            "warn,botcord=info,gpui::text_system=error,gpui_component::theme::mono_font=error",
-        )
+        EnvFilter::new("warn,botcord=info,gpui::text_system=error,gpui_component::theme::mono_font=error")
     });
     tracing_subscriber::registry()
         .with(filter)

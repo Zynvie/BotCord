@@ -30,8 +30,7 @@ struct Picker {
 
 impl Picker {
     fn new(placeholder: &'static str, window: &mut Window, cx: &mut App) -> Self {
-        let list =
-            ListState::new(0, ListAlignment::Bottom, px(400.)).with_uniform_item_height(ROW_HEIGHT);
+        let list = ListState::new(0, ListAlignment::Bottom, px(400.)).with_uniform_item_height(ROW_HEIGHT);
         list.set_follow_mode(FollowMode::Tail);
         Self {
             list,
@@ -52,13 +51,7 @@ impl Picker {
     }
 }
 
-fn toolbar(
-    filter: &Entity<InputState>,
-    count: usize,
-    noun: &str,
-    clear: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
-    cx: &App,
-) -> impl IntoElement {
+fn toolbar(filter: &Entity<InputState>, count: usize, noun: &str, clear: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static, cx: &App) -> impl IntoElement {
     let c = cx.colors();
     div()
         .flex_none()
@@ -70,16 +63,8 @@ fn toolbar(
         .border_b_1()
         .border_color(c.border)
         .child(div().w(px(260.)).child(Input::new(filter).cleanable(true)))
-        .child(
-            div()
-                .flex_1()
-                .text_size(px(12.))
-                .text_color(c.text_muted)
-                .child(format!("{count} {noun}")),
-        )
-        .child(
-            small_button(SharedString::from(format!("clear-{noun}")), "Clear", cx).on_click(clear),
-        )
+        .child(div().flex_1().text_size(px(12.)).text_color(c.text_muted).child(format!("{count} {noun}")))
+        .child(small_button(SharedString::from(format!("clear-{noun}")), "Clear", cx).on_click(clear))
 }
 
 fn split(rows: impl IntoElement, detail: impl IntoElement, cx: &App) -> impl IntoElement {
@@ -88,15 +73,7 @@ fn split(rows: impl IntoElement, detail: impl IntoElement, cx: &App) -> impl Int
         .flex_1()
         .min_h_0()
         .flex()
-        .child(
-            div()
-                .w(px(460.))
-                .flex_none()
-                .h_full()
-                .border_r_1()
-                .border_color(c.border)
-                .child(rows),
-        )
+        .child(div().w(px(460.)).flex_none().h_full().border_r_1().border_color(c.border).child(rows))
         .child(div().flex_1().min_w_0().h_full().child(detail))
 }
 
@@ -138,11 +115,8 @@ fn detail_pane(
                 .border_color(c.border)
                 .child(div().flex_1().min_w_0().child(header))
                 .child(
-                    small_button(SharedString::from(format!("{id}-copy")), "Copy", cx).on_click(
-                        move |_, _, cx| {
-                            cx.write_to_clipboard(ClipboardItem::new_string(copy.clone()))
-                        },
-                    ),
+                    small_button(SharedString::from(format!("{id}-copy")), "Copy", cx)
+                        .on_click(move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(copy.clone()))),
                 ),
         )
         .child(
@@ -207,11 +181,7 @@ impl GatewayTab {
                 this.sync(cx);
             }
         });
-        let mut this = Self {
-            picker,
-            tz: TimeZone::system(),
-            _subscription: subscription,
-        };
+        let mut this = Self { picker, tz: TimeZone::system(), _subscription: subscription };
         this.sync(cx);
         this
     }
@@ -236,12 +206,7 @@ impl GatewayTab {
         self.picker.detail = entries
             .binary_search_by_key(&id, |entry| entry.id)
             .ok()
-            .map(|found| {
-                (
-                    id,
-                    first_lines(&pretty_json(&entries[found].json), MAX_LINES).into(),
-                )
-            });
+            .map(|found| (id, first_lines(&pretty_json(&entries[found].json), MAX_LINES).into()));
         cx.notify();
     }
 }
@@ -255,9 +220,7 @@ impl Render for GatewayTab {
         let font = mono(cx);
 
         let rows = list(self.picker.list.clone(), move |ix, _, cx| {
-            let Some(id) = ids.get(ix).copied() else {
-                return div().into_any_element();
-            };
+            let Some(id) = ids.get(ix).copied() else { return div().into_any_element() };
             let snapshot = recorder().snapshot();
             let entries = snapshot.gateway();
             let Ok(found) = entries.binary_search_by_key(&id, |entry| entry.id) else {
@@ -278,13 +241,7 @@ impl Render for GatewayTab {
             .size_full()
             .flex()
             .flex_col()
-            .child(toolbar(
-                &self.picker.filter,
-                count,
-                "events",
-                |_, _, _| recorder().clear_gateway(),
-                cx,
-            ))
+            .child(toolbar(&self.picker.filter, count, "events", |_, _, _| recorder().clear_gateway(), cx))
             .child(split(rows, detail, cx))
     }
 }
@@ -317,36 +274,14 @@ impl GatewayTab {
         let header = div()
             .flex()
             .flex_col()
-            .child(
-                div()
-                    .text_size(px(15.))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child(entry.label()),
-            )
-            .child(
-                div()
-                    .text_size(px(12.))
-                    .text_color(c.text_muted)
-                    .child(facts.join(" · ")),
-            )
+            .child(div().text_size(px(15.)).font_weight(FontWeight::SEMIBOLD).child(entry.label()))
+            .child(div().text_size(px(12.)).text_color(c.text_muted).child(facts.join(" · ")))
             .into_any_element();
-        detail_pane(
-            "gateway-detail",
-            header,
-            vec![("", text)],
-            pretty_json(&entry.json),
-            cx,
-        )
+        detail_pane("gateway-detail", header, vec![("", text)], pretty_json(&entry.json), cx)
     }
 }
 
-fn gateway_row(
-    entry: &GatewayEntry,
-    selected: bool,
-    tz: &TimeZone,
-    font: SharedString,
-    cx: &App,
-) -> Stateful<Div> {
+fn gateway_row(entry: &GatewayEntry, selected: bool, tz: &TimeZone, font: SharedString, cx: &App) -> Stateful<Div> {
     let c = cx.colors();
     let (icon, color) = match entry.direction {
         Direction::Received => (IconName::ArrowDownLeft, c.success),
@@ -365,28 +300,9 @@ fn gateway_row(
         .when(selected, |this| this.bg(c.selected))
         .when(!selected, |this| this.hover(move |style| style.bg(c.hover)))
         .child(Icon::new(icon).size(px(14.)).text_color(color))
-        .child(
-            div()
-                .flex_none()
-                .font_family(font.clone())
-                .text_color(c.text_muted)
-                .child(clock(entry.at, tz)),
-        )
-        .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .truncate()
-                .font_family(font)
-                .child(entry.label()),
-        )
-        .child(
-            div()
-                .flex_none()
-                .text_size(px(11.))
-                .text_color(c.text_muted)
-                .child(size_text(entry.size)),
-        )
+        .child(div().flex_none().font_family(font.clone()).text_color(c.text_muted).child(clock(entry.at, tz)))
+        .child(div().flex_1().min_w_0().truncate().font_family(font).child(entry.label()))
+        .child(div().flex_none().text_size(px(11.)).text_color(c.text_muted).child(size_text(entry.size)))
 }
 
 /// A request laid out for reading.
@@ -414,12 +330,7 @@ impl ApiTab {
                 this.sync(cx);
             }
         });
-        let mut this = Self {
-            picker,
-            tz: TimeZone::system(),
-            detail: None,
-            _subscription: subscription,
-        };
+        let mut this = Self { picker, tz: TimeZone::system(), detail: None, _subscription: subscription };
         this.sync(cx);
         this
     }
@@ -449,10 +360,7 @@ impl ApiTab {
         self.picker.selected = Some(id);
         let snapshot = recorder().snapshot();
         let entries = snapshot.api();
-        let stale = self
-            .detail
-            .as_ref()
-            .is_none_or(|detail| detail.id != id || !detail.finished);
+        let stale = self.detail.as_ref().is_none_or(|detail| detail.id != id || !detail.finished);
         if stale && let Ok(found) = entries.binary_search_by_key(&id, |entry| entry.id) {
             self.detail = Some(api_detail(&entries[found]));
         }
@@ -469,9 +377,7 @@ impl Render for ApiTab {
         let font = mono(cx);
 
         let rows = list(self.picker.list.clone(), move |ix, _, cx| {
-            let Some(id) = ids.get(ix).copied() else {
-                return div().into_any_element();
-            };
+            let Some(id) = ids.get(ix).copied() else { return div().into_any_element() };
             let snapshot = recorder().snapshot();
             let entries = snapshot.api();
             let Ok(found) = entries.binary_search_by_key(&id, |entry| entry.id) else {
@@ -492,13 +398,7 @@ impl Render for ApiTab {
             .size_full()
             .flex()
             .flex_col()
-            .child(toolbar(
-                &self.picker.filter,
-                count,
-                "requests",
-                |_, _, _| recorder().clear_api(),
-                cx,
-            ))
+            .child(toolbar(&self.picker.filter, count, "requests", |_, _, _| recorder().clear_api(), cx))
             .child(split(rows, detail, cx))
     }
 }
@@ -507,10 +407,7 @@ impl ApiTab {
     fn render_detail(&self, cx: &App) -> AnyElement {
         let c = cx.colors();
         let Some(id) = self.picker.selected else {
-            return empty_detail(
-                "Pick a request to see what was sent and what came back.",
-                cx,
-            );
+            return empty_detail("Pick a request to see what was sent and what came back.", cx);
         };
         let snapshot = recorder().snapshot();
         let entries = snapshot.api();
@@ -542,25 +439,14 @@ impl ApiTab {
                     .gap(px(8.))
                     .text_size(px(15.))
                     .font_weight(FontWeight::SEMIBOLD)
-                    .child(
-                        div()
-                            .text_color(method_color(&entry.method, cx))
-                            .child(entry.method.clone()),
-                    )
+                    .child(div().text_color(method_color(&entry.method, cx)).child(entry.method.clone()))
                     .child(div().min_w_0().truncate().child(format!("/{}", entry.path))),
             )
-            .child(
-                div()
-                    .text_size(px(12.))
-                    .text_color(c.text_muted)
-                    .child(facts.join(" · ")),
-            )
+            .child(div().text_size(px(12.)).text_color(c.text_muted).child(facts.join(" · ")))
             .into_any_element();
 
         let detail = match &self.detail {
-            Some(detail) if detail.id == id && detail.finished == !entry.pending() => {
-                detail.clone()
-            }
+            Some(detail) if detail.id == id && detail.finished == !entry.pending() => detail.clone(),
             _ => api_detail(entry),
         };
         detail_pane("api-detail", header, detail.sections, detail.copy, cx)
@@ -587,12 +473,7 @@ fn api_detail(entry: &ApiEntry) -> ApiDetail {
     if sections.is_empty() && !entry.pending() {
         sections.push(("Response", "No body.".into()));
     }
-    ApiDetail {
-        id: entry.id,
-        finished: !entry.pending(),
-        sections,
-        copy,
-    }
+    ApiDetail { id: entry.id, finished: !entry.pending(), sections, copy }
 }
 
 fn method_color(method: &str, cx: &App) -> Hsla {
@@ -606,13 +487,7 @@ fn method_color(method: &str, cx: &App) -> Hsla {
     }
 }
 
-fn api_row(
-    entry: &ApiEntry,
-    selected: bool,
-    tz: &TimeZone,
-    font: SharedString,
-    cx: &App,
-) -> Stateful<Div> {
+fn api_row(entry: &ApiEntry, selected: bool, tz: &TimeZone, font: SharedString, cx: &App) -> Stateful<Div> {
     let c = cx.colors();
     let (status, status_color) = match (entry.status, entry.error.is_some(), entry.pending()) {
         (_, _, true) => ("…".to_owned(), c.text_muted),
@@ -634,40 +509,13 @@ fn api_row(
         .cursor_pointer()
         .when(selected, |this| this.bg(c.selected))
         .when(!selected, |this| this.hover(move |style| style.bg(c.hover)))
-        .child(
-            div()
-                .flex_none()
-                .text_color(c.text_muted)
-                .child(clock(entry.at, tz)),
-        )
-        .child(
-            div()
-                .flex_none()
-                .w(px(52.))
-                .text_color(method_color(&entry.method, cx))
-                .child(entry.method.clone()),
-        )
-        .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .truncate()
-                .child(entry.path.clone()),
-        )
+        .child(div().flex_none().text_color(c.text_muted).child(clock(entry.at, tz)))
+        .child(div().flex_none().w(px(52.)).text_color(method_color(&entry.method, cx)).child(entry.method.clone()))
+        .child(div().flex_1().min_w_0().truncate().child(entry.path.clone()))
         .when(entry.source == ApiSource::Console, |this| {
-            this.child(
-                Icon::new(IconName::SquareTerminal)
-                    .size(px(13.))
-                    .text_color(c.text_muted),
-            )
+            this.child(Icon::new(IconName::SquareTerminal).size(px(13.)).text_color(c.text_muted))
         })
-        .child(
-            div()
-                .flex_none()
-                .w(px(32.))
-                .text_color(status_color)
-                .child(status),
-        )
+        .child(div().flex_none().w(px(32.)).text_color(status_color).child(status))
         .child(
             div()
                 .flex_none()
@@ -675,11 +523,6 @@ fn api_row(
                 .flex()
                 .justify_end()
                 .text_color(c.text_muted)
-                .child(
-                    entry
-                        .duration
-                        .map(|duration| format!("{} ms", duration.as_millis()))
-                        .unwrap_or_default(),
-                ),
+                .child(entry.duration.map(|duration| format!("{} ms", duration.as_millis())).unwrap_or_default()),
         )
 }

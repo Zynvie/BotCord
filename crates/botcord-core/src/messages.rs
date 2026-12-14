@@ -80,12 +80,7 @@ impl ChatMessage {
         Self {
             id: message.id,
             channel_id: message.channel_id,
-            author: Author {
-                id: user.id,
-                name,
-                avatar_url,
-                bot: user.bot,
-            },
+            author: Author { id: user.id, name, avatar_url, bot: user.bot },
             body,
             timestamp: message.timestamp.as_micros(),
             edited: message.edited_timestamp.is_some(),
@@ -93,26 +88,15 @@ impl ChatMessage {
             attachments: message
                 .attachments
                 .iter()
-                .map(|attachment| AttachmentLink {
-                    name: attachment.filename.clone(),
-                    url: attachment.url.clone(),
-                })
+                .map(|attachment| AttachmentLink { name: attachment.filename.clone(), url: attachment.url.clone() })
                 .collect(),
             embeds: message.embeds.len(),
-            stickers: message
-                .sticker_items
-                .iter()
-                .map(|sticker| sticker.name.clone())
-                .collect(),
+            stickers: message.sticker_items.iter().map(|sticker| sticker.name.clone()).collect(),
             mentions: message
                 .mentions
                 .iter()
                 .map(|mention| {
-                    let name = mention
-                        .member
-                        .as_ref()
-                        .and_then(|member| member.nick.clone())
-                        .unwrap_or_else(|| mention.name.clone());
+                    let name = mention.member.as_ref().and_then(|member| member.nick.clone()).unwrap_or_else(|| mention.name.clone());
                     (mention.id, name)
                 })
                 .collect(),
@@ -169,9 +153,7 @@ pub fn local_day(timestamp: i64, tz: &TimeZone) -> Date {
 }
 
 fn zoned(timestamp: i64, tz: &TimeZone) -> Zoned {
-    Timestamp::from_microsecond(timestamp)
-        .unwrap_or(Timestamp::UNIX_EPOCH)
-        .to_zoned(tz.clone())
+    Timestamp::from_microsecond(timestamp).unwrap_or(Timestamp::UNIX_EPOCH).to_zoned(tz.clone())
 }
 
 /// The time next to a name: "Today at 2:32 PM", "Yesterday at 9:05 AM" or
@@ -224,12 +206,7 @@ pub fn avatar_url(user: Id<UserMarker>, avatar: Option<ImageHash>, size: u16) ->
     }
 }
 
-pub(crate) fn member_avatar_url(
-    guild: Id<GuildMarker>,
-    user: Id<UserMarker>,
-    avatar: ImageHash,
-    size: u16,
-) -> String {
+pub(crate) fn member_avatar_url(guild: Id<GuildMarker>, user: Id<UserMarker>, avatar: ImageHash, size: u16) -> String {
     format!("{CDN}/guilds/{guild}/users/{user}/avatars/{avatar}.png?size={size}")
 }
 
@@ -257,16 +234,9 @@ pub enum Segment<'a> {
     /// `@everyone` or `@here`, as written.
     Everyone(&'a str),
     /// `<:name:id>`, or `<a:name:id>` when animated.
-    Emoji {
-        name: &'a str,
-        id: u64,
-        animated: bool,
-    },
+    Emoji { name: &'a str, id: u64, animated: bool },
     /// `<t:seconds>` or `<t:seconds:style>`, style being one of `tTdDfFR`.
-    Timestamp {
-        seconds: i64,
-        style: char,
-    },
+    Timestamp { seconds: i64, style: char },
     /// `</name:id>`, a slash command.
     Command(&'a str),
 }
@@ -296,10 +266,7 @@ fn tokens<'a>(text: &'a str, out: &mut Vec<Segment<'a>>) {
                 .filter(|&end| end <= 100)
                 .and_then(|end| token(&rest[1..end]).map(|token| (token, end + 1)))
         } else if rest.starts_with("@everyone") && at_word_start(text, i) {
-            Some((
-                Segment::Everyone(&rest[.."@everyone".len()]),
-                "@everyone".len(),
-            ))
+            Some((Segment::Everyone(&rest[.."@everyone".len()]), "@everyone".len()))
         } else if rest.starts_with("@here") && at_word_start(text, i) {
             Some((Segment::Everyone(&rest[.."@here".len()]), "@here".len()))
         } else {
@@ -338,16 +305,11 @@ fn token(inner: &str) -> Option<Segment<'_>> {
     }
     if let Some(rest) = inner.strip_prefix("t:") {
         let (seconds, style) = match rest.split_once(':') {
-            Some((seconds, style)) if style.len() == 1 && "tTdDfFR".contains(style) => {
-                (seconds, style.chars().next()?)
-            }
+            Some((seconds, style)) if style.len() == 1 && "tTdDfFR".contains(style) => (seconds, style.chars().next()?),
             Some(_) => return None,
             None => (rest, 'f'),
         };
-        return seconds
-            .parse()
-            .ok()
-            .map(|seconds| Segment::Timestamp { seconds, style });
+        return seconds.parse().ok().map(|seconds| Segment::Timestamp { seconds, style });
     }
     if let Some(rest) = inner.strip_prefix('/') {
         let (name, command_id) = rest.rsplit_once(':')?;
@@ -402,11 +364,7 @@ fn relative(delta: i64) -> String {
     } else {
         format!("{unit}s")
     };
-    if delta >= 0 {
-        format!("in {count} {unit}")
-    } else {
-        format!("{count} {unit} ago")
-    }
+    if delta >= 0 { format!("in {count} {unit}") } else { format!("{count} {unit} ago") }
 }
 
 /// The emoji's picture.
@@ -422,20 +380,13 @@ fn links(text: &str) -> Vec<Segment<'_>> {
     let mut i = 0;
     while i < text.len() {
         let rest = &text[i..];
-        if !(rest.starts_with("https://") || rest.starts_with("http://")) || !at_word_start(text, i)
-        {
+        if !(rest.starts_with("https://") || rest.starts_with("http://")) || !at_word_start(text, i) {
             i += rest.chars().next().map_or(1, char::len_utf8);
             continue;
         }
         let bracketed = text[..i].ends_with('<');
-        let end = i + rest
-            .find(|c: char| c.is_whitespace() || (bracketed && c == '>'))
-            .unwrap_or(rest.len());
-        let end = if bracketed {
-            end
-        } else {
-            i + trim_trailing_punctuation(&text[i..end]).len()
-        };
+        let end = i + rest.find(|c: char| c.is_whitespace() || (bracketed && c == '>')).unwrap_or(rest.len());
+        let end = if bracketed { end } else { i + trim_trailing_punctuation(&text[i..end]).len() };
         let link_start = if bracketed { i - 1 } else { i };
         let link = &text[i..end];
         if link.len() <= "https://".len() {
@@ -446,11 +397,7 @@ fn links(text: &str) -> Vec<Segment<'_>> {
             out.push(Segment::Text(&text[plain_start..link_start]));
         }
         out.push(Segment::Link(link));
-        i = if bracketed && text[end..].starts_with('>') {
-            end + 1
-        } else {
-            end
-        };
+        i = if bracketed && text[end..].starts_with('>') { end + 1 } else { end };
         plain_start = i;
     }
     if plain_start < text.len() {
@@ -460,10 +407,7 @@ fn links(text: &str) -> Vec<Segment<'_>> {
 }
 
 fn at_word_start(text: &str, index: usize) -> bool {
-    text[..index]
-        .chars()
-        .next_back()
-        .is_none_or(|c| !c.is_alphanumeric())
+    text[..index].chars().next_back().is_none_or(|c| !c.is_alphanumeric())
 }
 
 /// Drops punctuation that most likely ends the sentence rather than the link,
@@ -471,9 +415,7 @@ fn at_word_start(text: &str, index: usize) -> bool {
 fn trim_trailing_punctuation(link: &str) -> &str {
     let mut link = link;
     loop {
-        let Some(last) = link.chars().next_back() else {
-            return link;
-        };
+        let Some(last) = link.chars().next_back() else { return link };
         let drop = match last {
             '.' | ',' | ':' | ';' | '!' | '?' | '\'' | '"' => true,
             ')' => link.matches('(').count() < link.matches(')').count(),
@@ -502,12 +444,7 @@ mod tests {
         ChatMessage {
             id: Id::new(1),
             channel_id: Id::new(1),
-            author: Author {
-                id: Id::new(author),
-                name: "someone".into(),
-                avatar_url: String::new(),
-                bot: false,
-            },
+            author: Author { id: Id::new(author), name: "someone".into(), avatar_url: String::new(), bot: false },
             body: Body::Text("hi".into()),
             timestamp,
             edited: false,
@@ -522,51 +459,23 @@ mod tests {
     #[test]
     fn formats_like_discord() {
         let now = at("2026-12-14T18:00:00Z");
-        assert_eq!(
-            format_timestamp(at("2026-12-14T14:32:00Z"), now, &utc()),
-            "Today at 2:32 PM"
-        );
-        assert_eq!(
-            format_timestamp(at("2026-12-13T09:05:00Z"), now, &utc()),
-            "Yesterday at 9:05 AM"
-        );
-        assert_eq!(
-            format_timestamp(at("2026-11-02T00:10:00Z"), now, &utc()),
-            "11/02/2026 12:10 AM"
-        );
+        assert_eq!(format_timestamp(at("2026-12-14T14:32:00Z"), now, &utc()), "Today at 2:32 PM");
+        assert_eq!(format_timestamp(at("2026-12-13T09:05:00Z"), now, &utc()), "Yesterday at 9:05 AM");
+        assert_eq!(format_timestamp(at("2026-11-02T00:10:00Z"), now, &utc()), "11/02/2026 12:10 AM");
         assert_eq!(format_time(at("2026-12-14T23:59:00Z"), &utc()), "11:59 PM");
-        assert_eq!(
-            format_day(local_day(at("2026-12-04T10:00:00Z"), &utc())),
-            "December 4, 2026"
-        );
+        assert_eq!(format_day(local_day(at("2026-12-04T10:00:00Z"), &utc())), "December 4, 2026");
     }
 
     #[test]
     fn groups_same_author_within_seven_minutes_on_one_day() {
         let tz = utc();
         let first = message(1, at("2026-12-14T10:00:00Z"));
-        assert!(continues_group(
-            &first,
-            &message(1, at("2026-12-14T10:06:59Z")),
-            &tz
-        ));
-        assert!(!continues_group(
-            &first,
-            &message(1, at("2026-12-14T10:07:00Z")),
-            &tz
-        ));
-        assert!(!continues_group(
-            &first,
-            &message(2, at("2026-12-14T10:01:00Z")),
-            &tz
-        ));
+        assert!(continues_group(&first, &message(1, at("2026-12-14T10:06:59Z")), &tz));
+        assert!(!continues_group(&first, &message(1, at("2026-12-14T10:07:00Z")), &tz));
+        assert!(!continues_group(&first, &message(2, at("2026-12-14T10:01:00Z")), &tz));
 
         let late = message(1, at("2026-12-14T23:58:00Z"));
-        assert!(!continues_group(
-            &late,
-            &message(1, at("2026-12-15T00:01:00Z")),
-            &tz
-        ));
+        assert!(!continues_group(&late, &message(1, at("2026-12-15T00:01:00Z")), &tz));
 
         let mut reply = message(1, at("2026-12-14T10:01:00Z"));
         reply.is_reply = true;
@@ -582,9 +491,7 @@ mod tests {
         use Segment::*;
         assert_eq!(segments("no links here"), [Text("no links here")]);
         assert_eq!(
-            segments(
-                "see https://example.com/a?b=c, then (https://en.wikipedia.org/wiki/Rust_(language)) ok"
-            ),
+            segments("see https://example.com/a?b=c, then (https://en.wikipedia.org/wiki/Rust_(language)) ok"),
             [
                 Text("see "),
                 Link("https://example.com/a?b=c"),
@@ -593,19 +500,10 @@ mod tests {
                 Text(") ok"),
             ]
         );
-        assert_eq!(
-            segments("<https://x.dev/no-embed> hi"),
-            [Link("https://x.dev/no-embed"), Text(" hi")]
-        );
+        assert_eq!(segments("<https://x.dev/no-embed> hi"), [Link("https://x.dev/no-embed"), Text(" hi")]);
         assert_eq!(segments("https://a.b."), [Link("https://a.b"), Text(".")]);
-        assert_eq!(
-            segments("xhttps://not.a.link"),
-            [Text("xhttps://not.a.link")]
-        );
-        assert_eq!(
-            segments("ünï https://ü.dev ✨"),
-            [Text("ünï "), Link("https://ü.dev"), Text(" ✨")]
-        );
+        assert_eq!(segments("xhttps://not.a.link"), [Text("xhttps://not.a.link")]);
+        assert_eq!(segments("ünï https://ü.dev ✨"), [Text("ünï "), Link("https://ü.dev"), Text(" ✨")]);
         assert_eq!(segments("https://"), [Text("https://")]);
     }
 
@@ -630,34 +528,17 @@ mod tests {
         assert_eq!(
             segments("<:blob:5><a:party_parrot:6> <t:1700000000:R> </ping:7>"),
             [
-                Emoji {
-                    name: "blob",
-                    id: 5,
-                    animated: false
-                },
-                Emoji {
-                    name: "party_parrot",
-                    id: 6,
-                    animated: true
-                },
+                Emoji { name: "blob", id: 5, animated: false },
+                Emoji { name: "party_parrot", id: 6, animated: true },
                 Text(" "),
-                Timestamp {
-                    seconds: 1_700_000_000,
-                    style: 'R'
-                },
+                Timestamp { seconds: 1_700_000_000, style: 'R' },
                 Text(" "),
                 Command("ping"),
             ]
         );
         // Not tokens: no ID, a zero ID, a bad style, an email-like @here.
-        assert_eq!(
-            segments("<@abc> <#0> <t:1:x> me@here"),
-            [Text("<@abc> <#0> <t:1:x> me@here")]
-        );
-        assert_eq!(
-            segments("<https://a.dev> <@1>"),
-            [Link("https://a.dev"), Text(" "), User(Id::new(1))]
-        );
+        assert_eq!(segments("<@abc> <#0> <t:1:x> me@here"), [Text("<@abc> <#0> <t:1:x> me@here")]);
+        assert_eq!(segments("<https://a.dev> <@1>"), [Link("https://a.dev"), Text(" "), User(Id::new(1))]);
     }
 
     #[test]
@@ -666,33 +547,15 @@ mod tests {
         let now = at("2026-12-14T12:00:00Z");
         let seconds = at("2026-12-14T09:30:00Z") / 1_000_000;
         assert_eq!(format_mention_timestamp(seconds, 't', now, &tz), "9:30 AM");
-        assert_eq!(
-            format_mention_timestamp(seconds, 'D', now, &tz),
-            "December 14, 2026"
-        );
-        assert_eq!(
-            format_mention_timestamp(seconds, 'F', now, &tz),
-            "Monday, December 14, 2026 at 9:30 AM"
-        );
-        assert_eq!(
-            format_mention_timestamp(seconds, 'R', now, &tz),
-            "2 hours ago"
-        );
-        assert_eq!(
-            format_mention_timestamp(seconds + 3 * 86_400, 'R', now, &tz),
-            "in 2 days"
-        );
+        assert_eq!(format_mention_timestamp(seconds, 'D', now, &tz), "December 14, 2026");
+        assert_eq!(format_mention_timestamp(seconds, 'F', now, &tz), "Monday, December 14, 2026 at 9:30 AM");
+        assert_eq!(format_mention_timestamp(seconds, 'R', now, &tz), "2 hours ago");
+        assert_eq!(format_mention_timestamp(seconds + 3 * 86_400, 'R', now, &tz), "in 2 days");
     }
 
     #[test]
     fn default_avatars_follow_the_user_id() {
         let url = avatar_url(Id::new(80351110224678912), None, 80);
-        assert_eq!(
-            url,
-            format!(
-                "{CDN}/embed/avatars/{}.png",
-                (80351110224678912u64 >> 22) % 6
-            )
-        );
+        assert_eq!(url, format!("{CDN}/embed/avatars/{}.png", (80351110224678912u64 >> 22) % 6));
     }
 }
