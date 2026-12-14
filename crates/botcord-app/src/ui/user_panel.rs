@@ -5,6 +5,7 @@ use gpui_kit::assets::IconName;
 use gpui_kit::component::Icon;
 use gpui_kit::*;
 
+use super::avatar::Avatar;
 use super::tooltip::{Side, Tooltip, TooltipExt as _};
 use crate::{session::SessionModel, theme::ActiveColors};
 
@@ -18,7 +19,6 @@ pub struct UserPanel {
 impl RenderOnce for UserPanel {
     fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
         let c = cx.colors();
-        let initial: String = self.user.name.chars().next().unwrap_or('?').to_uppercase().collect();
         let session = self.session;
 
         div()
@@ -36,19 +36,7 @@ impl RenderOnce for UserPanel {
             .border_1()
             .border_color(c.border)
             .shadow_lg()
-            .child(
-                div()
-                    .size(px(32.))
-                    .flex_none()
-                    .rounded_full()
-                    .bg(c.accent)
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .font_weight(FontWeight::BOLD)
-                    .text_size(px(13.))
-                    .child(initial),
-            )
+            .child(Avatar::new(self.user.avatar_url(64), self.user.name.clone(), self.user.id).size(px(32.)))
             .child(
                 div()
                     .flex_1()

@@ -16,6 +16,7 @@ path = "src/main.rs"
 [dependencies]
 botcord-core.workspace = true
 gpui-kit.workspace = true
+gpui-pre-reqwest-client = "0.3.16"
 jiff = "0.2"
 tracing.workspace = true
 tracing-subscriber.workspace = true

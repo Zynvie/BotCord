@@ -16,7 +16,8 @@ use crate::session::Cache;
 pub struct GuildSummary {
     pub id: Id<GuildMarker>,
     pub name: String,
-    pub icon: Option<String>,
+    /// The server icon on Discord's CDN, if it has one.
+    pub icon_url: Option<String>,
 }
 
 pub fn guild(cache: &Cache, id: Id<GuildMarker>) -> Option<GuildSummary> {
@@ -24,7 +25,7 @@ pub fn guild(cache: &Cache, id: Id<GuildMarker>) -> Option<GuildSummary> {
     Some(GuildSummary {
         id,
         name: guild.name().to_owned(),
-        icon: guild.icon().map(ToString::to_string),
+        icon_url: guild.icon().map(|icon| crate::messages::guild_icon_url(id, *icon, 96)),
     })
 }
 

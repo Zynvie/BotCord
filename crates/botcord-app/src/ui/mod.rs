@@ -1,3 +1,4 @@
+pub mod avatar;
 mod channel_sidebar;
 mod chat;
 mod login;

@@ -61,7 +61,22 @@ impl RenderOnce for ServerRail {
                     .render(selected == Some(id), c.card, c.accent, cx)
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_size(px(15.))
-                    .child(guilds::initials(&server.name))
+                    .overflow_hidden()
+                    .child(match server.icon_url {
+                        Some(url) => img(url)
+                            .size_full()
+                            .object_fit(ObjectFit::Cover)
+                            .with_loading({
+                                let initials = guilds::initials(&server.name);
+                                move || div().child(initials.clone()).into_any_element()
+                            })
+                            .with_fallback({
+                                let initials = guilds::initials(&server.name);
+                                move || div().child(initials.clone()).into_any_element()
+                            })
+                            .into_any_element(),
+                        None => guilds::initials(&server.name).into_any_element(),
+                    })
             }));
 
         // Ends above the floating user panel instead of scrolling behind it.
@@ -199,6 +214,11 @@ impl TileContent {
 
     fn font_weight(mut self, weight: FontWeight) -> Self {
         self.tile = self.tile.font_weight(weight);
+        self
+    }
+
+    fn overflow_hidden(mut self) -> Self {
+        self.tile = self.tile.overflow_hidden();
         self
     }
 

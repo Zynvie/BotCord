@@ -20,7 +20,7 @@ use twilight_model::{
     },
 };
 
-use super::{channel_sidebar::channel_icon, rich_text::RichText};
+use super::{avatar::Avatar, channel_sidebar::channel_icon, rich_text::RichText};
 use crate::{
     messages::{History, HistoryChanged, LoadStatus, MessageStore},
     session::{SessionModel, Status},
@@ -508,19 +508,11 @@ fn message_row(message: &ChatMessage, group_start: bool, now: i64, tz: &TimeZone
     let author = &message.author;
     div().pt_4().child(
         row.child(
-            div()
-                .absolute()
-                .left_4()
-                .top(px(4.))
-                .size(px(40.))
-                .rounded_full()
-                .bg(avatar_color(author.id.get()))
-                .flex()
-                .items_center()
-                .justify_center()
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(white())
-                .child(initial(&author.name)),
+            div().absolute().left_4().top(px(4.)).child(Avatar::new(
+                author.avatar_url.clone(),
+                author.name.clone(),
+                author.id.get(),
+            )),
         )
         .child(
             div()
@@ -572,16 +564,6 @@ fn app_badge(cx: &App) -> impl IntoElement {
 
 fn placeholder(text: String, cx: &App) -> impl IntoElement {
     div().text_size(px(13.)).italic().text_color(cx.colors().text_muted).child(text)
-}
-
-/// Stands in for an avatar until images load.
-fn initial(name: &str) -> String {
-    name.chars().next().map(|c| c.to_uppercase().collect()).unwrap_or_default()
-}
-
-fn avatar_color(user: u64) -> Hsla {
-    const COLORS: [u32; 6] = [0x5865f2, 0x757e8a, 0x3ba55c, 0xfaa61a, 0xed4245, 0xeb459f];
-    rgb(COLORS[((user >> 22) % 6) as usize]).into()
 }
 
 /// The bar along the bottom while reading older messages.

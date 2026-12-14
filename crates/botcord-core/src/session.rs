@@ -19,6 +19,7 @@ use twilight_model::{
         marker::{ChannelMarker, MessageMarker},
     },
     user::CurrentUser,
+    util::ImageHash,
 };
 
 /// Members and message content are privileged: they must be turned on for the
@@ -52,6 +53,13 @@ pub struct BotUser {
     pub id: u64,
     pub name: String,
     pub avatar: Option<String>,
+}
+
+impl BotUser {
+    pub fn avatar_url(&self, size: u16) -> String {
+        let hash = self.avatar.as_deref().and_then(|hash| ImageHash::parse(hash.as_bytes()).ok());
+        crate::messages::avatar_url(Id::new(self.id), hash, size)
+    }
 }
 
 impl From<&CurrentUser> for BotUser {
