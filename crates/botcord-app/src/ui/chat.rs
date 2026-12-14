@@ -1,10 +1,15 @@
 //! The message area in the middle: channel header, messages and composer.
 
-use std::{collections::HashMap, rc::Rc, time::Duration};
+use std::{
+    collections::{HashMap, HashSet},
+    rc::Rc,
+    time::Duration,
+};
 
 use botcord_core::{
     guilds::{self, SidebarChannel},
     members,
+    embeds,
     messages::{self, Author, Body, ChatMessage, ReplyPreview, Segment},
     session::{Cache, ReplyTo},
 };
@@ -27,7 +32,9 @@ use super::{
     DEVELOPER_PORTAL,
     avatar::Avatar,
     channel_sidebar::channel_icon,
+    attachments,
     delete_modal::DeleteModal,
+    image_viewer::ImageViewer,
     profile::{ProfilePopout, Side},
     rich_text::RichText,
     tooltip::{Tooltip, TooltipExt as _},
@@ -135,11 +142,12 @@ impl ChatView {
         session: Entity<SessionModel>,
         profile: Entity<ProfilePopout>,
         delete: Entity<DeleteModal>,
+        viewer: Entity<ImageViewer>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
         let store = session.read(cx).messages.clone();
-        let messages = cx.new(|cx| MessagesView::new(session.clone(), store.clone(), profile, cx));
+        let messages = cx.new(|cx| MessagesView::new(session.clone(), store.clone(), profile, viewer, cx));
         let composer = cx.new(|cx| {
             TextareaState::new(window, cx).auto_grow(1, 12).submit_on_enter(true).placeholder("Message")
         });
@@ -464,10 +472,13 @@ impl ChatView {
 
 /// The message list. Its own view so that it can be cached: typing in the
 /// message box then doesn't lay every message out again.
-struct MessagesView {
+pub(super) struct MessagesView {
     session: Entity<SessionModel>,
     store: Entity<MessageStore>,
     profile: Entity<ProfilePopout>,
+    viewer: Entity<ImageViewer>,
+    /// Spoilers clicked open, by message and picture.
+    revealed: Rc<HashSet<(Id<MessageMarker>, usize)>>,
     /// The server the channel is in, for opening profiles.
     guild: Option<Id<GuildMarker>>,
     channel: Option<SidebarChannel>,
@@ -489,6 +500,7 @@ impl MessagesView {
         session: Entity<SessionModel>,
         store: Entity<MessageStore>,
         profile: Entity<ProfilePopout>,
+        viewer: Entity<ImageViewer>,
         cx: &mut Context<Self>,
     ) -> Self {
         let subscription = cx.subscribe(&store, |this, _, HistoryChanged(channel), cx| this.sync(*channel, cx));
@@ -496,6 +508,8 @@ impl MessagesView {
             session,
             store,
             profile,
+            viewer,
+            revealed: Rc::default(),
             guild: None,
             channel: None,
             content_intent: true,
@@ -506,6 +520,12 @@ impl MessagesView {
             flash: None,
             _subscription: subscription,
         }
+    }
+
+    /// Uncovers a spoiler's picture.
+    pub(super) fn reveal(&mut self, message: Id<MessageMarker>, index: usize, cx: &mut Context<Self>) {
+        Rc::make_mut(&mut self.revealed).insert((message, index));
+        cx.notify();
     }
 
     fn reset(&mut self, cx: &mut Context<Self>) {
@@ -796,6 +816,8 @@ impl MessagesView {
             editing: self.editing.as_ref().map(|editing| (editing.id, editing.input.clone())),
             replying: self.replying,
             flash: self.flash,
+            viewer: self.viewer.clone(),
+            revealed: self.revealed.clone(),
         };
         let c = cx.colors();
 
@@ -1014,10 +1036,10 @@ fn day_divider(day: Date, cx: &App) -> impl IntoElement {
 }
 
 /// What every message row needs to know besides its message.
-struct RowContext {
+pub(super) struct RowContext {
     store: Entity<MessageStore>,
-    now: i64,
-    tz: TimeZone,
+    pub(super) now: i64,
+    pub(super) tz: TimeZone,
     /// Whether the bot can read what messages say.
     content_intent: bool,
     /// Where clicking an author opens their profile.
@@ -1025,7 +1047,7 @@ struct RowContext {
     /// For names in mentions, and opening mentioned channels.
     session: Entity<SessionModel>,
     guild: Option<Id<GuildMarker>>,
-    view: WeakEntity<MessagesView>,
+    pub(super) view: WeakEntity<MessagesView>,
     /// The bot's own user.
     bot: Option<Id<UserMarker>>,
     can_send: bool,
@@ -1034,6 +1056,8 @@ struct RowContext {
     editing: Option<(Id<MessageMarker>, Entity<TextareaState>)>,
     replying: Option<Id<MessageMarker>>,
     flash: Option<Id<MessageMarker>>,
+    pub(super) viewer: Entity<ImageViewer>,
+    pub(super) revealed: Rc<HashSet<(Id<MessageMarker>, usize)>>,
 }
 
 fn message_row(
@@ -1089,7 +1113,7 @@ fn message_row(
 
     let nothing_to_show = matches!(&message.body, Body::Text(text) if text.is_empty())
         && message.attachments.is_empty()
-        && message.embeds == 0
+        && message.embeds.is_empty()
         && message.stickers.is_empty();
     let content = div()
         .flex()
@@ -1107,32 +1131,8 @@ fn message_row(
             let edited = if message.edited { " (edited)" } else { "" };
             this.child(placeholder(format!("{text}{edited}"), cx))
         })
-        .children(
-        message.attachments.iter().enumerate().map(|(ix, attachment)| {
-            div()
-                .flex()
-                .items_center()
-                .gap_2()
-                .max_w(px(420.))
-                .px_3()
-                .py_2()
-                .rounded(px(8.))
-                .border_1()
-                .border_color(c.border)
-                .bg(c.sidebar)
-                .child(Icon::new(IconName::File).size(px(20.)).text_color(c.text_muted))
-                .child(
-                    div().min_w_0().child(
-                        RichText::new(SharedString::from(format!("attachment-{id}-{ix}")))
-                            .link(&attachment.name, attachment.url.clone()),
-                    ),
-                )
-        }),
-    )
-    .when(message.embeds > 0, |this| {
-        let text = if message.embeds == 1 { "1 embed".to_owned() } else { format!("{} embeds", message.embeds) };
-        this.child(placeholder(format!("{text} (BotCord can't show embeds yet)"), cx))
-    })
+        .children(attachments::attachments(message, context, cx))
+        .children(message.embeds.iter().enumerate().map(|(ix, embed)| attachments::embed(message, ix, embed, context, cx)))
     .children(message.stickers.iter().map(|name| placeholder(format!("Sticker: {name}"), cx)));
     let content = match state {
         SendState::Sent => content,
@@ -1418,6 +1418,7 @@ fn plain_text(text: &str, mentions: &[(Id<UserMarker>, String)], context: &RowCo
     for segment in messages::segments(text) {
         match segment {
             Segment::Text(text) | Segment::Link(text) | Segment::Everyone(text) => out.push_str(text),
+            Segment::MaskedLink { label, .. } => out.push_str(label),
             Segment::User(user) => {
                 out.push('@');
                 out.push_str(&user_name(user, mentions, context.guild, cache));
@@ -1446,22 +1447,40 @@ fn plain_text(text: &str, mentions: &[(Id<UserMarker>, String)], context: &RowCo
 /// attachments.
 fn message_text(message: &ChatMessage, context: &RowContext, cx: &App) -> Option<RichText> {
     let Body::Text(text) = &message.body else { return None };
+    // A lone link to a picture shows as just the picture, like in Discord.
+    let text = if embeds::only_picture_link(text, &message.embeds) { "" } else { text.as_str() };
     if text.is_empty() && !message.edited {
         return None;
     }
+    let mut rich = rich_text(format!("text-{}", message.id).into(), text, &message.mentions, context, cx);
+    if message.edited {
+        rich = rich.span(" (edited)", HighlightStyle { color: Some(cx.colors().text_muted), ..Default::default() });
+    }
+    Some(rich)
+}
+
+/// Text with its links, mentions, emoji and timestamps, as in a message.
+pub(super) fn rich_text(
+    id: SharedString,
+    text: &str,
+    mentions: &[(Id<UserMarker>, String)],
+    context: &RowContext,
+    cx: &App,
+) -> RichText {
     let c = cx.colors();
     let cache = context.session.read(cx).cache().cloned();
     let cache = cache.as_deref();
     // Mentions look like Discord's: a tint of the accent, filled in on hover.
     let pill = HighlightStyle { color: Some(rgb(0xc9cdfb).into()), background_color: Some(c.accent.opacity(0.3)), ..Default::default() };
     let pill_hover = HighlightStyle { color: Some(gpui_kit::white()), background_color: Some(c.accent), ..Default::default() };
-    let mut rich = RichText::new(SharedString::from(format!("text-{}", message.id)));
+    let mut rich = RichText::new(id);
     for segment in messages::segments(text) {
         rich = match segment {
             Segment::Text(text) => rich.text(text),
             Segment::Link(url) => rich.link(url, url.to_owned()),
+            Segment::MaskedLink { label, url } => rich.link(label, url.to_owned()),
             Segment::User(user) => {
-                let name = format!("@{}", user_name(user, &message.mentions, context.guild, cache));
+                let name = format!("@{}", user_name(user, mentions, context.guild, cache));
                 match context.profile.clone() {
                     Some((popout, guild)) => rich.action(
                         &name,
@@ -1516,10 +1535,7 @@ fn message_text(message: &ChatMessage, context: &RowContext, cx: &App) -> Option
             Segment::Command(name) => rich.span(&format!("/{name}"), pill),
         };
     }
-    if message.edited {
-        rich = rich.span(" (edited)", HighlightStyle { color: Some(c.text_muted), ..Default::default() });
-    }
-    Some(rich)
+    rich
 }
 
 /// What a mentioned user is called where the message is: their nickname,

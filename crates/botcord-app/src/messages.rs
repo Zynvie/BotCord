@@ -171,7 +171,7 @@ impl MessageStore {
             is_reply: reply.is_some(),
             reply: reply.as_ref().map(|(_, preview)| Box::new(preview.clone())),
             attachments: Vec::new(),
-            embeds: 0,
+            embeds: Vec::new(),
             stickers: Vec::new(),
             mentions: Vec::new(),
         };
@@ -478,7 +478,7 @@ mod tests {
             is_reply: false,
             reply: None,
             attachments: Vec::new(),
-            embeds: 0,
+            embeds: Vec::new(),
             stickers: Vec::new(),
             mentions: Vec::new(),
         }

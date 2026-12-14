@@ -1,6 +1,8 @@
 //! Messages as the chat view shows them.
 
 use jiff::{Timestamp, Zoned, civil::Date, tz::TimeZone};
+
+use crate::embeds::{self, Attachment, Embed};
 use twilight_model::{
     channel::{Message, message::MessageType},
     id::{
@@ -36,12 +38,6 @@ pub enum Body {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct AttachmentLink {
-    pub name: String,
-    pub url: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChatMessage {
     pub id: Id<MessageMarker>,
     pub channel_id: Id<ChannelMarker>,
@@ -54,8 +50,8 @@ pub struct ChatMessage {
     pub is_reply: bool,
     /// What a reply answers, for the line above it.
     pub reply: Option<Box<ReplyPreview>>,
-    pub attachments: Vec<AttachmentLink>,
-    pub embeds: usize,
+    pub attachments: Vec<Attachment>,
+    pub embeds: Vec<Embed>,
     pub stickers: Vec<String>,
     /// The names of the people it mentions, as Discord sent them, for when
     /// the cache doesn't know them.
@@ -140,12 +136,8 @@ impl ChatMessage {
             edited: message.edited_timestamp.is_some(),
             is_reply: message.kind == MessageType::Reply,
             reply: ReplyPreview::from_reply(message),
-            attachments: message
-                .attachments
-                .iter()
-                .map(|attachment| AttachmentLink { name: attachment.filename.clone(), url: attachment.url.clone() })
-                .collect(),
-            embeds: message.embeds.len(),
+            attachments: message.attachments.iter().map(Attachment::from_discord).collect(),
+            embeds: embeds::embeds(&message.embeds),
             stickers: message.sticker_items.iter().map(|sticker| sticker.name.clone()).collect(),
             mentions: mention_names(message),
         }
@@ -273,6 +265,8 @@ pub fn guild_icon_url(guild: Id<GuildMarker>, icon: ImageHash, size: u16) -> Str
 pub enum Segment<'a> {
     Text(&'a str),
     Link(&'a str),
+    /// `[label](https://…)`, which Discord shows as just the label.
+    MaskedLink { label: &'a str, url: &'a str },
     /// `<@id>` or `<@!id>`.
     User(Id<UserMarker>),
     /// `<@&id>`.
@@ -294,11 +288,53 @@ pub enum Segment<'a> {
 /// brackets, as in Discord.
 pub fn segments(text: &str) -> Vec<Segment<'_>> {
     let mut out = Vec::new();
-    for segment in links(text) {
-        match segment {
-            Segment::Text(text) => tokens(text, &mut out),
-            other => out.push(other),
+    for part in masked_links(text) {
+        let Segment::Text(part) = part else {
+            out.push(part);
+            continue;
+        };
+        for segment in links(part) {
+            match segment {
+                Segment::Text(text) => tokens(text, &mut out),
+                other => out.push(other),
+            }
         }
+    }
+    out
+}
+
+/// Finds `[label](https://…)` links, leaving the rest as text.
+fn masked_links(text: &str) -> Vec<Segment<'_>> {
+    let mut out = Vec::new();
+    let mut plain_start = 0;
+    let mut search = 0;
+    while let Some(open) = text[search..].find('[').map(|at| search + at) {
+        let found = (|| {
+            let close = open + text[open..].find("](")?;
+            let label = &text[open + 1..close];
+            if label.trim().is_empty() || label.contains(['[', ']', '\n']) {
+                return None;
+            }
+            let url_start = close + 2;
+            let url_end = url_start + text[url_start..].find(')')?;
+            let url = text[url_start..url_end].trim_start_matches('<').trim_end_matches('>');
+            let valid = (url.starts_with("https://") || url.starts_with("http://")) && !url.contains(char::is_whitespace);
+            valid.then_some((label, url, url_end + 1))
+        })();
+        match found {
+            Some((label, url, end)) => {
+                if plain_start < open {
+                    out.push(Segment::Text(&text[plain_start..open]));
+                }
+                out.push(Segment::MaskedLink { label, url });
+                plain_start = end;
+                search = end;
+            }
+            None => search = open + 1,
+        }
+    }
+    if plain_start < text.len() {
+        out.push(Segment::Text(&text[plain_start..]));
     }
     out
 }
@@ -499,7 +535,7 @@ mod tests {
             is_reply: false,
             reply: None,
             attachments: Vec::new(),
-            embeds: 0,
+            embeds: Vec::new(),
             stickers: Vec::new(),
             mentions: Vec::new(),
         }
@@ -554,6 +590,19 @@ mod tests {
         assert_eq!(segments("xhttps://not.a.link"), [Text("xhttps://not.a.link")]);
         assert_eq!(segments("ünï https://ü.dev ✨"), [Text("ünï "), Link("https://ü.dev"), Text(" ✨")]);
         assert_eq!(segments("https://"), [Text("https://")]);
+    }
+
+    #[test]
+    fn finds_masked_links() {
+        assert_eq!(
+            segments("see [the docs](https://docs.rs/x) or [nope](ftp://x) [a](<https://a.dev>)"),
+            [
+                Segment::Text("see "),
+                Segment::MaskedLink { label: "the docs", url: "https://docs.rs/x" },
+                Segment::Text(" or [nope](ftp://x) "),
+                Segment::MaskedLink { label: "a", url: "https://a.dev" },
+            ]
+        );
     }
 
     #[test]
