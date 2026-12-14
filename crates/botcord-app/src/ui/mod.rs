@@ -35,7 +35,7 @@ impl AppShell {
     pub fn new(source: Option<SessionSource>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let session = cx.new(|cx| SessionModel::new(source, cx));
         let login = cx.new(|cx| login::LoginView::new(session.clone(), window, cx));
-        let chat = cx.new(|cx| chat::ChatView::new(session.clone(), cx));
+        let chat = cx.new(|cx| chat::ChatView::new(session.clone(), window, cx));
         cx.observe(&session, |_, _, cx| cx.notify()).detach();
         Self { session, login, chat }
     }

@@ -4,10 +4,11 @@ use std::{collections::HashMap, rc::Rc};
 
 use botcord_core::{
     guilds::{self, SidebarChannel},
-    messages::{self, Body, ChatMessage, Segment},
+    messages::{self, Author, Body, ChatMessage, Segment},
 };
 use gpui_kit::assets::IconName;
 use gpui_kit::component::Icon;
+use gpui_kit::component::input::{InputEvent, Textarea, TextareaState};
 use gpui_kit::component::message_scroller::{MessageScroller, MessageScrollerState};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -38,7 +39,15 @@ enum Row {
     /// "Welcome to #channel!", above the first message.
     Intro,
     Day(Date),
-    Message { message: Rc<ChatMessage>, group_start: bool },
+    Message { message: Rc<ChatMessage>, group_start: bool, state: SendState },
+}
+
+/// Whether Discord has a message yet.
+#[derive(Clone, PartialEq)]
+enum SendState {
+    Sent,
+    Sending,
+    Failed(SharedString),
 }
 
 /// What identifies a row across updates, so the list can stay where it was.
@@ -68,50 +77,212 @@ struct ChannelList {
 pub struct ChatView {
     session: Entity<SessionModel>,
     store: Entity<MessageStore>,
+    /// The open channel, if messages can be read and sent in it.
     channel: Option<Id<ChannelMarker>>,
-    lists: HashMap<Id<ChannelMarker>, ChannelList>,
-    tz: TimeZone,
+    messages: Entity<MessagesView>,
+    composer: Entity<TextareaState>,
+    /// What was typed in channels other than the open one.
+    drafts: HashMap<Id<ChannelMarker>, String>,
     _subscriptions: Vec<Subscription>,
 }
 
 impl ChatView {
-    pub fn new(session: Entity<SessionModel>, cx: &mut Context<Self>) -> Self {
+    pub fn new(session: Entity<SessionModel>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let store = session.read(cx).messages.clone();
+        let messages = cx.new(|cx| MessagesView::new(store.clone(), cx));
+        let composer = cx.new(|cx| {
+            TextareaState::new(window, cx).auto_grow(1, 12).submit_on_enter(true).placeholder("Message")
+        });
         let subscriptions = vec![
-            cx.observe(&session, |this, _, cx| this.follow_selection(cx)),
-            cx.subscribe(&store, |this, _, HistoryChanged(channel), cx| this.sync(*channel, cx)),
+            cx.observe_in(&session, window, |this, _, window, cx| this.follow_selection(window, cx)),
+            cx.subscribe_in(&composer, window, |this, _, event: &InputEvent, window, cx| match event {
+                InputEvent::PressEnter { shift: false, .. } => this.submit(window, cx),
+                // For the character counter.
+                InputEvent::Change => cx.notify(),
+                _ => {}
+            }),
         ];
         let mut this = Self {
             session,
             store,
             channel: None,
-            lists: HashMap::new(),
-            tz: TimeZone::system(),
+            messages,
+            composer,
+            drafts: HashMap::new(),
             _subscriptions: subscriptions,
         };
-        this.follow_selection(cx);
+        this.follow_selection(window, cx);
         this
     }
 
     /// Opens the channel picked in the sidebar.
-    fn follow_selection(&mut self, cx: &mut Context<Self>) {
+    fn follow_selection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let model = self.session.read(cx);
         if model.cache().is_none() {
             // Logged out: whatever comes next is a new session.
-            self.lists.clear();
+            self.drafts.clear();
             self.channel = None;
+            self.composer.update(cx, |composer, cx| composer.set_value("", window, cx));
+            self.messages.update(cx, |messages, cx| messages.reset(cx));
             return;
         }
-        let channel = open_channel(model).filter(SidebarChannel::can_open).map(|channel| channel.id);
+        let open = open_channel(model);
+        self.messages.update(cx, |messages, cx| messages.show(open.clone(), cx));
+        let open = open.filter(SidebarChannel::can_open);
+        let channel = open.as_ref().map(|channel| channel.id);
         if channel == self.channel {
             return;
         }
+        // Keep what was typed for when the person comes back.
+        if let Some(previous) = self.channel {
+            let draft = self.composer.read(cx).value().to_string();
+            if draft.is_empty() {
+                self.drafts.remove(&previous);
+            } else {
+                self.drafts.insert(previous, draft);
+            }
+        }
+        let draft = channel.and_then(|channel| self.drafts.get(&channel)).cloned().unwrap_or_default();
+        let placeholder = match &open {
+            Some(channel) => format!("Message #{}", channel.name),
+            None => "Message".into(),
+        };
+        self.composer.update(cx, |composer, cx| {
+            composer.set_value(draft, window, cx);
+            composer.set_placeholder(placeholder, window, cx);
+            if channel.is_some() {
+                composer.focus(window, cx);
+            }
+        });
         self.channel = channel;
-        if let Some(channel) = channel {
-            self.store.update(cx, |store, cx| store.open(channel, cx));
-            self.sync(channel, cx);
+        cx.notify();
+    }
+
+    /// Whether the bot may post in the open channel.
+    fn can_send(&self, cx: &App) -> bool {
+        let model = self.session.read(cx);
+        let (Some(channel), Some(cache), Status::Ready(user)) = (self.channel, model.cache(), &model.status) else {
+            return false;
+        };
+        guilds::can_send(cache, channel, Id::new(user.id))
+    }
+
+    /// Sends what's in the message box.
+    fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(channel) = self.channel else { return };
+        let text = self.composer.read(cx).value();
+        let content = text.trim();
+        if content.is_empty() || content.chars().count() > messages::MAX_LENGTH || !self.can_send(cx) {
+            return;
+        }
+        let Status::Ready(user) = &self.session.read(cx).status else { return };
+        let author = Author { id: Id::new(user.id), name: user.name.clone(), avatar_url: user.avatar_url(80), bot: true };
+        let content = content.to_owned();
+        self.store.update(cx, |store, cx| store.send(channel, content, author, cx));
+        self.composer.update(cx, |composer, cx| composer.clean(window, cx));
+        self.messages.update(cx, |messages, cx| messages.scroll_to_end(channel, cx));
+    }
+
+    fn render_composer(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let c = cx.colors();
+        let can_send = self.channel.is_some() && self.can_send(cx);
+        let length = self.composer.read(cx).value().chars().count();
+        // Like Discord, count down only near the limit.
+        let remaining = messages::MAX_LENGTH as i64 - length as i64;
+        let counter = (can_send && remaining < 200).then(|| {
+            div()
+                .absolute()
+                .right_3()
+                .bottom(px(-18.))
+                .text_size(px(12.))
+                .text_color(if remaining < 0 { c.danger } else { c.text_muted })
+                .child(remaining.to_string())
+        });
+
+        let field = if can_send {
+            div().flex_1().min_w_0().py(px(11.)).child(Textarea::new(&self.composer).appearance(false))
+        } else {
+            let text = if self.channel.is_some() {
+                "You do not have permission to send messages in this channel."
+            } else {
+                "Message"
+            };
+            div().flex_1().min_w_0().py(px(13.)).text_color(c.text_muted).child(text)
+        };
+
+        div().flex_none().px_4().pb_6().child(
+            div()
+                .relative()
+                .min_h(px(48.))
+                .px_3()
+                .flex()
+                .items_start()
+                .gap_3()
+                .rounded(px(10.))
+                .bg(c.input)
+                .when(remaining < 0, |this| this.border_1().border_color(c.danger))
+                .child(
+                    div()
+                        .mt(px(10.))
+                        .size(px(28.))
+                        .flex_none()
+                        .rounded_full()
+                        .bg(c.selected)
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(Icon::new(IconName::Plus).size(px(14.)).text_color(c.text)),
+                )
+                .child(field)
+                .children(counter),
+        )
+    }
+
+}
+
+/// The message list. Its own view so that it can be cached: typing in the
+/// message box then doesn't lay every message out again.
+struct MessagesView {
+    store: Entity<MessageStore>,
+    channel: Option<SidebarChannel>,
+    lists: HashMap<Id<ChannelMarker>, ChannelList>,
+    tz: TimeZone,
+    _subscription: Subscription,
+}
+
+impl MessagesView {
+    fn new(store: Entity<MessageStore>, cx: &mut Context<Self>) -> Self {
+        let subscription = cx.subscribe(&store, |this, _, HistoryChanged(channel), cx| this.sync(*channel, cx));
+        Self { store, channel: None, lists: HashMap::new(), tz: TimeZone::system(), _subscription: subscription }
+    }
+
+    fn reset(&mut self, cx: &mut Context<Self>) {
+        self.lists.clear();
+        self.channel = None;
+        cx.notify();
+    }
+
+    /// Shows a channel, fetching its messages if it has any to show.
+    fn show(&mut self, channel: Option<SidebarChannel>, cx: &mut Context<Self>) {
+        if channel == self.channel {
+            return;
+        }
+        let opened = channel.as_ref().filter(|channel| channel.can_open()).map(|channel| channel.id);
+        let was = self.channel.as_ref().map(|channel| channel.id);
+        self.channel = channel;
+        if let Some(id) = opened
+            && was != Some(id)
+        {
+            self.store.update(cx, |store, cx| store.open(id, cx));
+            self.sync(id, cx);
         }
         cx.notify();
+    }
+
+    fn scroll_to_end(&mut self, channel: Id<ChannelMarker>, cx: &mut Context<Self>) {
+        if let Some(list) = self.lists.get(&channel) {
+            list.scroller.update(cx, |scroller, cx| scroller.scroll_to_end(cx));
+        }
     }
 
     /// Brings a channel's rows up to date with its history, keeping the
@@ -234,8 +405,8 @@ impl ChatView {
                     match &rows[ix] {
                         Row::Intro => intro(&channel_name, cx).into_any_element(),
                         Row::Day(day) => day_divider(*day, cx).into_any_element(),
-                        Row::Message { message, group_start } => {
-                            message_row(message, *group_start, now, &tz, cx).into_any_element()
+                        Row::Message { message, group_start, state } => {
+                            message_row(message, *group_start, state, &store, now, &tz, cx).into_any_element()
                         }
                     }
                 })
@@ -257,6 +428,13 @@ impl ChatView {
                 this.child(div().absolute().top_2().left_0().right_0().flex().justify_center().child(notice))
             })
             .into_any_element()
+    }
+}
+
+impl Render for MessagesView {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let channel = self.channel.clone();
+        div().size_full().flex().flex_col().child(self.render_body(channel.as_ref(), cx))
     }
 }
 
@@ -286,12 +464,7 @@ impl Render for ChatView {
                 .child(div().text_color(c.text_muted).child("No channel selected")),
         };
 
-        let body = self.render_body(channel.as_ref(), cx);
-
-        let placeholder = match &channel {
-            Some(channel) => format!("Message #{}", channel.name),
-            None => "Message".into(),
-        };
+        let body = self.messages.clone().cached(StyleRefinement::default().flex_1().min_h_0().w_full());
 
         div()
             .flex_1()
@@ -314,30 +487,7 @@ impl Render for ChatView {
                     .child(header),
             )
             .child(body)
-            .child(
-                div().flex_none().px_4().pb_4().child(
-                    div()
-                        .h(px(48.))
-                        .px_3()
-                        .flex()
-                        .items_center()
-                        .gap_3()
-                        .rounded(px(10.))
-                        .bg(c.input)
-                        .text_color(c.text_muted)
-                        .child(
-                            div()
-                                .size(px(28.))
-                                .rounded_full()
-                                .bg(c.selected)
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .child(Icon::new(IconName::Plus).size(px(14.)).text_color(c.text)),
-                        )
-                        .child(placeholder),
-                ),
-            )
+            .child(self.render_composer(cx))
     }
 }
 
@@ -356,7 +506,21 @@ fn build_rows(history: &History, tz: &TimeZone) -> Vec<Row> {
             rows.push(Row::Day(day));
         }
         let group_start = previous.is_none_or(|previous| !messages::continues_group(previous, message, tz));
-        rows.push(Row::Message { message: Rc::new(message.clone()), group_start });
+        rows.push(Row::Message { message: Rc::new(message.clone()), group_start, state: SendState::Sent });
+        previous = Some(message);
+    }
+    for pending in &history.pending {
+        let message = &pending.message;
+        let day = messages::local_day(message.timestamp, tz);
+        if previous.is_none_or(|previous| messages::local_day(previous.timestamp, tz) != day) {
+            rows.push(Row::Day(day));
+        }
+        let group_start = previous.is_none_or(|previous| !messages::continues_group(previous, message, tz));
+        let state = match &pending.error {
+            Some(error) => SendState::Failed(error.clone()),
+            None => SendState::Sending,
+        };
+        rows.push(Row::Message { message: Rc::new(message.clone()), group_start, state });
         previous = Some(message);
     }
     rows
@@ -423,7 +587,15 @@ fn day_divider(day: Date, cx: &App) -> impl IntoElement {
         .child(line())
 }
 
-fn message_row(message: &ChatMessage, group_start: bool, now: i64, tz: &TimeZone, cx: &App) -> impl IntoElement {
+fn message_row(
+    message: &ChatMessage,
+    group_start: bool,
+    state: &SendState,
+    store: &Entity<MessageStore>,
+    now: i64,
+    tz: &TimeZone,
+    cx: &App,
+) -> impl IntoElement {
     let c = cx.colors();
     let id = message.id.get();
     let row = div()
@@ -482,6 +654,13 @@ fn message_row(message: &ChatMessage, group_start: bool, now: i64, tz: &TimeZone
         this.child(placeholder(format!("{text} (BotCord can't show embeds yet)"), cx))
     })
     .children(message.stickers.iter().map(|name| placeholder(format!("Sticker: {name}"), cx)));
+    let content = match state {
+        SendState::Sent => content,
+        SendState::Sending => content.opacity(0.5),
+        SendState::Failed(error) => {
+            content.text_color(c.danger).child(send_failed(message, error.clone(), store.clone(), cx))
+        }
+    };
 
     if !group_start {
         return div().child(
@@ -545,6 +724,36 @@ fn message_text(message: &ChatMessage, cx: &App) -> Option<RichText> {
         rich = rich.span(" (edited)", HighlightStyle { color: Some(cx.colors().text_muted), ..Default::default() });
     }
     Some(rich)
+}
+
+/// "Couldn't send: … Retry · Delete" under a message that failed.
+fn send_failed(message: &ChatMessage, error: SharedString, store: Entity<MessageStore>, cx: &App) -> impl IntoElement {
+    let c = cx.colors();
+    let (channel, nonce) = (message.channel_id, message.id.get());
+    let action = |id: &'static str, label: &'static str| {
+        div()
+            .id((id, nonce))
+            .text_color(c.link)
+            .cursor_pointer()
+            .hover(|this| this.underline())
+            .child(label)
+    };
+    div()
+        .flex()
+        .flex_wrap()
+        .items_center()
+        .gap_1()
+        .text_size(px(12.))
+        .text_color(c.text_muted)
+        .child(format!("Couldn't send: {error}"))
+        .child(action("retry-send", "Retry").on_click({
+            let store = store.clone();
+            move |_, _, cx| store.update(cx, |store, cx| store.retry(channel, nonce, cx))
+        }))
+        .child("·")
+        .child(action("discard-send", "Delete").on_click(move |_, _, cx| {
+            store.update(cx, |store, cx| store.discard(channel, nonce, cx))
+        }))
 }
 
 fn timestamp(text: String, cx: &App) -> impl IntoElement {

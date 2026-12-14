@@ -10,6 +10,9 @@ use twilight_model::{
     util::ImageHash,
 };
 
+/// The most characters a bot can put in one message.
+pub const MAX_LENGTH: usize = 2000;
+
 /// How far apart two messages from the same person can be and still be
 /// shown as one group under a single name.
 const GROUP_WINDOW_MICROS: i64 = 7 * 60 * 1_000_000;

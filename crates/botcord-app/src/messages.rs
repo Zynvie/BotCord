@@ -5,7 +5,7 @@
 use std::{collections::HashMap, sync::Arc};
 
 use botcord_core::{
-    messages::ChatMessage,
+    messages::{self, Author, Body, ChatMessage},
     session::{self, Api, ApiError},
 };
 use gpui_kit::*;
@@ -28,6 +28,17 @@ pub enum LoadStatus {
     Failed(SharedString),
 }
 
+/// A message the person sent that Discord hasn't confirmed yet.
+#[derive(Clone)]
+pub struct Pending {
+    /// Shown like any other message; its id is the nonce, made from the
+    /// time it was sent, so it sorts after everything already there.
+    pub message: ChatMessage,
+    pub content: String,
+    /// Why sending failed, if it did.
+    pub error: Option<SharedString>,
+}
+
 /// What is known of one channel's messages.
 pub struct History {
     /// Oldest first. Ids grow with time, so this is also sorted by id.
@@ -38,6 +49,8 @@ pub struct History {
     pub loading_older: bool,
     /// Why the last attempt to fetch older messages failed.
     pub older_error: Option<SharedString>,
+    /// Sent messages on their way, oldest first.
+    pub pending: Vec<Pending>,
 }
 
 impl History {
@@ -48,7 +61,13 @@ impl History {
             reached_start: false,
             loading_older: false,
             older_error: None,
+            pending: Vec::new(),
         }
+    }
+
+    fn take_pending(&mut self, nonce: u64) -> Option<Pending> {
+        let index = self.pending.iter().position(|p| p.message.id.get() == nonce)?;
+        Some(self.pending.remove(index))
     }
 
     /// Adds or replaces a message, keeping the list in order.
@@ -87,7 +106,12 @@ pub struct MessageStore {
     /// an earlier one are dropped.
     generation: u64,
     channels: HashMap<Id<ChannelMarker>, History>,
+    /// How many messages were sent, to tell apart nonces made in the same
+    /// millisecond.
+    sent: u64,
 }
+
+const DISCORD_EPOCH_MS: u64 = 1_420_070_400_000;
 
 impl EventEmitter<HistoryChanged> for MessageStore {}
 
@@ -117,6 +141,95 @@ impl MessageStore {
         }
         cx.emit(HistoryChanged(channel));
         self.fetch(channel, None, cx);
+    }
+
+    /// Sends a message, showing it right away while Discord confirms it.
+    pub fn send(&mut self, channel: Id<ChannelMarker>, content: String, author: Author, cx: &mut Context<Self>) {
+        let Some(history) = self.channels.get_mut(&channel) else { return };
+        let now = messages::now_micros();
+        // A snowflake for now, as Discord makes them, so it sorts like one.
+        let nonce = (((now / 1000) as u64).saturating_sub(DISCORD_EPOCH_MS) << 22) | (self.sent & 0xfff);
+        self.sent += 1;
+        let message = ChatMessage {
+            id: Id::new(nonce.max(1)),
+            channel_id: channel,
+            author,
+            body: Body::Text(content.clone()),
+            timestamp: now,
+            edited: false,
+            is_reply: false,
+            attachments: Vec::new(),
+            embeds: 0,
+            stickers: Vec::new(),
+        };
+        history.pending.push(Pending { message, content, error: None });
+        cx.emit(HistoryChanged(channel));
+        self.post(channel, nonce, cx);
+    }
+
+    /// Tries a failed message again.
+    pub fn retry(&mut self, channel: Id<ChannelMarker>, nonce: u64, cx: &mut Context<Self>) {
+        let Some(history) = self.channels.get_mut(&channel) else { return };
+        let Some(pending) = history.pending.iter_mut().find(|p| p.message.id.get() == nonce) else { return };
+        if pending.error.take().is_none() {
+            return;
+        }
+        cx.emit(HistoryChanged(channel));
+        self.post(channel, nonce, cx);
+    }
+
+    /// Forgets a message that failed to send.
+    pub fn discard(&mut self, channel: Id<ChannelMarker>, nonce: u64, cx: &mut Context<Self>) {
+        if let Some(history) = self.channels.get_mut(&channel)
+            && history.take_pending(nonce).is_some()
+        {
+            cx.emit(HistoryChanged(channel));
+        }
+    }
+
+    fn post(&mut self, channel: Id<ChannelMarker>, nonce: u64, cx: &mut Context<Self>) {
+        let Some(api) = self.api.clone() else { return };
+        let Some(content) = self
+            .channels
+            .get(&channel)
+            .and_then(|history| history.pending.iter().find(|p| p.message.id.get() == nonce))
+            .map(|pending| pending.content.clone())
+        else {
+            return;
+        };
+        let generation = self.generation;
+        let request = session::runtime().spawn(api.create_message(channel, content, nonce));
+        cx.spawn(async move |this, cx| {
+            let result = match request.await {
+                Ok(result) => result,
+                Err(error) => Err(ApiError::Network(error.to_string())),
+            };
+            this.update(cx, |this, cx| {
+                if this.generation != generation {
+                    return;
+                }
+                let Some(history) = this.channels.get_mut(&channel) else { return };
+                match result {
+                    Ok(message) => {
+                        history.take_pending(nonce);
+                        history.upsert(ChatMessage::from_message(&message));
+                    }
+                    Err(error) => {
+                        tracing::warn!(%error, %channel, "could not send a message");
+                        let text = match error {
+                            ApiError::Forbidden => "The bot doesn't have permission to send messages here.".into(),
+                            error => error.to_string(),
+                        };
+                        if let Some(pending) = history.pending.iter_mut().find(|p| p.message.id.get() == nonce) {
+                            pending.error = Some(text.into());
+                        }
+                    }
+                }
+                cx.emit(HistoryChanged(channel));
+            })
+            .ok();
+        })
+        .detach();
     }
 
     /// Fetches the page before the oldest message held, if there is one.
@@ -177,7 +290,13 @@ impl MessageStore {
                     history.loading_older = false;
                     history.older_error = Some(error.to_string().into());
                 } else {
-                    history.status = LoadStatus::Failed(error.to_string().into());
+                    let text = match error {
+                        ApiError::Forbidden => {
+                            "The bot doesn't have permission to read this channel's message history.".into()
+                        }
+                        error => error.to_string(),
+                    };
+                    history.status = LoadStatus::Failed(text.into());
                 }
             }
         }
@@ -190,7 +309,15 @@ impl MessageStore {
         let channel = match event {
             Event::MessageCreate(create) => {
                 let Some(history) = self.channels.get_mut(&create.message.channel_id) else { return };
-                history.upsert(ChatMessage::from_message(&create.message));
+                let message = ChatMessage::from_message(&create.message);
+                // Our own message can arrive here before the reply to sending
+                // it does; it replaces the copy shown while sending.
+                if let Some(index) = history.pending.iter().position(|p| {
+                    p.error.is_none() && p.message.author.id == message.author.id && p.content == create.message.content
+                }) {
+                    history.pending.remove(index);
+                }
+                history.upsert(message);
                 create.message.channel_id
             }
             Event::MessageUpdate(update) => {

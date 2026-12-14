@@ -148,8 +148,11 @@ pub type EventReceiver = mpsc::UnboundedReceiver<SessionEvent>;
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum ApiError {
-    #[error("The bot doesn't have permission to read this channel's message history.")]
+    #[error("The bot doesn't have permission to do that here.")]
     Forbidden,
+    /// Discord turned the request down, with its reason.
+    #[error("{0}")]
+    Rejected(String),
     #[error("Couldn't reach Discord: {0}")]
     Network(String),
 }
@@ -167,6 +170,9 @@ pub trait Api: Send + Sync + 'static {
         before: Option<Id<MessageMarker>>,
         limit: u16,
     ) -> ApiFuture<Vec<Message>>;
+
+    /// Posts a message, tagged with `nonce` so it can be told apart.
+    fn create_message(&self, channel: Id<ChannelMarker>, content: String, nonce: u64) -> ApiFuture<Message>;
 }
 
 struct HttpApi(Arc<Client>);
@@ -189,11 +195,27 @@ impl Api for HttpApi {
             response.models().await.map_err(|error| ApiError::Network(error_chain(&error)))
         })
     }
+
+    fn create_message(&self, channel: Id<ChannelMarker>, content: String, nonce: u64) -> ApiFuture<Message> {
+        let client = self.0.clone();
+        Box::pin(async move {
+            let response = client
+                .create_message(channel)
+                .content(&content)
+                .nonce(nonce)
+                .await
+                .map_err(api_error)?;
+            response.model().await.map_err(|error| ApiError::Network(error_chain(&error)))
+        })
+    }
 }
 
 fn api_error(error: twilight_http::Error) -> ApiError {
     match error.kind() {
         ErrorType::Response { status, .. } if status.get() == 403 => ApiError::Forbidden,
+        ErrorType::Response { error: twilight_http::api_error::ApiError::General(error), .. } => {
+            ApiError::Rejected(error.message.clone())
+        }
         _ => ApiError::Network(error_chain(&error)),
     }
 }

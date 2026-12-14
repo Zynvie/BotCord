@@ -19,3 +19,8 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 [profile.release]
 lto = "thin"
 codegen-units = 1
+
+# Dependencies (GPUI's text shaping above all) are far too slow unoptimised;
+# our own crates stay quick to rebuild.
+[profile.dev.package."*"]
+opt-level = 2
