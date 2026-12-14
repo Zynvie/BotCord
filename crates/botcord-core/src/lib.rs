@@ -13,9 +13,11 @@ pub fn config_dir() -> Option<PathBuf> {
 
 pub mod accounts;
 pub mod audit_log;
+pub mod automod;
 pub mod channel_settings;
 pub mod devtools;
 pub mod expressions;
+pub mod integrations;
 pub mod dms;
 pub mod emoji;
 pub mod embeds;

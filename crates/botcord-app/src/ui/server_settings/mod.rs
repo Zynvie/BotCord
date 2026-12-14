@@ -6,9 +6,11 @@ mod audit_log;
 mod bans;
 mod channel;
 mod expressions;
+mod integrations;
 mod overview;
 mod people;
 mod roles;
+mod safety;
 
 use std::{
     cell::{Cell, RefCell},
@@ -53,6 +55,9 @@ pub enum Section {
     Widget,
     Emoji,
     Stickers,
+    SafetySetup,
+    AutoMod,
+    Integrations,
 }
 
 impl Section {
@@ -70,6 +75,9 @@ impl Section {
             Self::Widget => "Widget",
             Self::Emoji => "Emoji",
             Self::Stickers => "Stickers",
+            Self::SafetySetup => "Safety Setup",
+            Self::AutoMod => "AutoMod",
+            Self::Integrations => "Integrations",
         }
     }
 
@@ -87,6 +95,9 @@ impl Section {
             Self::Widget => IconName::LayoutDashboard,
             Self::Emoji => IconName::FaceSlightlySmiling,
             Self::Stickers => IconName::Sticker,
+            Self::SafetySetup => IconName::ShieldCheck,
+            Self::AutoMod => IconName::Bot,
+            Self::Integrations => IconName::Puzzle,
         }
     }
 
@@ -100,7 +111,8 @@ impl Section {
             Self::ChannelOverview | Self::ChannelInvites => Permissions::MANAGE_CHANNELS,
             Self::ChannelPermissions => Permissions::MANAGE_ROLES,
             Self::Members => Permissions::empty(),
-            Self::Invites | Self::Widget => Permissions::MANAGE_GUILD,
+            Self::Invites | Self::Widget | Self::SafetySetup | Self::AutoMod => Permissions::MANAGE_GUILD,
+            Self::Integrations => Permissions::MANAGE_WEBHOOKS,
             Self::Emoji | Self::Stickers => Permissions::CREATE_GUILD_EXPRESSIONS,
         }
     }
@@ -114,7 +126,8 @@ impl Section {
             Self::ChannelOverview | Self::ChannelInvites => "Manage Channel",
             Self::ChannelPermissions => "Manage Permissions",
             Self::Members => "",
-            Self::Invites | Self::Widget => "Manage Server",
+            Self::Invites | Self::Widget | Self::SafetySetup | Self::AutoMod => "Manage Server",
+            Self::Integrations => "Manage Webhooks",
             Self::Emoji | Self::Stickers => "Create Expressions",
         }
     }
@@ -123,7 +136,8 @@ impl Section {
 /// The groups of the nav, as Discord groups them.
 const GROUPS: &[(Option<&str>, &[Section])] = &[
     (None, &[Section::Overview, Section::Roles, Section::Emoji, Section::Stickers, Section::Widget]),
-    (Some("Moderation"), &[Section::AuditLog, Section::Bans]),
+    (Some("Apps"), &[Section::Integrations]),
+    (Some("Moderation"), &[Section::SafetySetup, Section::AutoMod, Section::AuditLog, Section::Bans]),
     (Some("People"), &[Section::Members, Section::Invites]),
 ];
 
@@ -182,6 +196,8 @@ pub struct ServerSettings {
     channel_page: channel::ChannelPage,
     people: people::PeoplePage,
     expressions: expressions::ExpressionsPage,
+    safety: safety::SafetyPage,
+    integrations: integrations::IntegrationsPage,
     /// The server's invites, None until they come in.
     server_invites: Option<Vec<botcord_core::channel_settings::Invite>>,
     /// Where each dropdown was drawn, so its menu opens under it.
@@ -215,6 +231,8 @@ impl ServerSettings {
             channel_page: channel::ChannelPage::new(window, cx),
             people: people::PeoplePage::new(window, cx),
             expressions: expressions::ExpressionsPage::new(window, cx),
+            safety: safety::SafetyPage::new(window, cx),
+            integrations: integrations::IntegrationsPage::new(window, cx),
             server_invites: None,
             channel: None,
             session,
@@ -250,6 +268,8 @@ impl ServerSettings {
         self.roles.close_editor();
         self.audit.clear();
         self.bans.clear();
+        self.safety.clear();
+        self.integrations.clear();
         window.focus(&self.focus, cx);
         cx.notify();
     }
@@ -295,6 +315,9 @@ impl ServerSettings {
                 Section::Emoji | Section::Stickers => self.expressions.clear(),
                 Section::Invites => self.load_server_invites(window, cx),
                 Section::Widget => self.load_widget(window, cx),
+                Section::SafetySetup => self.load_safety(cx),
+                Section::AutoMod => self.load_rules(window, cx),
+                Section::Integrations => self.load_integrations(window, cx),
             }
         }
         cx.notify();
@@ -321,6 +344,8 @@ impl ServerSettings {
             Section::Roles => self.roles.dirty(guild, &self.session, cx),
             Section::AuditLog | Section::Bans | Section::ChannelInvites | Section::Members | Section::Invites | Section::Emoji | Section::Stickers => false,
             Section::Widget => self.people.widget_dirty(),
+            Section::SafetySetup => self.safety.dirty(),
+            Section::AutoMod | Section::Integrations => false,
             Section::ChannelOverview => self.channel.is_some_and(|channel| self.channel_page.overview_dirty(channel, &self.session, cx)),
             Section::ChannelPermissions => self.channel.is_some_and(|channel| self.channel_page.permissions_dirty(channel, &self.session, cx)),
         }
@@ -357,6 +382,8 @@ impl ServerSettings {
             }
             Section::AuditLog | Section::Bans | Section::ChannelInvites | Section::Members | Section::Invites | Section::Emoji | Section::Stickers => {}
             Section::Widget => self.save_widget(window, cx),
+            Section::SafetySetup => self.save_safety(window, cx),
+            Section::AutoMod | Section::Integrations => {}
             Section::ChannelOverview | Section::ChannelPermissions => {
                 let Some(channel) = self.channel else { return };
                 let call = if self.section == Section::ChannelOverview { self.channel_page.save_overview(channel, &self.session, cx) } else { self.channel_page.save_permissions(channel, &self.session, cx) };
@@ -380,6 +407,8 @@ impl ServerSettings {
             Section::Roles => self.roles.reset(guild, &self.session, window, cx),
             Section::AuditLog | Section::Bans | Section::ChannelInvites | Section::Members | Section::Invites | Section::Emoji | Section::Stickers => {}
             Section::Widget => self.reset_widget(),
+            Section::SafetySetup => self.reset_safety(),
+            Section::AutoMod | Section::Integrations => {}
             Section::ChannelOverview | Section::ChannelPermissions => {
                 if let Some(channel) = self.channel {
                     self.channel_page.load(channel, &self.session, window, cx);
@@ -637,6 +666,9 @@ impl ServerSettings {
             Section::Widget => self.render_widget(guild, allowed, cx).into_any_element(),
             Section::Emoji => self.render_emoji(guild, allowed, cx).into_any_element(),
             Section::Stickers => self.render_stickers(guild, allowed, cx).into_any_element(),
+            Section::SafetySetup => self.render_safety(guild, allowed, cx).into_any_element(),
+            Section::AutoMod => self.render_automod(guild, allowed, cx).into_any_element(),
+            Section::Integrations => self.render_integrations(guild, allowed, cx).into_any_element(),
         };
         let notice = (!allowed).then(|| {
             div()
@@ -651,9 +683,10 @@ impl ServerSettings {
                 .text_size(px(14.))
                 .text_color(c.text_muted)
                 .child(Icon::new(IconName::Lock).size(px(16.)))
-                .child(format!("The bot needs the {} permission to {} these.", section.needs_name(), if matches!(section, Section::AuditLog | Section::Bans | Section::ChannelInvites | Section::Invites) { "see" } else { "change" }))
+                .child(format!("The bot needs the {} permission to {} these.", section.needs_name(), if matches!(section, Section::AuditLog | Section::Bans | Section::ChannelInvites | Section::Invites | Section::Integrations) { "see" } else { "change" }))
         });
-        let error = self.error.clone().filter(|_| !self.dirty(cx)).map(|error| error_banner(error, cx));
+        // The rule editor shows its own errors, next to what's wrong.
+        let error = self.error.clone().filter(|_| !self.dirty(cx) && !(section == Section::AutoMod && self.safety_editing())).map(|error| error_banner(error, cx));
         let dirty = self.dirty(cx);
 
         div()
