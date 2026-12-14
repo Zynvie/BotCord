@@ -104,6 +104,9 @@ pub struct ProfilePopout {
     /// outside the card.
     add_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     dropdown_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
+    /// Where the ⋯ button was drawn, so pressing it toggles its menu rather
+    /// than counting as a click outside.
+    more_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -155,6 +158,7 @@ impl ProfilePopout {
             role_search,
             add_bounds: Rc::default(),
             dropdown_bounds: Rc::default(),
+            more_bounds: Rc::default(),
             _subscriptions: subscriptions,
         }
     }
@@ -533,6 +537,7 @@ impl ProfilePopout {
                     .items_center()
                     .justify_center()
                     .on_click(cx.listener(|this, _, _, cx| this.toggle_menu(cx)))
+                    .child(bounds_recorder(self.more_bounds.clone()))
                     .child(Icon::new(IconName::Ellipsis).size(px(18.)).text_color(white())),
             )
     }
@@ -958,6 +963,14 @@ impl ProfilePopout {
             .border_1()
             .border_color(c.border)
             .shadow_lg()
+            // Closes on a press anywhere else, but the ⋯ button toggles it.
+            .on_mouse_down_out(cx.listener(|this, event: &MouseDownEvent, _, cx| {
+                let on_button = this.more_bounds.get().is_some_and(|bounds| bounds.contains(&event.position));
+                if !on_button && let Some(opened) = &mut this.opened && opened.menu {
+                    opened.menu = false;
+                    cx.notify();
+                }
+            }))
             .child(item("profile-mention", IconName::AtSign, "Mention").on_click(cx.listener(move |this, _, _, cx| {
                 cx.emit(Mention(user));
                 this.close(cx);
