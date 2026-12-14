@@ -33,6 +33,7 @@ impl AppSettings {
                 tracing::warn!(%error, "could not save settings");
             }
         });
+        crate::ui::devtools::developer_mode_changed(cx);
         cx.refresh_windows();
     }
 }

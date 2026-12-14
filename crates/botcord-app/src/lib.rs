@@ -1,6 +1,7 @@
 //! The BotCord desktop app. `main.rs` just calls [`run`].
 
 mod assets;
+mod log;
 mod messages;
 mod session;
 mod settings;
@@ -12,7 +13,6 @@ pub use session::SessionSource;
 use botcord_core::{APP_ID, APP_NAME};
 use gpui_kit::component::{Theme, ThemeMode, TitleBar};
 use gpui_kit::*;
-use tracing_subscriber::EnvFilter;
 
 #[derive(Default)]
 pub struct RunOptions {
@@ -22,11 +22,7 @@ pub struct RunOptions {
 
 pub fn run(options: RunOptions) {
     let RunOptions { session_source } = options;
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("warn,botcord=info,gpui::text_system=error,gpui_component::theme::mono_font=error")),
-        )
-        .init();
+    log::init();
 
     // Downloads avatars and server icons. A generic user agent, as Discord's
     // CDN doesn't need to know more.
@@ -44,6 +40,7 @@ pub fn run(options: RunOptions) {
             theme::apply_to_components(&colors, cx);
             cx.set_global(colors);
             settings::AppSettings::load(cx);
+            ui::devtools::init(cx);
 
             let bounds = Bounds::centered(None, size(px(1280.), px(800.)), cx);
             let window_options = WindowOptions {

@@ -1,11 +1,18 @@
-use botcord_core::APP_NAME;
 use gpui_kit::component::TitleBar as KitTitleBar;
 use gpui_kit::*;
 
 use crate::{assets::LOGO, theme::ActiveColors};
 
 #[derive(IntoElement)]
-pub struct TitleBar;
+pub struct TitleBar {
+    title: SharedString,
+}
+
+impl TitleBar {
+    pub fn new(title: impl Into<SharedString>) -> Self {
+        Self { title: title.into() }
+    }
+}
 
 impl RenderOnce for TitleBar {
     fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
@@ -20,7 +27,7 @@ impl RenderOnce for TitleBar {
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(c.text_muted)
                 .child(svg().path(LOGO).w(px(16.)).h(px(12.)).text_color(c.text))
-                .child(APP_NAME),
+                .child(self.title),
         )
     }
 }

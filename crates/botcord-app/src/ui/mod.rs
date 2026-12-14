@@ -1,6 +1,7 @@
 pub mod avatar;
 mod channel_sidebar;
 mod chat;
+pub mod devtools;
 mod login;
 mod member_list;
 pub mod profile;
@@ -47,6 +48,8 @@ impl AppShell {
         let chat = cx.new(|cx| chat::ChatView::new(session.clone(), profile.clone(), window, cx));
         let members = cx.new(|cx| member_list::MemberList::new(session.clone(), profile.clone(), cx));
         let settings = cx.new(|cx| settings::SettingsModal::new(session.clone(), window, cx));
+        devtools::set_session(session.clone(), cx);
+        cx.subscribe(&settings, |_, _, _: &settings::OpenDevTools, cx| devtools::open(cx)).detach();
         cx.observe(&session, |_, _, cx| cx.notify()).detach();
         cx.subscribe_in(&profile, window, |this, _, profile::Mention(user), window, cx| {
             this.chat.update(cx, |chat, cx| chat.insert_mention(*user, window, cx));
@@ -83,7 +86,7 @@ impl Render for AppShell {
                 .font_family(crate::assets::UI_FONT)
                 .text_color(c.text)
                 .text_size(px(14.))
-                .child(title_bar::TitleBar)
+                .child(title_bar::TitleBar::new(botcord_core::APP_NAME))
                 .child(div().relative().flex_1().min_h_0().child(body).child(self.settings.clone()))
                 .child(self.profile.clone()),
         )

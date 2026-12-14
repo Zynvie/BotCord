@@ -18,6 +18,9 @@ botcord-core.workspace = true
 gpui-kit.workspace = true
 gpui-pre-reqwest-client = "0.3.16"
 jiff = "0.2"
+memory-stats = "1"
+serde = "1"
+serde_json = "1"
 tracing.workspace = true
 tracing-subscriber.workspace = true
 twilight-cache-inmemory = { version = "0.18", features = ["permission-calculator"] }

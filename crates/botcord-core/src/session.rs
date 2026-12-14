@@ -9,8 +9,16 @@ use std::{
 
 use tokio::{runtime::Runtime, sync::mpsc, task::JoinHandle};
 use twilight_cache_inmemory::InMemoryCache;
-use twilight_gateway::{Event, EventTypeFlags, Intents, MessageSender, Shard, ShardId, StreamExt as _};
-use twilight_http::{Client, error::ErrorType};
+use futures_util::StreamExt as _;
+use twilight_gateway::{Event, EventTypeFlags, Intents, Message as GatewayMessage, MessageSender, Shard, ShardId};
+use twilight_http::{
+    Client,
+    error::ErrorType,
+    request::{Method, RequestBuilder},
+    response::marker::EmptyBody,
+};
+
+use crate::devtools::{ApiSource, recorder};
 use twilight_model::{
     channel::Message,
     guild::Member,
@@ -248,6 +256,77 @@ pub trait Api: Send + Sync + 'static {
 
     /// Gives a member a role.
     fn add_role(&self, guild: Id<GuildMarker>, user: Id<UserMarker>, role: Id<RoleMarker>) -> ApiFuture<()>;
+
+    /// Any request, for the DevTools console. The token is added without
+    /// ever being shown; an error status is an answer, not an [`ApiError`].
+    fn raw(&self, method: RawMethod, path: String, body: Option<String>) -> ApiFuture<RawResponse> {
+        let _ = (method, path, body);
+        Box::pin(async { Err(ApiError::Rejected("This session can't send requests of its own.".into())) })
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RawMethod {
+    Get,
+    Post,
+    Put,
+    Patch,
+    Delete,
+}
+
+impl RawMethod {
+    pub fn parse(text: &str) -> Option<Self> {
+        Some(match text.to_ascii_uppercase().as_str() {
+            "GET" => Self::Get,
+            "POST" => Self::Post,
+            "PUT" => Self::Put,
+            "PATCH" => Self::Patch,
+            "DELETE" => Self::Delete,
+            _ => return None,
+        })
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Get => "GET",
+            Self::Post => "POST",
+            Self::Put => "PUT",
+            Self::Patch => "PATCH",
+            Self::Delete => "DELETE",
+        }
+    }
+
+    fn twilight(self) -> Method {
+        match self {
+            Self::Get => Method::Get,
+            Self::Post => Method::Post,
+            Self::Put => Method::Put,
+            Self::Patch => Method::Patch,
+            Self::Delete => Method::Delete,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RawResponse {
+    pub status: u16,
+    pub body: String,
+}
+
+/// A path as typed, like `/users/@me` or a full API URL, the way
+/// twilight wants it: `users/@me`.
+pub fn api_path(path: &str) -> String {
+    let path = path.trim();
+    let path = path
+        .strip_prefix("https://discord.com")
+        .or_else(|| path.strip_prefix("https://discordapp.com"))
+        .unwrap_or(path);
+    let path = path.trim_start_matches('/');
+    let path = match path.strip_prefix("api/") {
+        Some(rest) => rest.strip_prefix('v').and_then(|rest| rest.split_once('/')).map_or(rest, |(_, rest)| rest),
+        None => path,
+    };
+    path.to_owned()
 }
 
 
@@ -321,6 +400,126 @@ impl Api for HttpApi {
             Ok(())
         })
     }
+
+    fn raw(&self, method: RawMethod, path: String, body: Option<String>) -> ApiFuture<RawResponse> {
+        let client = self.0.clone();
+        Box::pin(async move {
+            let mut request = RequestBuilder::raw(method.twilight(), api_path(&path));
+            if let Some(body) = body {
+                // Twilight marks a body as JSON itself.
+                request = request.body(body.into_bytes());
+            }
+            let request = request.build().map_err(|error| ApiError::Rejected(error_chain(&error)))?;
+            match client.request::<EmptyBody>(request).await {
+                Ok(response) => {
+                    let status = response.status().get();
+                    let body = response.bytes().await.map_err(model_error)?;
+                    Ok(RawResponse { status, body: String::from_utf8_lossy(&body).into_owned() })
+                }
+                Err(error) => match error.kind() {
+                    ErrorType::Response { body, status, .. } => {
+                        Ok(RawResponse { status: status.get(), body: String::from_utf8_lossy(body).into_owned() })
+                    }
+                    _ => Err(ApiError::Network(error_chain(&error))),
+                },
+            }
+        })
+    }
+}
+
+/// Records every call it passes on, for DevTools.
+struct RecordingApi(Arc<dyn Api>);
+
+impl RecordingApi {
+    fn wrap(api: Arc<dyn Api>) -> Arc<dyn Api> {
+        Arc::new(Self(api))
+    }
+}
+
+fn record<T: Send + 'static>(
+    source: ApiSource,
+    method: &str,
+    path: String,
+    body: Option<&str>,
+    call: ApiFuture<T>,
+    describe: fn(&T) -> (Option<u16>, Option<String>),
+) -> ApiFuture<T> {
+    let id = recorder().api_started(source, method, &path, body);
+    if id.is_none() {
+        return call;
+    }
+    Box::pin(async move {
+        let started = std::time::Instant::now();
+        let result = call.await;
+        let elapsed = started.elapsed();
+        match &result {
+            Ok(value) => {
+                let (status, body) = describe(value);
+                recorder().api_finished(id, elapsed, status, body.as_deref(), None);
+            }
+            Err(error) => {
+                let status = matches!(error, ApiError::Forbidden).then_some(403);
+                recorder().api_finished(id, elapsed, status, None, Some(&error.to_string()));
+            }
+        }
+        result
+    })
+}
+
+fn json_answer<T: serde::Serialize>(value: &T) -> (Option<u16>, Option<String>) {
+    (Some(200), serde_json::to_string_pretty(value).ok())
+}
+
+impl Api for RecordingApi {
+    fn channel_messages(
+        &self,
+        channel: Id<ChannelMarker>,
+        before: Option<Id<MessageMarker>>,
+        limit: u16,
+    ) -> ApiFuture<Vec<Message>> {
+        let mut path = format!("channels/{channel}/messages?limit={limit}");
+        if let Some(before) = before {
+            path.push_str(&format!("&before={before}"));
+        }
+        record(ApiSource::App, "GET", path, None, self.0.channel_messages(channel, before, limit), json_answer)
+    }
+
+    fn create_message(&self, channel: Id<ChannelMarker>, content: String, nonce: u64) -> ApiFuture<Message> {
+        let body = serde_json::json!({ "content": content, "nonce": nonce.to_string() }).to_string();
+        let call = self.0.create_message(channel, content, nonce);
+        record(ApiSource::App, "POST", format!("channels/{channel}/messages"), Some(&body), call, json_answer)
+    }
+
+    fn user(&self, user: Id<UserMarker>) -> ApiFuture<User> {
+        record(ApiSource::App, "GET", format!("users/{user}"), None, self.0.user(user), json_answer)
+    }
+
+    fn member(&self, guild: Id<GuildMarker>, user: Id<UserMarker>) -> ApiFuture<Option<Member>> {
+        let call = self.0.member(guild, user);
+        record(ApiSource::App, "GET", format!("guilds/{guild}/members/{user}"), None, call, |member| match member {
+            Some(member) => json_answer(member),
+            None => (Some(404), None),
+        })
+    }
+
+    fn send_dm(&self, user: Id<UserMarker>, content: String) -> ApiFuture<Message> {
+        let body = serde_json::json!({ "recipient_id": user.to_string(), "content": content }).to_string();
+        let call = self.0.send_dm(user, content);
+        // Two requests really: opening the DM channel, then posting in it.
+        record(ApiSource::App, "POST", "users/@me/channels → channels/{dm}/messages".into(), Some(&body), call, json_answer)
+    }
+
+    fn add_role(&self, guild: Id<GuildMarker>, user: Id<UserMarker>, role: Id<RoleMarker>) -> ApiFuture<()> {
+        let call = self.0.add_role(guild, user, role);
+        record(ApiSource::App, "PUT", format!("guilds/{guild}/members/{user}/roles/{role}"), None, call, |()| (Some(204), None))
+    }
+
+    fn raw(&self, method: RawMethod, path: String, body: Option<String>) -> ApiFuture<RawResponse> {
+        let call = self.0.raw(method, path.clone(), body.clone());
+        record(ApiSource::Console, method.name(), api_path(&path), body.as_deref(), call, |response| {
+            (Some(response.status), Some(response.body.clone()))
+        })
+    }
 }
 
 fn model_error(error: twilight_http::response::DeserializeBodyError) -> ApiError {
@@ -369,8 +568,9 @@ impl Session {
             let _runtime = runtime().enter();
             Client::new(token.clone())
         };
+        recorder().add_secret(&token);
         let client = Arc::new(client);
-        let api = Arc::new(HttpApi(client.clone()));
+        let api = RecordingApi::wrap(Arc::new(HttpApi(client.clone())));
         let link = Arc::new(Mutex::new(GatewayLink::CLOSED));
         let request_members: MemberRequests = {
             let link = link.clone();
@@ -382,8 +582,15 @@ impl Session {
                 {
                     let presences = link.intents.contains(Intents::GUILD_PRESENCES);
                     let request = RequestGuildMembers::builder(guild).presences(presences).query("", None);
-                    if let Err(error) = sender.command(&request) {
-                        tracing::warn!(%error, "could not ask for members");
+                    match sender.command(&request) {
+                        Ok(()) => {
+                            if recorder().is_enabled()
+                                && let Ok(json) = serde_json::to_string(&request)
+                            {
+                                recorder().sent(&json);
+                            }
+                        }
+                        Err(error) => tracing::warn!(%error, "could not ask for members"),
                     }
                 }
             })
@@ -396,7 +603,7 @@ impl Session {
     /// recorded set of events. `task` sends the events and must apply each
     /// to `cache` first; `api` answers requests.
     pub fn from_parts(cache: Arc<Cache>, api: Arc<dyn Api>, task: JoinHandle<()>) -> Self {
-        Self { cache, api, task, request_members: Arc::new(|_| {}) }
+        Self { cache, api: RecordingApi::wrap(api), task, request_members: Arc::new(|_| {}) }
     }
 
     /// Answers [`Session::request_members`] some other way.
@@ -494,9 +701,26 @@ async fn next_events(
     cache: &Cache,
     events: &mpsc::UnboundedSender<SessionEvent>,
 ) -> Option<LoginError> {
-    while let Some(item) = shard.next_event(EventTypeFlags::all()).await {
+    // What `next_event` does, but with the raw JSON in hand for DevTools.
+    while let Some(item) = shard.next().await {
         let event = match item {
-            Ok(event) => event,
+            Ok(GatewayMessage::Close(frame)) => {
+                recorder().disconnected();
+                Event::GatewayClose(frame)
+            }
+            Ok(GatewayMessage::Text(json)) => {
+                if recorder().is_enabled() {
+                    recorder().received(&json, shard.latency().recent().first().copied());
+                }
+                match twilight_gateway::parse(json, EventTypeFlags::all()) {
+                    Ok(Some(event)) => event.into(),
+                    Ok(None) => continue,
+                    Err(error) => {
+                        tracing::warn!(%error, "could not read a gateway event");
+                        continue;
+                    }
+                }
+            }
             Err(error) => {
                 tracing::warn!(%error, "gateway error");
                 continue;
@@ -548,6 +772,16 @@ mod tests {
         assert!(privileged.intents().contains(Intents::GUILD_MEMBERS | Intents::GUILD_PRESENCES));
         assert!(!privileged.intents().contains(Intents::MESSAGE_CONTENT));
         assert_eq!(PrivilegedIntents::NONE.intents(), BASE_INTENTS);
+    }
+
+    #[test]
+    fn reads_api_paths_however_they_are_typed() {
+        assert_eq!(api_path("/users/@me"), "users/@me");
+        assert_eq!(api_path("users/@me"), "users/@me");
+        assert_eq!(api_path("https://discord.com/api/v10/channels/1/messages?limit=5"), "channels/1/messages?limit=5");
+        assert_eq!(api_path("/api/guilds/2"), "guilds/2");
+        assert_eq!(RawMethod::parse("patch"), Some(RawMethod::Patch));
+        assert_eq!(RawMethod::parse("FETCH"), None);
     }
 
     #[test]
