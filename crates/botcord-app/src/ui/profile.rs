@@ -2,11 +2,11 @@
 //! message: their picture, status, roles and when they joined, with a box
 //! for sending them a direct message.
 
-use std::collections::HashMap;
+use std::{collections::HashMap, time::Duration};
 
 use botcord_core::{
     guilds,
-    members::{self, Fetched, Presence, Profile, RoleChip},
+    members::{self, ActivityCard, Fetched, Presence, Profile, RoleChip},
     messages,
     session::{self, ApiError},
 };
@@ -27,7 +27,7 @@ use super::{
     tooltip::{Tooltip, TooltipExt as _},
 };
 use crate::{
-    assets::LOGO,
+    assets::{GAMEPAD, LOGO},
     session::{MembersChanged, SessionModel},
     theme::ActiveColors,
 };
@@ -65,7 +65,8 @@ struct Opened {
     side: Side,
     menu: bool,
     picking_role: bool,
-    adding_role: Option<Id<RoleMarker>>,
+    /// The role being given or taken away.
+    changing_role: Option<Id<RoleMarker>>,
     role_error: Option<SharedString>,
     dm: DmState,
     full_bio: bool,
@@ -90,6 +91,8 @@ pub struct ProfilePopout {
     /// people the cache doesn't have.
     fetched: HashMap<(Id<GuildMarker>, Id<UserMarker>), Fetch>,
     tz: TimeZone,
+    /// Redraws every second while open, for activity timers.
+    ticker: Option<Task<()>>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -125,6 +128,7 @@ impl ProfilePopout {
             focus: cx.focus_handle(),
             fetched: HashMap::new(),
             tz: TimeZone::system(),
+            ticker: None,
             _subscriptions: subscriptions,
         }
     }
@@ -147,7 +151,7 @@ impl ProfilePopout {
             side,
             menu: false,
             picking_role: false,
-            adding_role: None,
+            changing_role: None,
             role_error: None,
             dm: DmState::Idle,
             full_bio: false,
@@ -157,11 +161,35 @@ impl ProfilePopout {
             self.update_placeholder(window, cx);
         }
         self.fetch(guild, user, window, cx);
+        self.tick(cx);
         window.focus(&self.focus, cx);
         cx.notify();
     }
 
+    /// Keeps activity timers counting while the card is open.
+    fn tick(&mut self, cx: &mut Context<Self>) {
+        // A new one replaces any old one.
+        self.ticker = Some(cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(Duration::from_secs(1)).await;
+                let open = this
+                    .update(cx, |this, cx| {
+                        let timed = this.profile(cx).is_some_and(|profile| profile.activities.iter().any(|a| a.started.is_some()));
+                        if timed {
+                            cx.notify();
+                        }
+                        this.opened.is_some()
+                    })
+                    .unwrap_or(false);
+                if !open {
+                    break;
+                }
+            }
+        }));
+    }
+
     pub fn close(&mut self, cx: &mut Context<Self>) {
+        self.ticker = None;
         if self.opened.take().is_some() {
             cx.notify();
         }
@@ -271,18 +299,20 @@ impl ProfilePopout {
         .detach();
     }
 
-    fn add_role(&mut self, role: Id<RoleMarker>, cx: &mut Context<Self>) {
+    /// Gives them `role`, or takes it away.
+    fn change_role(&mut self, role: Id<RoleMarker>, add: bool, cx: &mut Context<Self>) {
         let Some(opened) = &mut self.opened else { return };
         let Some(api) = self.session.read(cx).api() else { return };
-        if opened.adding_role.is_some() {
+        if opened.changing_role.is_some() {
             return;
         }
         let (guild, user) = (opened.guild, opened.user);
-        opened.adding_role = Some(role);
+        opened.changing_role = Some(role);
         opened.role_error = None;
         cx.notify();
 
-        let request = session::runtime().spawn(api.add_role(guild, user, role));
+        let call = if add { api.add_role(guild, user, role) } else { api.remove_role(guild, user, role) };
+        let request = session::runtime().spawn(call);
         cx.spawn(async move |this, cx| {
             let result = match request.await {
                 Ok(result) => result,
@@ -290,10 +320,10 @@ impl ProfilePopout {
             };
             this.update(cx, |this, cx| {
                 let Some(opened) = this.opened.as_mut().filter(|opened| opened.user == user) else { return };
-                opened.adding_role = None;
+                opened.changing_role = None;
                 match result {
-                    // The member update from the gateway shows the new role.
-                    Ok(()) => opened.picking_role = false,
+                    // The member update from the gateway shows the change.
+                    Ok(()) => opened.picking_role &= !add,
                     Err(error) => opened.role_error = Some(error.to_string().into()),
                 }
                 cx.notify();
@@ -474,7 +504,7 @@ impl ProfilePopout {
                 )
             });
 
-        let bubble = profile.activity.clone().map(|activity| {
+        let bubble = profile.custom_status.clone().map(|activity| {
             div()
                 .absolute()
                 .left(px(120.))
@@ -507,6 +537,7 @@ impl ProfilePopout {
             .child(div().mt(px(4.)).text_size(px(14.)).child(profile.username.clone()))
             .child(self.render_mutual(profile, cx))
             .children(self.render_bio(profile, opened, cx))
+            .children(profile.activities.iter().map(|activity| activity_card(activity, cx)))
             // Discord keeps this for the full profile; BotCord has no full
             // profile, so it stays on the card.
             .child(div().mt(px(14.)).child(self.render_dates(profile, cx)))
@@ -648,7 +679,8 @@ impl ProfilePopout {
     fn render_roles(&self, profile: &Profile, opened: &Opened, cx: &mut Context<Self>) -> impl IntoElement {
         let c = cx.colors();
         let can_add = !profile.assignable.is_empty();
-        let chips = profile.roles.iter().map(|role| role_chip(role, cx).into_any_element());
+        let changing = opened.changing_role;
+        let chips: Vec<_> = profile.roles.iter().map(|role| self.held_role(role, changing, cx)).collect();
         let add = can_add.then(|| {
             div()
                 .id("add-role")
@@ -666,7 +698,6 @@ impl ProfilePopout {
         });
 
         let picker = opened.picking_role.then(|| {
-            let adding = opened.adding_role;
             div()
                 .mt_2()
                 .pt_2()
@@ -680,8 +711,8 @@ impl ProfilePopout {
                             .id(("assign-role", id.get()))
                             .cursor_pointer()
                             .hover(|style| style.bg(c.hover))
-                            .when(adding == Some(id), |this| this.opacity(0.5))
-                            .on_click(cx.listener(move |this, _, _, cx| this.add_role(id, cx)))
+                            .when(changing == Some(id), |this| this.opacity(0.5))
+                            .on_click(cx.listener(move |this, _, _, cx| this.change_role(id, true, cx)))
                     })),
                 )
                 .when_some(opened.role_error.clone(), |this, error| {
@@ -712,6 +743,47 @@ impl ProfilePopout {
                     .child(div().mt_2().flex().flex_wrap().gap_1().children(chips).children(add).children(add_words))
             })
             .children(picker)
+    }
+
+    /// One of their roles. If the bot can take it away, its dot turns into
+    /// an ✕ on hover, like Discord's.
+    fn held_role(&self, role: &RoleChip, changing: Option<Id<RoleMarker>>, cx: &mut Context<Self>) -> AnyElement {
+        if !role.manageable {
+            return role_chip(role, cx).into_any_element();
+        }
+        let c = cx.colors();
+        let id = role.id;
+        let group: SharedString = format!("role-{id}").into();
+        let dot: Hsla = role.color.map_or(c.text_muted, |color| rgb(color).into());
+        let remove = div()
+            .id(("remove-role", id.get()))
+            .flex_none()
+            .size(px(14.))
+            .rounded_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .cursor_pointer()
+            .on_click(cx.listener(move |this, _, _, cx| this.change_role(id, false, cx)))
+            .child(div().size(px(10.)).rounded_full().bg(dot).group_hover(group.clone(), |style| style.invisible()))
+            .child(
+                div()
+                    .absolute()
+                    .invisible()
+                    .group_hover(group.clone(), |mut style| {
+                        style.visibility = Some(Visibility::Visible);
+                        style
+                    })
+                    .child(Icon::new(IconName::X).size(px(12.)).text_color(c.text)),
+            )
+            .with_tooltip(("remove-role-tip", id.get()), Tooltip::text("Remove Role"));
+        role_chip_base(role, cx)
+            .id(("role", id.get()))
+            .group(group)
+            .when(changing == Some(id), |this| this.opacity(0.5))
+            .child(div().relative().child(remove))
+            .child(role.name.clone())
+            .into_any_element()
     }
 
     fn render_dm(&self, opened: &Opened, _window: &mut Window, cx: &App) -> impl IntoElement {
@@ -807,6 +879,12 @@ fn section_title(text: &'static str, _cx: &App) -> impl IntoElement {
 fn role_chip(role: &RoleChip, cx: &App) -> Div {
     let c = cx.colors();
     let dot: Hsla = role.color.map_or(c.text_muted, |color| rgb(color).into());
+    role_chip_base(role, cx).child(div().flex_none().size(px(10.)).rounded_full().bg(dot)).child(role.name.clone())
+}
+
+/// A role chip with nothing in it yet.
+fn role_chip_base(_role: &RoleChip, cx: &App) -> Div {
+    let c = cx.colors();
     div()
         .h(px(24.))
         .px_2()
@@ -819,8 +897,71 @@ fn role_chip(role: &RoleChip, cx: &App) -> Div {
         .border_color(c.border)
         .text_size(px(12.))
         .font_weight(FontWeight::MEDIUM)
-        .child(div().flex_none().size(px(10.)).rounded_full().bg(dot))
-        .child(role.name.clone())
+}
+
+/// What they're doing, as a card like Discord's: the game or song, its
+/// picture, and how long it's been going.
+fn activity_card(activity: &ActivityCard, cx: &App) -> impl IntoElement {
+    let c = cx.colors();
+    let picture = match activity.image_url.clone() {
+        Some(url) => img(url).size_full().rounded(px(8.)).object_fit(ObjectFit::Cover).into_any_element(),
+        None => div()
+            .size_full()
+            .rounded(px(8.))
+            .bg(c.accent)
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(svg().path(GAMEPAD).size(px(32.)).text_color(white()))
+            .into_any_element(),
+    };
+    let line = |text: String| div().truncate().text_size(px(13.)).line_height(px(18.)).child(text);
+    let elapsed = activity.started.map(|started| {
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |now| now.as_millis() as u64);
+        let seconds = now.saturating_sub(started) / 1000;
+        let (h, m, s) = (seconds / 3600, seconds / 60 % 60, seconds % 60);
+        let text = if h > 0 { format!("{h}:{m:02}:{s:02}") } else { format!("{m}:{s:02}") };
+        div()
+            .flex()
+            .items_center()
+            .gap_1()
+            .text_size(px(13.))
+            .text_color(c.success)
+            .child(svg().path(GAMEPAD).size(px(14.)).text_color(c.success))
+            .child(div().font_family("monospace").child(text))
+    });
+    div()
+        .mt(px(14.))
+        .p_3()
+        .rounded(px(8.))
+        .border_1()
+        .border_color(c.border)
+        .bg(c.selected.opacity(0.5))
+        .child(div().text_size(px(12.)).font_weight(FontWeight::SEMIBOLD).text_color(c.text_muted).child(activity.heading.clone()))
+        .child(
+            div()
+                .mt_2()
+                .flex()
+                .gap_3()
+                .items_center()
+                .child(div().flex_none().size(px(64.)).child(picture))
+                .child(
+                    div()
+                        .min_w_0()
+                        .flex_1()
+                        .child(
+                            div()
+                                .truncate()
+                                .text_size(px(14.))
+                                .line_height(px(18.))
+                                .font_weight(FontWeight::BOLD)
+                                .child(activity.title.clone()),
+                        )
+                        .children(activity.details.clone().map(line))
+                        .children(activity.state.clone().map(line))
+                        .children(elapsed),
+                ),
+        )
 }
 
 /// A server without an icon, as a tiny version of its tile.

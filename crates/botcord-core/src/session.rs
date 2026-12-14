@@ -307,6 +307,9 @@ pub trait Api: Send + Sync + 'static {
     /// Gives a member a role.
     fn add_role(&self, guild: Id<GuildMarker>, user: Id<UserMarker>, role: Id<RoleMarker>) -> ApiFuture<()>;
 
+    /// Takes a role away from a member.
+    fn remove_role(&self, guild: Id<GuildMarker>, user: Id<UserMarker>, role: Id<RoleMarker>) -> ApiFuture<()>;
+
     /// Any request, for the DevTools console. The token is added without
     /// ever being shown; an error status is an answer, not an [`ApiError`].
     fn raw(&self, method: RawMethod, path: String, body: Option<String>) -> ApiFuture<RawResponse> {
@@ -474,6 +477,14 @@ impl Api for HttpApi {
         })
     }
 
+    fn remove_role(&self, guild: Id<GuildMarker>, user: Id<UserMarker>, role: Id<RoleMarker>) -> ApiFuture<()> {
+        let client = self.0.clone();
+        Box::pin(async move {
+            client.remove_guild_member_role(guild, user, role).await.map_err(api_error)?;
+            Ok(())
+        })
+    }
+
     fn raw(&self, method: RawMethod, path: String, body: Option<String>) -> ApiFuture<RawResponse> {
         let client = self.0.clone();
         Box::pin(async move {
@@ -606,6 +617,11 @@ impl Api for RecordingApi {
     fn add_role(&self, guild: Id<GuildMarker>, user: Id<UserMarker>, role: Id<RoleMarker>) -> ApiFuture<()> {
         let call = self.0.add_role(guild, user, role);
         record(ApiSource::App, "PUT", format!("guilds/{guild}/members/{user}/roles/{role}"), None, call, |()| (Some(204), None))
+    }
+
+    fn remove_role(&self, guild: Id<GuildMarker>, user: Id<UserMarker>, role: Id<RoleMarker>) -> ApiFuture<()> {
+        let call = self.0.remove_role(guild, user, role);
+        record(ApiSource::App, "DELETE", format!("guilds/{guild}/members/{user}/roles/{role}"), None, call, |()| (Some(204), None))
     }
 
     fn bot_bio(&self, bot: Id<UserMarker>) -> ApiFuture<Option<String>> {

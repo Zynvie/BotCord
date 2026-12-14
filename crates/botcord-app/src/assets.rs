@@ -12,6 +12,8 @@ pub const ARROW_UP: &str = "botcord/arrow-up.svg";
 pub const ARROW_DOWN: &str = "botcord/arrow-down.svg";
 pub const ARROW_LEFT: &str = "botcord/arrow-left.svg";
 pub const ARROW_RIGHT: &str = "botcord/arrow-right.svg";
+/// A game controller, for activities.
+pub const GAMEPAD: &str = "botcord/gamepad.svg";
 
 /// The UI font. Bundled so the app looks the same everywhere instead of
 /// depending on whatever sans-serif font the system has.
@@ -37,6 +39,7 @@ impl AssetSource for Assets {
             ARROW_DOWN => Ok(Some(arrow("0 0 12 6", "M0 0H12L6 6Z"))),
             ARROW_LEFT => Ok(Some(arrow("0 0 6 12", "M6 0V12L0 6Z"))),
             ARROW_RIGHT => Ok(Some(arrow("0 0 6 12", "M0 0V12L6 6Z"))),
+            GAMEPAD => Ok(Some(Cow::Borrowed(GAMEPAD_SVG.as_bytes()))),
             _ => gpui_kit::assets::AllAssets.load(path),
         }
     }
@@ -45,6 +48,8 @@ impl AssetSource for Assets {
         gpui_kit::assets::AllAssets.list(path)
     }
 }
+
+const GAMEPAD_SVG: &str = r#"<svg viewBox="0 0 24 24" xmlns="http://www.w3.org/2000/svg"><path fill-rule="evenodd" d="M7.5 5h9a5.5 5.5 0 0 1 5.4 4.4l1 5.1a3 3 0 0 1-5 2.8L15.5 15h-7l-2.4 2.3a3 3 0 0 1-5-2.8l1-5.1A5.5 5.5 0 0 1 7.5 5ZM7 8.5v2H5v1.5h2v2h1.5v-2h2v-1.5h-2v-2ZM16 9a1.1 1.1 0 1 0 0 2.2A1.1 1.1 0 0 0 16 9Zm2.2 2.6a1.1 1.1 0 1 0 0 2.2 1.1 1.1 0 0 0 0-2.2Z"/></svg>"#;
 
 fn arrow(view_box: &str, path: &str) -> Cow<'static, [u8]> {
     let svg = format!(r#"<svg viewBox="{view_box}" xmlns="http://www.w3.org/2000/svg"><path d="{path}"/></svg>"#);

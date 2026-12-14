@@ -231,6 +231,22 @@ pub struct RoleChip {
     pub id: Id<RoleMarker>,
     pub name: String,
     pub color: Option<u32>,
+    /// Whether the bot could take it away (or give it): below its own
+    /// highest role, not managed by an integration, with Manage Roles.
+    pub manageable: bool,
+}
+
+/// Something someone is doing, as Discord's profile shows it in a card.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActivityCard {
+    /// "Playing", or "Listening to Spotify" for music and the like.
+    pub heading: String,
+    pub title: String,
+    pub details: Option<String>,
+    pub state: Option<String>,
+    /// When it started, in milliseconds since the epoch.
+    pub started: Option<u64>,
+    pub image_url: Option<String>,
 }
 
 /// What the profile popout shows about someone in a server.
@@ -244,9 +260,10 @@ pub struct Profile {
     pub bot: bool,
     /// `None` without the Presence intent.
     pub presence: Option<Presence>,
-    /// Their custom status, or for others what they're doing, like
-    /// "Playing /help".
-    pub activity: Option<String>,
+    /// Their custom status, with its emoji if it's a plain one.
+    pub custom_status: Option<String>,
+    /// What they're doing, besides the custom status.
+    pub activities: Vec<ActivityCard>,
     /// Highest first. @everyone isn't listed.
     pub roles: Vec<RoleChip>,
     /// Roles the bot could give them: below its own highest role, and only
@@ -328,13 +345,17 @@ pub fn profile(
         None => avatar_url(user, account.avatar, 256),
     };
 
-    let (presence, activity) = if presences {
+    let (presence, custom_status, activities) = if presences {
         match cache.presence(guild, user) {
-            Some(presence) => (Some(Presence::from_status(presence.status())), activity_text(presence.activities())),
-            None => (Some(Presence::Offline), None),
+            Some(presence) => (
+                Some(Presence::from_status(presence.status())),
+                custom_status(presence.activities()),
+                presence.activities().iter().filter_map(activity_card).collect(),
+            ),
+            None => (Some(Presence::Offline), None, Vec::new()),
         }
     } else {
-        (None, None)
+        (None, None, Vec::new())
     };
 
     let mut all_roles: Vec<_> = cache
@@ -342,10 +363,24 @@ pub fn profile(
         .map(|ids| ids.iter().filter_map(|id| cache.role(*id)).map(|role| role.resource().clone()).collect())
         .unwrap_or_default();
     all_roles.sort_by_key(|role| (Reverse(role.position), role.id));
+
+    let owner = cache.guild(guild).is_some_and(|guild| guild.owner_id() == viewer);
+    let can_manage = cache
+        .permissions()
+        .root(viewer, guild)
+        .is_ok_and(|permissions| permissions.contains(Permissions::MANAGE_ROLES));
+    // Bots can only hand out and take away roles below their own highest one.
+    let highest = cache.member(guild, viewer).map_or(0, |me| {
+        all_roles.iter().filter(|role| me.roles().contains(&role.id)).map(|role| role.position).max().unwrap_or(0)
+    });
+    let manageable = |role: &twilight_model::guild::Role| {
+        can_manage && role.id.cast() != guild && !role.managed && (owner || role.position < highest)
+    };
     let chip = |role: &twilight_model::guild::Role| RoleChip {
         id: role.id,
         name: role.name.clone(),
         color: (role.colors.primary_color != 0).then_some(role.colors.primary_color),
+        manageable: manageable(role),
     };
     let roles = all_roles.iter().filter(|role| member_roles.contains(&role.id)).map(chip).collect();
 
@@ -358,23 +393,9 @@ pub fn profile(
         .collect();
     mutual.sort_by_key(|summary| (summary.id != guild, summary.name.to_lowercase()));
 
-    let owner = cache.guild(guild).is_some_and(|guild| guild.owner_id() == viewer);
-    let can_manage = cache
-        .permissions()
-        .root(viewer, guild)
-        .is_ok_and(|permissions| permissions.contains(Permissions::MANAGE_ROLES));
     // Roles only go to people in the server.
-    let assignable = if can_manage && member.is_some() {
-        // Bots can only hand out roles below their own highest one.
-        let highest = cache.member(guild, viewer).map_or(0, |me| {
-            all_roles.iter().filter(|role| me.roles().contains(&role.id)).map(|role| role.position).max().unwrap_or(0)
-        });
-        all_roles
-            .iter()
-            .filter(|role| role.id.cast() != guild && !role.managed && !member_roles.contains(&role.id))
-            .filter(|role| owner || role.position < highest)
-            .map(chip)
-            .collect()
+    let assignable = if member.is_some() {
+        all_roles.iter().filter(|role| manageable(role) && !member_roles.contains(&role.id)).map(chip).collect()
     } else {
         Vec::new()
     };
@@ -386,7 +407,8 @@ pub fn profile(
         avatar_url,
         bot: account.bot,
         presence,
-        activity,
+        custom_status,
+        activities,
         roles,
         assignable,
         created: snowflake_micros(user.get()),
@@ -400,25 +422,64 @@ pub fn profile(
     })
 }
 
-/// A custom status, else the first other activity, the way Discord words it.
-fn activity_text(activities: &[Activity]) -> Option<String> {
-    if let Some(custom) = activities.iter().find(|activity| activity.kind == ActivityType::Custom) {
-        let emoji = custom.emoji.as_ref().filter(|emoji| emoji.id.is_none()).map(|emoji| emoji.name.as_str());
-        let text = [emoji, custom.state.as_deref()].into_iter().flatten().collect::<Vec<_>>().join(" ");
-        if !text.is_empty() {
-            return Some(text);
+/// Their custom status, the way Discord words it.
+fn custom_status(activities: &[Activity]) -> Option<String> {
+    let custom = activities.iter().find(|activity| activity.kind == ActivityType::Custom)?;
+    let emoji = custom.emoji.as_ref().filter(|emoji| emoji.id.is_none()).map(|emoji| emoji.name.as_str());
+    let text = [emoji, custom.state.as_deref()].into_iter().flatten().collect::<Vec<_>>().join(" ");
+    (!text.is_empty()).then_some(text)
+}
+
+/// A card for anything but a custom status.
+fn activity_card(activity: &Activity) -> Option<ActivityCard> {
+    let nonempty = |text: &Option<String>| text.clone().filter(|text| !text.trim().is_empty());
+    let (heading, title, details) = match activity.kind {
+        ActivityType::Custom => return None,
+        ActivityType::Playing => ("Playing".to_owned(), activity.name.clone(), nonempty(&activity.details)),
+        ActivityType::Competing => ("Competing in".to_owned(), activity.name.clone(), nonempty(&activity.details)),
+        // Music and videos lead with what's on, under the app's name.
+        kind => {
+            let verb = match kind {
+                ActivityType::Streaming => "Streaming",
+                ActivityType::Listening => "Listening to",
+                ActivityType::Watching => "Watching",
+                _ => "",
+            };
+            let heading = format!("{verb} {}", activity.name).trim().to_owned();
+            match nonempty(&activity.details) {
+                Some(details) => (heading, details, None),
+                None => (heading, activity.name.clone(), None),
+            }
         }
-    }
-    let activity = activities.iter().find(|activity| activity.kind != ActivityType::Custom)?;
-    let verb = match activity.kind {
-        ActivityType::Playing => "Playing",
-        ActivityType::Streaming => "Streaming",
-        ActivityType::Listening => "Listening to",
-        ActivityType::Watching => "Watching",
-        ActivityType::Competing => "Competing in",
-        _ => return Some(activity.name.clone()),
     };
-    Some(format!("{verb} {}", activity.name))
+    let image_url = activity
+        .assets
+        .as_ref()
+        .and_then(|assets| assets.large_image.as_deref())
+        .and_then(|asset| asset_url(activity.application_id.map(|id| id.get()), asset));
+    Some(ActivityCard {
+        heading,
+        title,
+        details,
+        state: nonempty(&activity.state),
+        started: activity.timestamps.as_ref().and_then(|timestamps| timestamps.start),
+        image_url,
+    })
+}
+
+/// Where an activity's picture is: an app asset, or one of the prefixed
+/// kinds Discord proxies.
+fn asset_url(application: Option<u64>, asset: &str) -> Option<String> {
+    if let Some(path) = asset.strip_prefix("mp:") {
+        return Some(format!("https://media.discordapp.net/{path}"));
+    }
+    if let Some(id) = asset.strip_prefix("spotify:") {
+        return Some(format!("https://i.scdn.co/image/{id}"));
+    }
+    if asset.contains(':') {
+        return None;
+    }
+    application.map(|application| format!("https://cdn.discordapp.com/app-assets/{application}/{asset}.png?size=128"))
 }
 
 #[cfg(test)]
@@ -485,22 +546,29 @@ mod tests {
 
     #[test]
     fn words_activities_like_discord() {
-        let activity = |kind, name: &str, state: Option<&str>| {
+        let activity = |kind, name: &str, details: Option<&str>, state: Option<&str>| {
             serde_json::from_value::<Activity>(serde_json::json!({
-                "type": u8::from(kind), "name": name, "state": state,
+                "type": u8::from(kind), "name": name, "details": details, "state": state,
+                "application_id": "42", "assets": {"large_image": "cover"},
             }))
             .unwrap()
         };
-        assert_eq!(activity_text(&[activity(ActivityType::Playing, "/help", None)]).as_deref(), Some("Playing /help"));
+        let playing = activity_card(&activity(ActivityType::Playing, "Essential Mod", Some("Minecraft 26.3"), Some("On Server"))).unwrap();
+        assert_eq!((playing.heading.as_str(), playing.title.as_str()), ("Playing", "Essential Mod"));
+        assert_eq!(playing.details.as_deref(), Some("Minecraft 26.3"));
+        assert_eq!(playing.image_url.as_deref(), Some("https://cdn.discordapp.com/app-assets/42/cover.png?size=128"));
+        let music = activity_card(&activity(ActivityType::Listening, "Spotify", Some("Song"), Some("Artist"))).unwrap();
+        assert_eq!((music.heading.as_str(), music.title.as_str()), ("Listening to Spotify", "Song"));
+        assert_eq!(activity_card(&activity(ActivityType::Custom, "Custom Status", None, Some("exams"))), None);
         assert_eq!(
-            activity_text(&[
-                activity(ActivityType::Listening, "Spotify", None),
-                activity(ActivityType::Custom, "Custom Status", Some("exams")),
+            custom_status(&[
+                activity(ActivityType::Listening, "Spotify", None, None),
+                activity(ActivityType::Custom, "Custom Status", None, Some("exams")),
             ])
             .as_deref(),
             Some("exams")
         );
-        assert_eq!(activity_text(&[]), None);
+        assert_eq!(custom_status(&[activity(ActivityType::Playing, "/help", None, None)]), None);
     }
 
     #[test]
