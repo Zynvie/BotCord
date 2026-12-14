@@ -2,7 +2,7 @@
 //! message: their picture, status, roles and when they joined, with a box
 //! for sending them a direct message.
 
-use std::{collections::HashMap, time::Duration};
+use std::{cell::Cell, collections::HashMap, rc::Rc, time::Duration};
 
 use botcord_core::{
     guilds,
@@ -12,7 +12,7 @@ use botcord_core::{
 };
 use gpui_kit::assets::IconName;
 use gpui_kit::component::Icon;
-use gpui_kit::component::input::{InputEvent, Textarea, TextareaState};
+use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use jiff::tz::TimeZone;
@@ -24,6 +24,7 @@ use twilight_model::id::{
 use super::{
     avatar::{Avatar, fallback_color},
     rich_text::RichText,
+    scroll_list::ScrollList,
     tooltip::{Tooltip, TooltipExt as _},
 };
 use crate::{
@@ -93,6 +94,13 @@ pub struct ProfilePopout {
     tz: TimeZone,
     /// Redraws every second while open, for activity timers.
     ticker: Option<Task<()>>,
+    /// The search box in the add-role dropdown.
+    role_search: Entity<InputState>,
+    /// Where the add-role button and its dropdown were last drawn, to put
+    /// the dropdown under the button and to tell clicks in it from clicks
+    /// outside the card.
+    add_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
+    dropdown_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -101,6 +109,7 @@ impl EventEmitter<Mention> for ProfilePopout {}
 impl ProfilePopout {
     pub fn new(session: Entity<SessionModel>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let dm = cx.new(|cx| TextareaState::new(window, cx).auto_grow(1, 4).submit_on_enter(true));
+        let role_search = cx.new(|cx| InputState::new(window, cx).placeholder("Role"));
         let subscriptions = vec![
             cx.observe(&session, |this, session, cx| {
                 if session.read(cx).cache().is_none() {
@@ -120,6 +129,16 @@ impl ProfilePopout {
                     this.send_dm(window, cx);
                 }
             }),
+            cx.subscribe(&role_search, |this, _, event: &InputEvent, cx| match event {
+                // Enter gives them the first role found.
+                InputEvent::PressEnter { .. } => {
+                    if let Some(role) = this.profile(cx).and_then(|profile| this.found_roles(&profile, cx).first().map(|role| role.id)) {
+                        this.change_role(role, true, cx);
+                    }
+                }
+                InputEvent::Change => cx.notify(),
+                _ => {}
+            }),
         ];
         Self {
             session,
@@ -129,6 +148,9 @@ impl ProfilePopout {
             fetched: HashMap::new(),
             tz: TimeZone::system(),
             ticker: None,
+            role_search,
+            add_bounds: Rc::default(),
+            dropdown_bounds: Rc::default(),
             _subscriptions: subscriptions,
         }
     }
@@ -340,12 +362,24 @@ impl ProfilePopout {
         }
     }
 
-    fn toggle_roles(&mut self, cx: &mut Context<Self>) {
-        if let Some(opened) = &mut self.opened {
-            opened.picking_role = !opened.picking_role;
-            opened.role_error = None;
-            cx.notify();
+    fn toggle_roles(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(opened) = &mut self.opened else { return };
+        opened.picking_role = !opened.picking_role;
+        opened.role_error = None;
+        if opened.picking_role {
+            self.role_search.update(cx, |search, cx| search.set_value("", window, cx));
+            window.focus(&self.role_search.read(cx).focus_handle(cx), cx);
+        } else {
+            self.dropdown_bounds.set(None);
+            window.focus(&self.focus, cx);
         }
+        cx.notify();
+    }
+
+    /// The roles they could be given that match the search.
+    fn found_roles<'a>(&self, profile: &'a Profile, cx: &App) -> Vec<&'a RoleChip> {
+        let query = self.role_search.read(cx).value().trim().to_lowercase();
+        profile.assignable.iter().filter(|role| role.name.to_lowercase().contains(&query)).collect()
     }
 }
 
@@ -390,21 +424,38 @@ impl Render for ProfilePopout {
             }
         };
         let menu = self.profile(cx).filter(|_| opened.menu).map(|profile| self.render_menu(&profile, cx).into_any_element());
+        if !opened.picking_role {
+            self.dropdown_bounds.set(None);
+        }
+        let dropdown = self
+            .profile(cx)
+            .filter(|_| opened.picking_role)
+            .map(|profile| self.render_role_dropdown(&profile, opened.changing_role, cx).into_any_element());
 
         let popout = div()
             .id("profile-popout")
             .relative()
             .track_focus(&self.focus)
             .occlude()
-            .on_mouse_down_out(cx.listener(|this, _, _, cx| this.close(cx)))
-            .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
-                if event.keystroke.key == "escape" {
+            .on_mouse_down_out(cx.listener(|this, event: &MouseDownEvent, _, cx| {
+                // The role dropdown hangs out of the card.
+                if !this.dropdown_bounds.get().is_some_and(|bounds| bounds.contains(&event.position)) {
                     this.close(cx);
+                }
+            }))
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                if event.keystroke.key == "escape" {
+                    if this.opened.as_ref().is_some_and(|opened| opened.picking_role) {
+                        this.toggle_roles(window, cx);
+                    } else {
+                        this.close(cx);
+                    }
                     cx.stop_propagation();
                 }
             }))
             .child(card)
-            .children(menu);
+            .children(menu)
+            .children(dropdown);
 
         deferred(
             anchored()
@@ -684,6 +735,7 @@ impl ProfilePopout {
         let add = can_add.then(|| {
             div()
                 .id("add-role")
+                .relative()
                 .size(px(24.))
                 .rounded(px(6.))
                 .bg(c.selected)
@@ -693,32 +745,12 @@ impl ProfilePopout {
                 .flex()
                 .items_center()
                 .justify_center()
-                .on_click(cx.listener(|this, _, _, cx| this.toggle_roles(cx)))
-                .child(Icon::new(if opened.picking_role { IconName::Minus } else { IconName::Plus }).size(px(14.)))
+                .on_click(cx.listener(|this, _, window, cx| this.toggle_roles(window, cx)))
+                .child(Icon::new(IconName::Plus).size(px(14.)))
+                .child(bounds_recorder(self.add_bounds.clone()))
         });
 
-        let picker = opened.picking_role.then(|| {
-            div()
-                .mt_2()
-                .pt_2()
-                .border_t_1()
-                .border_color(c.border)
-                .child(div().text_size(px(12.)).text_color(c.text_muted).child("Give them a role"))
-                .child(
-                    div().mt(px(6.)).flex().flex_wrap().gap_1().children(profile.assignable.iter().map(|role| {
-                        let id = role.id;
-                        role_chip(role, cx)
-                            .id(("assign-role", id.get()))
-                            .cursor_pointer()
-                            .hover(|style| style.bg(c.hover))
-                            .when(changing == Some(id), |this| this.opacity(0.5))
-                            .on_click(cx.listener(move |this, _, _, cx| this.change_role(id, true, cx)))
-                    })),
-                )
-                .when_some(opened.role_error.clone(), |this, error| {
-                    this.child(div().mt(px(6.)).text_size(px(12.)).text_color(c.danger).child(error))
-                })
-        });
+        let error = opened.role_error.clone().map(|error| div().mt(px(6.)).text_size(px(12.)).text_color(c.danger).child(error));
 
         // Without roles, Discord offers "+ Add role" in words.
         let add_words = (can_add && profile.roles.is_empty()).then(|| {
@@ -731,9 +763,11 @@ impl ProfilePopout {
                 .text_color(c.text_muted)
                 .cursor_pointer()
                 .hover(|style| style.text_color(c.text))
-                .on_click(cx.listener(|this, _, _, cx| this.toggle_roles(cx)))
-                .child(Icon::new(if opened.picking_role { IconName::Minus } else { IconName::Plus }).size(px(16.)))
+                .relative()
+                .on_click(cx.listener(|this, _, window, cx| this.toggle_roles(window, cx)))
+                .child(Icon::new(IconName::Plus).size(px(16.)))
                 .child("Add role")
+                .child(bounds_recorder(self.add_bounds.clone()))
         });
         let add = add.filter(|_| !profile.roles.is_empty());
         div()
@@ -742,7 +776,68 @@ impl ProfilePopout {
                 this.child(section_title("Roles", cx))
                     .child(div().mt_2().flex().flex_wrap().gap_1().children(chips).children(add).children(add_words))
             })
-            .children(picker)
+            .children(error)
+    }
+
+    /// The roles they could be given, under the add button, with a search
+    /// box like Discord's.
+    fn render_role_dropdown(&self, profile: &Profile, changing: Option<Id<RoleMarker>>, cx: &mut Context<Self>) -> impl IntoElement {
+        const ROW: f32 = 32.;
+        const MAX_ROWS: f32 = 8.;
+        let c = cx.colors();
+        let roles = self.found_roles(profile, cx);
+        let rows = div().p_1().children(roles.iter().map(|role| {
+            let id = role.id;
+            let dot: Hsla = role.color.map_or(c.text_muted, |color| rgb(color).into());
+            div()
+                .id(("assign-role", id.get()))
+                .h(px(ROW))
+                .px_2()
+                .flex()
+                .items_center()
+                .gap_2()
+                .rounded(px(4.))
+                .cursor_pointer()
+                .text_size(px(14.))
+                .font_weight(FontWeight::MEDIUM)
+                .hover(|style| style.bg(c.hover))
+                .when(changing == Some(id), |this| this.opacity(0.5))
+                .on_click(cx.listener(move |this, _, _, cx| this.change_role(id, true, cx)))
+                .child(div().flex_none().size(px(12.)).rounded_full().bg(dot))
+                .child(div().min_w_0().truncate().child(role.name.clone()))
+        }));
+        let list = if roles.is_empty() {
+            div().p_3().text_size(px(13.)).text_color(c.text_muted).child("No roles found").into_any_element()
+        } else {
+            let height = px(roles.len() as f32 * ROW + 8.).min(px(MAX_ROWS * ROW + 8.));
+            div().h(height).child(ScrollList::new("role-dropdown-list", rows)).into_any_element()
+        };
+        let button = self.add_bounds.get().unwrap_or_default();
+        let add_bounds = self.add_bounds.clone();
+
+        // Under the button, or above it if there's no room below.
+        anchored().attach(button, Anchor::BottomLeft).anchor(Anchor::TopLeft).offset(point(px(0.), px(6.))).snap_to_window_with_margin(px(8.)).child(
+            div()
+                .id("role-dropdown")
+                .relative()
+                .occlude()
+                .w(px(250.))
+                .rounded(px(8.))
+                .bg(c.tooltip)
+                .border_1()
+                .border_color(c.border)
+                .shadow_lg()
+                .on_mouse_down_out(cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                    // Clicking the add button again closes it through the button.
+                    let on_button = add_bounds.get().is_some_and(|bounds| bounds.contains(&event.position));
+                    if !on_button && this.opened.as_ref().is_some_and(|opened| opened.picking_role) {
+                        this.toggle_roles(window, cx);
+                    }
+                }))
+                .child(div().p_2().border_b_1().border_color(c.border).child(Input::new(&self.role_search).cleanable(true)))
+                .child(list)
+                .child(bounds_recorder(self.dropdown_bounds.clone())),
+        )
     }
 
     /// One of their roles. If the bot can take it away, its dot turns into
@@ -880,6 +975,11 @@ fn role_chip(role: &RoleChip, cx: &App) -> Div {
     let c = cx.colors();
     let dot: Hsla = role.color.map_or(c.text_muted, |color| rgb(color).into());
     role_chip_base(role, cx).child(div().flex_none().size(px(10.)).rounded_full().bg(dot)).child(role.name.clone())
+}
+
+/// Keeps where its parent was drawn in `cell`. The parent must be relative.
+fn bounds_recorder(cell: Rc<Cell<Option<Bounds<Pixels>>>>) -> impl IntoElement {
+    canvas(move |bounds, _, _| cell.set(Some(bounds)), |_, _, _, _| {}).absolute().inset_0()
 }
 
 /// A role chip with nothing in it yet.
