@@ -1,9 +1,12 @@
 use botcord_core::guilds;
-use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-use super::LEFT_COLUMN_BOTTOM_SPACE;
+use super::{
+    LEFT_COLUMN_BOTTOM_SPACE,
+    scroll_list::ScrollList,
+    tooltip::{Side, Tooltip, TooltipExt as _},
+};
 use crate::{assets::LOGO, session::SessionModel, theme::ActiveColors};
 
 const TILE: f32 = 48.;
@@ -39,17 +42,14 @@ impl RenderOnce for ServerRail {
             .render(false, c.card, c.accent, cx)
             .child(svg().path(LOGO).w(px(28.)).h(px(21.)).text_color(c.text));
 
-        div()
-            .id("server-rail")
+        let list = div()
             .w(px(72.))
-            .h_full()
             .flex()
             .flex_col()
             .items_center()
             .gap_2()
             .pt(px(6.))
-            .pb(LEFT_COLUMN_BOTTOM_SPACE)
-            .overflow_y_scroll()
+            .pb_2()
             .child(home)
             .child(div().w(px(32.)).h(px(2.)).flex_none().rounded(px(1.)).bg(c.border))
             .children(servers.into_iter().map(|server| {
@@ -62,7 +62,16 @@ impl RenderOnce for ServerRail {
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_size(px(15.))
                     .child(guilds::initials(&server.name))
-            }))
+            }));
+
+        // Ends above the floating user panel instead of scrolling behind it.
+        div()
+            .w(px(72.))
+            .h_full()
+            .flex_none()
+            .flex()
+            .flex_col()
+            .child(div().flex_1().min_h_0().mb(LEFT_COLUMN_BOTTOM_SPACE).child(ScrollList::new("server-rail", list)))
     }
 }
 
@@ -74,7 +83,7 @@ type ClickHandler = Box<dyn Fn(&mut App)>;
 struct ServerTile {
     id: SharedString,
     hovered: Entity<bool>,
-    tooltip: Option<SharedString>,
+    tooltip: Option<Tooltip>,
     on_click: Option<ClickHandler>,
 }
 
@@ -86,7 +95,7 @@ impl ServerTile {
     }
 
     fn tooltip(mut self, text: impl Into<SharedString>) -> Self {
-        self.tooltip = Some(text.into());
+        self.tooltip = Some(Tooltip::text(text).side(Side::Right).gap(px(14.)));
         self
     }
 
@@ -144,18 +153,16 @@ impl ServerTile {
                     }
                 })
             })
-            .when_some(tooltip, |tile, text| {
-                tile.tooltip(move |window, cx| Tooltip::new(text.clone()).build(window, cx))
-            })
             .when_some(on_click, |tile, on_click| tile.on_click(move |_, _, cx| on_click(cx)));
 
-        TileContent { id: self.id, active, idle_bg, active_bg, pill, tile }
+        TileContent { id: self.id, tooltip, active, idle_bg, active_bg, pill, tile }
     }
 }
 
 /// A [`ServerTile`] waiting for its contents.
 struct TileContent {
     id: SharedString,
+    tooltip: Option<Tooltip>,
     active: bool,
     idle_bg: Hsla,
     active_bg: Hsla,
@@ -174,6 +181,11 @@ impl TileContent {
                 tile.rounded(px(24. - 8. * t)).bg(mix(idle_bg, active_bg, t))
             },
         );
+
+        let tile = match self.tooltip {
+            Some(tooltip) => tile.with_tooltip(SharedString::from(format!("{}-tooltip", self.id)), tooltip).into_any_element(),
+            None => tile.into_any_element(),
+        };
 
         div()
             .relative()

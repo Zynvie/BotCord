@@ -1,8 +1,11 @@
+use std::time::Duration;
+
 use botcord_core::session::BotUser;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::Icon;
 use gpui_kit::*;
 
+use super::tooltip::{Side, Tooltip, TooltipExt as _};
 use crate::{session::SessionModel, theme::ActiveColors};
 
 /// The logged-in bot, floating at the bottom of the server bar and channel sidebar.
@@ -61,11 +64,20 @@ impl RenderOnce for UserPanel {
                     )
                     .child(div().text_size(px(12.)).text_color(c.text_muted).child("Online")),
             )
-            .child(icon_button("log-out", IconName::LogOut, c.hover, c.text_muted).on_click(
-                move |_, _, cx| session.update(cx, |session, cx| session.log_out(cx)),
-            ))
-            .child(icon_button("settings", IconName::Settings, c.hover, c.text_muted))
+            .child(
+                icon_button("log-out", IconName::LogOut, c.hover, c.text_muted)
+                    .on_click(move |_, _, cx| session.update(cx, |session, cx| session.log_out(cx)))
+                    .with_tooltip("log-out-tooltip", button_tooltip("Log Out")),
+            )
+            .child(
+                icon_button("settings", IconName::Settings, c.hover, c.text_muted)
+                    .with_tooltip("settings-tooltip", button_tooltip("User Settings")),
+            )
     }
+}
+
+fn button_tooltip(text: &'static str) -> Tooltip {
+    Tooltip::text(text).side(Side::Top).delay(Duration::from_millis(300))
 }
 
 fn icon_button(id: &'static str, icon: IconName, hover: Hsla, color: Hsla) -> Stateful<Div> {

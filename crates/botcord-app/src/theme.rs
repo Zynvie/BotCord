@@ -11,6 +11,7 @@ pub struct Colors {
     pub chat: Hsla,
     /// Floating cards like the user panel.
     pub card: Hsla,
+    pub tooltip: Hsla,
     pub border: Hsla,
     pub hover: Hsla,
     pub selected: Hsla,
@@ -31,6 +32,7 @@ impl Colors {
             sidebar: rgb(0x18181c).into(),
             chat: rgb(0x1d1d22).into(),
             card: rgb(0x232329).into(),
+            tooltip: rgb(0x0e0e10).into(),
             border: rgb(0x2a2a31).into(),
             hover: rgb(0x26262c).into(),
             selected: rgb(0x2c2c34).into(),
