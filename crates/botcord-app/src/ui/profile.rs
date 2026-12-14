@@ -509,7 +509,7 @@ impl ProfilePopout {
             .children(self.render_bio(profile, opened, cx))
             // Discord keeps this for the full profile; BotCord has no full
             // profile, so it stays on the card.
-            .child(div().mt(px(14.)).p_3().rounded(px(8.)).bg(c.chat).child(self.render_dates(profile, cx)))
+            .child(div().mt(px(14.)).child(self.render_dates(profile, cx)))
             .child(self.render_roles(profile, opened, cx))
             .child(self.render_dm(opened, window, cx))
     }
@@ -629,7 +629,7 @@ impl ProfilePopout {
         };
 
         div()
-            .child(div().text_size(px(12.)).font_weight(FontWeight::SEMIBOLD).text_color(c.text_muted).child("Member Since"))
+            .child(section_title("Member Since", cx))
             .child(
                 div()
                     .mt_2()
