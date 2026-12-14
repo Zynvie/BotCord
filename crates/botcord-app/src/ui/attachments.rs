@@ -13,8 +13,9 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use super::{
-    chat::{RowContext, rich_text},
+    chat::RowContext,
     image_viewer::Picture,
+    markdown::markdown,
     rich_text::RichText,
     video_player::{self, MediaKind, VideoPlayer},
 };
@@ -459,7 +460,7 @@ fn card(
             .mt_2()
             .text_size(px(14.))
             .line_height(px(18.))
-            .child(rich_text(format!("{key}-description").into(), text, &message.mentions, context, cx))
+            .child(markdown(format!("{key}-description").into(), text, &message.mentions, false, context, cx))
     });
     let fields = (!embed.fields.is_empty()).then(|| fields(key, message, &embed.fields, context, cx));
 
@@ -608,7 +609,7 @@ fn fields(key: &str, message: &ChatMessage, fields: &[EmbedField], context: &Row
                 .text_size(px(14.))
                 .line_height(px(18.))
                 .child(div().font_weight(FontWeight::SEMIBOLD).child(field.name.clone()))
-                .child(rich_text(format!("{key}-field-{ix}").into(), &field.value, &message.mentions, context, cx))
+                .child(markdown(format!("{key}-field-{ix}").into(), &field.value, &message.mentions, false, context, cx))
         }))
     }))
 }

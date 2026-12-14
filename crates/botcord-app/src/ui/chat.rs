@@ -37,6 +37,7 @@ use super::{
     delete_modal::DeleteModal,
     image_viewer::ImageViewer,
     profile::{ProfilePopout, Side},
+    markdown,
     rich_text::RichText,
     tooltip::{Tooltip, TooltipExt as _},
 };
@@ -1393,7 +1394,7 @@ fn reply_line(reply: &ReplyPreview, message: &ChatMessage, context: &RowContext,
             let text = if text.is_empty() && *has_attachments {
                 "Click to see attachment".to_owned()
             } else {
-                plain_text(text, mentions, context, cx)
+                plain_text(&botcord_core::markdown::plain(text), mentions, context, cx)
             };
             let (view, channel, original) = (context.view.clone(), message.channel_id, *id);
             let author_look = look(author, context.guild, &context.session, cx);
@@ -1453,23 +1454,20 @@ fn plain_text(text: &str, mentions: &[(Id<UserMarker>, String)], context: &RowCo
 
 /// The message text with its links, or nothing for a message that is only
 /// attachments.
-fn message_text(message: &ChatMessage, context: &RowContext, cx: &App) -> Option<RichText> {
+fn message_text(message: &ChatMessage, context: &RowContext, cx: &App) -> Option<AnyElement> {
     let Body::Text(text) = &message.body else { return None };
     // A lone link to a picture shows as just the picture, like in Discord.
     let text = if embeds::only_picture_link(text, &message.embeds) { "" } else { text.as_str() };
     if text.is_empty() && !message.edited {
         return None;
     }
-    let mut rich = rich_text(format!("text-{}", message.id).into(), text, &message.mentions, context, cx);
-    if message.edited {
-        rich = rich.span(" (edited)", HighlightStyle { color: Some(cx.colors().text_muted), ..Default::default() });
-    }
-    Some(rich)
+    Some(markdown::markdown(format!("text-{}", message.id).into(), text, &message.mentions, message.edited, context, cx))
 }
 
-/// Text with its links, mentions, emoji and timestamps, as in a message.
-pub(super) fn rich_text(
-    id: SharedString,
+/// Text with its links, mentions, emoji and timestamps, as in a message,
+/// added to `rich` in the format it has.
+pub(super) fn inline_text(
+    mut rich: RichText,
     text: &str,
     mentions: &[(Id<UserMarker>, String)],
     context: &RowContext,
@@ -1481,7 +1479,6 @@ pub(super) fn rich_text(
     // Mentions look like Discord's: a tint of the accent, filled in on hover.
     let pill = HighlightStyle { color: Some(rgb(0xc9cdfb).into()), background_color: Some(c.accent.opacity(0.3)), ..Default::default() };
     let pill_hover = HighlightStyle { color: Some(gpui_kit::white()), background_color: Some(c.accent), ..Default::default() };
-    let mut rich = RichText::new(id);
     for segment in messages::segments(text) {
         rich = match segment {
             Segment::Text(text) => rich.text(text),

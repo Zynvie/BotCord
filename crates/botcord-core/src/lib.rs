@@ -15,6 +15,7 @@ pub mod accounts;
 pub mod devtools;
 pub mod embeds;
 pub mod guilds;
+pub mod markdown;
 pub mod members;
 pub mod messages;
 pub mod session;

@@ -303,6 +303,28 @@ pub fn segments(text: &str) -> Vec<Segment<'_>> {
     out
 }
 
+/// Where links and `[label](https://…)` links are in `text`, as byte
+/// ranges, so that markdown inside them is left alone.
+pub fn link_ranges(text: &str) -> Vec<std::ops::Range<usize>> {
+    let offset = |part: &str| part.as_ptr() as usize - text.as_ptr() as usize;
+    let mut out = Vec::new();
+    for part in masked_links(text) {
+        match part {
+            Segment::MaskedLink { label, url } => {
+                let url_end = offset(url) + url.len();
+                let end = text[url_end..].find(')').map_or(url_end, |at| url_end + at + 1);
+                out.push(offset(label) - 1..end);
+            }
+            Segment::Text(part) => out.extend(links(part).into_iter().filter_map(|segment| match segment {
+                Segment::Link(link) => Some(offset(link)..offset(link) + link.len()),
+                _ => None,
+            })),
+            _ => {}
+        }
+    }
+    out
+}
+
 /// Finds `[label](https://…)` links, leaving the rest as text.
 fn masked_links(text: &str) -> Vec<Segment<'_>> {
     let mut out = Vec::new();

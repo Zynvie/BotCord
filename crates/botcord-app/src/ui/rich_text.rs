@@ -1,11 +1,12 @@
-//! Text with inline links and clickable mentions.
+//! Text with inline links, clickable mentions and markdown.
 //!
 //! GPUI's own `InteractiveText` maps the mouse to a character without taking
 //! centred or right-aligned text into account, so its links react in the
 //! wrong place there. [`RichText`] does that mapping itself.
 
-use std::{ops::Range, rc::Rc};
+use std::{collections::HashSet, ops::Range, rc::Rc};
 
+use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
@@ -14,17 +15,29 @@ use crate::theme::ActiveColors;
 /// What clicking a piece of text does.
 pub type Action = Rc<dyn Fn(&ClickEvent, &mut Window, &mut App)>;
 
-enum Target {
-    Url(SharedString),
-    Action(Action),
+/// Markdown around the pieces added next: bold and the like, code, or a
+/// spoiler, which hides them until clicked.
+#[derive(Clone, Copy, Default, PartialEq)]
+pub struct Format {
+    pub style: HighlightStyle,
+    /// In the code font, on a box.
+    pub code: bool,
+    /// Which spoiler of the text it's in.
+    pub spoiler: Option<usize>,
 }
 
-/// A piece that reacts to the mouse.
-struct Clickable {
+enum Kind {
+    Plain(HighlightStyle),
+    /// Link colour, underlined while hovered.
+    Link(SharedString),
+    /// Mentions: `style`, or `hover` while the mouse is over it.
+    Action { style: HighlightStyle, hover: HighlightStyle, action: Action },
+}
+
+struct Piece {
     range: Range<usize>,
-    target: Target,
-    /// `None` for a link: link colour, underlined while hovered.
-    styles: Option<(HighlightStyle, HighlightStyle)>,
+    kind: Kind,
+    format: Format,
 }
 
 /// A paragraph built from plain pieces and links, e.g.
@@ -33,43 +46,46 @@ struct Clickable {
 pub struct RichText {
     id: ElementId,
     text: String,
-    links: Vec<Clickable>,
-    spans: Vec<(Range<usize>, HighlightStyle)>,
+    pieces: Vec<Piece>,
+    format: Format,
     align: TextAlign,
 }
 
 impl RichText {
     pub fn new(id: impl Into<ElementId>) -> Self {
-        Self { id: id.into(), text: String::new(), links: Vec::new(), spans: Vec::new(), align: TextAlign::Left }
+        Self { id: id.into(), text: String::new(), pieces: Vec::new(), format: Format::default(), align: TextAlign::Left }
+    }
+
+    fn push(mut self, text: &str, kind: Kind) -> Self {
+        let start = self.text.len();
+        self.text.push_str(text);
+        self.pieces.push(Piece { range: start..self.text.len(), kind, format: self.format });
+        self
+    }
+
+    /// Sets the markdown for the pieces added after this.
+    pub fn format(mut self, format: Format) -> Self {
+        self.format = format;
+        self
     }
 
     /// Text in `style`, or `hover` while the mouse is over it, that runs
     /// `action` when clicked. Mentions are made of these.
-    pub fn action(mut self, text: &str, style: HighlightStyle, hover: HighlightStyle, action: Action) -> Self {
-        let start = self.text.len();
-        self.text.push_str(text);
-        self.links.push(Clickable { range: start..self.text.len(), target: Target::Action(action), styles: Some((style, hover)) });
-        self
+    pub fn action(self, text: &str, style: HighlightStyle, hover: HighlightStyle, action: Action) -> Self {
+        self.push(text, Kind::Action { style, hover, action })
     }
 
-    pub fn text(mut self, text: &str) -> Self {
-        self.text.push_str(text);
-        self
+    pub fn text(self, text: &str) -> Self {
+        self.push(text, Kind::Plain(HighlightStyle::default()))
     }
 
-    pub fn link(mut self, text: &str, url: impl Into<SharedString>) -> Self {
-        let start = self.text.len();
-        self.text.push_str(text);
-        self.links.push(Clickable { range: start..self.text.len(), target: Target::Url(url.into()), styles: None });
-        self
+    pub fn link(self, text: &str, url: impl Into<SharedString>) -> Self {
+        self.push(text, Kind::Link(url.into()))
     }
 
     /// Plain text in its own style, like a muted "(edited)".
-    pub fn span(mut self, text: &str, style: HighlightStyle) -> Self {
-        let start = self.text.len();
-        self.text.push_str(text);
-        self.spans.push((start..self.text.len(), style));
-        self
+    pub fn span(self, text: &str, style: HighlightStyle) -> Self {
+        self.push(text, Kind::Plain(style))
     }
 
     pub fn align(mut self, align: TextAlign) -> Self {
@@ -78,30 +94,70 @@ impl RichText {
     }
 }
 
+/// A spoiler before it's clicked, and while the mouse is over it.
+const SPOILER: u32 = 0x3a3c42;
+const SPOILER_HOVER: u32 = 0x45474e;
+
 impl RenderOnce for RichText {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
-        let link_color = cx.colors().link;
+        let c = cx.colors();
+        let link_color = c.link;
+        let mono = cx.theme().mono_font_family.clone();
         let state = window.use_keyed_state(self.id.clone(), cx, |_, _| State::default());
-        let hovered_link = state.read(cx).hovered;
+        let (hovered_piece, revealed) = {
+            let state = state.read(cx);
+            (state.hovered, state.revealed.clone())
+        };
+        let hidden = |format: &Format| format.spoiler.is_some_and(|spoiler| !revealed.contains(&spoiler));
+        // A hidden spoiler is clicked as a whole, so all of it lights up.
+        let hovered_spoiler = hovered_piece.and_then(|ix| self.pieces.get(ix)).filter(|piece| hidden(&piece.format)).and_then(|piece| piece.format.spoiler);
         // Where the text wrapped last frame. The underline only shows once the
         // mouse is over a link, so the previous layout is always there by then.
-        let wraps = match (&state.read(cx).layout, hovered_link) {
+        let wraps = match (&state.read(cx).layout, hovered_piece) {
             (Some(layout), Some(_)) => wrap_indices(layout),
             _ => Vec::new(),
         };
 
-        let mut highlights = self.spans;
-        for (ix, Clickable { range, styles, .. }) in self.links.iter().enumerate() {
-            let hovered = hovered_link == Some(ix);
-            if let Some((style, hover)) = styles {
-                highlights.push((range.clone(), if hovered { *hover } else { *style }));
+        let mut highlights = Vec::new();
+        let mut covers: Vec<(Range<usize>, Hsla)> = Vec::new();
+        for (ix, Piece { range, kind, format }) in self.pieces.iter().enumerate() {
+            let hovered = hovered_piece == Some(ix);
+            if hidden(format) {
+                // Drawn over the text, so that emoji in it are hidden too.
+                let fill: Hsla = rgb(if hovered_spoiler == format.spoiler { SPOILER_HOVER } else { SPOILER }).into();
+                match covers.last_mut() {
+                    Some((last, color)) if last.end == range.start && *color == fill => last.end = range.end,
+                    _ => covers.push((range.clone(), fill)),
+                }
+                highlights.push((range.clone(), HighlightStyle { color: Some(fill), ..format.style }));
                 continue;
             }
-            let style = HighlightStyle {
-                color: Some(link_color),
-                underline: hovered.then(|| UnderlineStyle { thickness: px(1.), ..Default::default() }),
-                ..Default::default()
+            // Code and opened spoilers sit on a box, unless a mention's is there.
+            let backdrop = if format.code {
+                Some(c.sidebar)
+            } else if format.spoiler.is_some() {
+                Some(hsla(0., 0., 1., 0.1))
+            } else {
+                None
             };
+            let with_format = |style: HighlightStyle| {
+                let mut style = format.style.highlight(style);
+                style.background_color = style.background_color.or(backdrop);
+                style
+            };
+            let style = match kind {
+                Kind::Plain(style) => with_format(*style),
+                Kind::Action { style, hover, .. } => with_format(if hovered { *hover } else { *style }),
+                Kind::Link(_) => with_format(HighlightStyle {
+                    color: Some(link_color),
+                    underline: hovered.then(|| UnderlineStyle { thickness: px(1.), ..Default::default() }),
+                    ..Default::default()
+                }),
+            };
+            if !matches!(kind, Kind::Link(_)) {
+                highlights.push((range.clone(), style));
+                continue;
+            }
             // GPUI draws an underline that carries on past a line wrap from the
             // wrong x in centred text. One that ends at the wrap and starts again
             // is drawn right, so split the link there.
@@ -125,19 +181,23 @@ impl RenderOnce for RichText {
             highlights.push((start..range.end, piece(n)));
         }
         // GPUI fills a highlight's background the whole line high with square
-        // corners. Mentions want a shorter, slightly rounded box, so those
-        // backgrounds are drawn behind the text instead.
-        let mut boxes = Vec::new();
+        // corners. Mentions, code and spoilers want a shorter, slightly
+        // rounded box, so those backgrounds are drawn behind the text instead.
+        let mut boxes: Vec<(Range<usize>, Hsla)> = Vec::new();
         if self.align == TextAlign::Left {
             for (range, style) in &mut highlights {
                 if let Some(color) = style.background_color.take() {
-                    boxes.push((range.clone(), color));
+                    // Pieces of one box next to each other make one box.
+                    match boxes.last_mut() {
+                        Some((last, last_color)) if last.end == range.start && *last_color == color => last.end = range.end,
+                        _ => boxes.push((range.clone(), color)),
+                    }
                 }
             }
         }
-        // GPUI wants highlights in text order.
-        highlights.sort_by_key(|(range, _)| range.start);
-        let text = StyledText::new(self.text).with_highlights(highlights);
+        let fonts: Vec<(Range<usize>, SharedString)> =
+            self.pieces.iter().filter(|piece| piece.format.code).map(|piece| (piece.range.clone(), mono.clone())).collect();
+        let text = StyledText::new(self.text).with_highlights(highlights).with_font_family_overrides(fonts);
         let layout = text.layout().clone();
         let backgrounds = (!boxes.is_empty()).then(|| {
             let layout = layout.clone();
@@ -154,11 +214,31 @@ impl RenderOnce for RichText {
             .absolute()
             .inset_0()
         });
+        let covers = (!covers.is_empty()).then(|| {
+            let layout = layout.clone();
+            canvas(
+                |_, _, _| {},
+                move |_, _, window, _| {
+                    for (range, color) in &covers {
+                        for bounds in range_bounds(&layout, range.clone()) {
+                            window.paint_quad(fill(bounds, *color).corner_radii(px(3.)));
+                        }
+                    }
+                },
+            )
+            .absolute()
+            .inset_0()
+        });
         state.update(cx, |state, _| state.layout = Some(layout.clone()));
-        let hovered = state;
         let align = self.align;
-        let ranges: Vec<_> = self.links.iter().map(|link| link.range.clone()).collect();
-        let targets: Rc<Vec<Target>> = Rc::new(self.links.into_iter().map(|link| link.target).collect());
+        // The pieces that react to the mouse: links, mentions and hidden
+        // spoilers.
+        let clickable: Vec<Option<Range<usize>>> = self
+            .pieces
+            .iter()
+            .map(|piece| (hidden(&piece.format) || !matches!(piece.kind, Kind::Plain(_))).then(|| piece.range.clone()))
+            .collect();
+        let targets: Rc<Vec<(Kind, Format)>> = Rc::new(self.pieces.into_iter().map(|piece| (piece.kind, piece.format)).collect());
 
         div()
             .id(self.id)
@@ -167,33 +247,45 @@ impl RenderOnce for RichText {
                 TextAlign::Center => this.text_center(),
                 TextAlign::Right => this.text_right(),
             })
-            .when(hovered_link.is_some(), |this| this.cursor_pointer())
+            .when(hovered_piece.is_some(), |this| this.cursor_pointer())
             .on_mouse_move({
-                let hovered = hovered.clone();
+                let state = state.clone();
                 move |event, _, cx| {
-                    let link = index_for_position(&layout, event.position, align)
-                        .and_then(|index| ranges.iter().position(|range| range.contains(&index)));
-                    set_hovered(&hovered, link, cx);
+                    let piece = index_for_position(&layout, event.position, align).and_then(|index| {
+                        clickable.iter().position(|range| range.as_ref().is_some_and(|range| range.contains(&index)))
+                    });
+                    set_hovered(&state, piece, cx);
                 }
             })
             .on_hover({
-                let hovered = hovered.clone();
+                let state = state.clone();
                 move |is_hovered, _, cx| {
                     if !is_hovered {
-                        set_hovered(&hovered, None, cx);
+                        set_hovered(&state, None, cx);
                     }
                 }
             })
             .on_click(move |event, window, cx| {
-                match hovered.read(cx).hovered.and_then(|ix| targets.get(ix)) {
-                    Some(Target::Url(url)) => cx.open_url(url),
-                    Some(Target::Action(action)) => action(event, window, cx),
-                    None => {}
+                let Some((kind, format)) = state.read(cx).hovered.and_then(|ix| targets.get(ix)) else { return };
+                if let Some(spoiler) = format.spoiler.filter(|spoiler| !state.read(cx).revealed.contains(spoiler)) {
+                    cx.stop_propagation();
+                    state.update(cx, |state, cx| {
+                        state.revealed.insert(spoiler);
+                        state.hovered = None;
+                        cx.notify();
+                    });
+                    return;
+                }
+                match kind {
+                    Kind::Link(url) => cx.open_url(url),
+                    Kind::Action { action, .. } => action(event, window, cx),
+                    Kind::Plain(_) => {}
                 }
             })
             .relative()
             .children(backgrounds)
             .child(text)
+            .children(covers)
     }
 }
 
@@ -239,8 +331,10 @@ fn range_bounds(layout: &TextLayout, range: Range<usize>) -> Vec<Bounds<Pixels>>
 
 #[derive(Default)]
 struct State {
-    /// The link under the mouse.
+    /// The link, mention or spoiler under the mouse, by piece.
     hovered: Option<usize>,
+    /// Spoilers clicked open.
+    revealed: HashSet<usize>,
     /// The text's layout from the last frame.
     layout: Option<TextLayout>,
 }
