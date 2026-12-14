@@ -189,9 +189,10 @@ impl Powers {
     }
 
     /// Whether the bot may change this role: it needs Manage Roles, and the
-    /// role has to be below its own highest one. Roles that belong to an
-    /// integration or a bot can only be renamed and recolored by anyone, so
-    /// they count too.
+    /// role has to be below its own highest one. A role at the same
+    /// position doesn't count: Discord compares positions only. Roles that
+    /// belong to an integration or a bot can only be renamed and recolored
+    /// by anyone, so they count too.
     pub fn can_edit_role(&self, role: &Role, guild: Id<GuildMarker>) -> bool {
         if !self.can(Permissions::MANAGE_ROLES) {
             return false;
@@ -199,8 +200,7 @@ impl Powers {
         if self.owner || role.id.cast() == guild {
             return true;
         }
-        let (position, id) = self.top;
-        role.position < position || (role.position == position && id.is_some_and(|top| role.id > top))
+        role.position < self.top.0
     }
 
     /// Whether the bot may hand out a permission: it has to have it.
@@ -355,20 +355,27 @@ pub const ROLE_COLORS: [u32; 20] = [
     0x11806a, 0x1f8b4c, 0x206694, 0x71368a, 0xad1457, 0xc27c0e, 0xa84300, 0x992d22, 0x979c9f, 0x546e7a,
 ];
 
-/// Where roles go when one is dragged: `order` is every role but
-/// @everyone, top first, as the list now shows it. Only roles whose
-/// position changes are sent.
-pub fn new_positions(roles: &[Role], order: &[Id<RoleMarker>]) -> Vec<(Id<RoleMarker>, i64)> {
-    let count = order.len() as i64;
-    order
-        .iter()
-        .enumerate()
-        .filter_map(|(index, id)| {
-            let position = count - index as i64;
-            let now = roles.iter().find(|role| role.id == *id)?.position;
-            (now != position).then_some((*id, position))
-        })
-        .collect()
+/// Where roles go when one is dragged: `order` is the roles the bot can
+/// move, top first, as the list now shows them, and `ceiling` the position
+/// of the bot's highest role (None for the owner). The roles take the
+/// positions they already hold, so none ends up at or above the bot's own
+/// role, which Discord refuses. Servers often have gaps and repeats in
+/// their positions; repeats are spread out under the ceiling. Only roles
+/// whose position changes are sent. None if they can't fit under it.
+pub fn new_positions(roles: &[Role], order: &[Id<RoleMarker>], ceiling: Option<i64>) -> Option<Vec<(Id<RoleMarker>, i64)>> {
+    let now = |id: &Id<RoleMarker>| roles.iter().find(|role| role.id == *id).map(|role| role.position);
+    let mut slots: Vec<i64> = order.iter().filter_map(now).collect();
+    slots.sort_unstable_by(|a, b| b.cmp(a));
+    let below = |slot: &i64| *slot >= 1 && ceiling.is_none_or(|ceiling| *slot < ceiling);
+    let distinct = slots.windows(2).all(|pair| pair[0] > pair[1]);
+    if !distinct || !slots.iter().all(below) {
+        let count = slots.len() as i64;
+        if ceiling.is_some_and(|ceiling| count >= ceiling) {
+            return None;
+        }
+        slots = (1..=count).rev().collect();
+    }
+    Some(order.iter().zip(slots).filter_map(|(id, slot)| (now(id)? != slot).then_some((*id, slot))).collect())
 }
 
 /// A permission override's setting for one permission.
@@ -438,8 +445,21 @@ mod tests {
     #[test]
     fn sends_only_moved_roles() {
         let roles = vec![role(2, 3), role(3, 2), role(4, 1)];
-        let moved = new_positions(&roles, &[Id::new(3), Id::new(2), Id::new(4)]);
-        assert_eq!(moved, [(Id::new(3), 3), (Id::new(2), 2)]);
+        let moved = new_positions(&roles, &[Id::new(3), Id::new(2), Id::new(4)], Some(4));
+        assert_eq!(moved, Some(vec![(Id::new(3), 3), (Id::new(2), 2)]));
+    }
+
+    #[test]
+    fn keeps_moved_roles_under_the_bots_own() {
+        // Gaps: the roles keep the positions they had.
+        let roles = vec![role(2, 9), role(3, 5), role(4, 2)];
+        let moved = new_positions(&roles, &[Id::new(4), Id::new(2), Id::new(3)], Some(10));
+        assert_eq!(moved, Some(vec![(Id::new(4), 9), (Id::new(2), 5), (Id::new(3), 2)]));
+        // Repeats: spread out from 1, under the bot's role at 5.
+        let roles = vec![role(2, 1), role(3, 1), role(4, 1)];
+        let moved = new_positions(&roles, &[Id::new(4), Id::new(2), Id::new(3)], Some(5)).unwrap();
+        assert_eq!(moved, [(Id::new(4), 3), (Id::new(2), 2)]);
+        assert_eq!(new_positions(&roles, &[Id::new(4), Id::new(2), Id::new(3)], Some(2)), None);
     }
 
     #[test]

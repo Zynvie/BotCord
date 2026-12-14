@@ -292,7 +292,11 @@ impl ServerSettings {
         let (Some(from), Some(to)) = (order.iter().position(|id| *id == dragged), order.iter().position(|id| *id == target)) else { return };
         let moved = order.remove(from);
         order.insert(to, moved);
-        let positions = server_settings::new_positions(&roles, &order);
+        let Some(positions) = server_settings::new_positions(&roles, &order, (!powers.owner).then_some(powers.top.0)) else {
+            self.error = Some("The roles in this server share positions, so there's no room to move them under the bot's highest role. Moving any role once in Discord fixes the positions.".into());
+            cx.notify();
+            return;
+        };
         if positions.is_empty() {
             return;
         }
