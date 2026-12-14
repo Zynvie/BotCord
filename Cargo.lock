@@ -829,6 +829,7 @@ dependencies = [
 name = "botcord-app"
 version = "0.1.0"
 dependencies = [
+ "anyhow",
  "arboard",
  "botcord-core",
  "futures",

@@ -29,6 +29,7 @@ tracing-subscriber.workspace = true
 twilight-cache-inmemory = { version = "0.18", features = ["permission-calculator"] }
 twilight-model = "0.18"
 miniz_oxide = "0.8"
+anyhow = "1"
 
 [target.'cfg(any(target_os = "linux", target_os = "freebsd"))'.dependencies]
 arboard = { version = "3.7.0", default-features = false, features = ["wayland-data-control"] }

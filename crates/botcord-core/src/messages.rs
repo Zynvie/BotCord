@@ -52,7 +52,7 @@ pub struct ChatMessage {
     pub reply: Option<Box<ReplyPreview>>,
     pub attachments: Vec<Attachment>,
     pub embeds: Vec<Embed>,
-    pub stickers: Vec<String>,
+    pub stickers: Vec<Sticker>,
     /// The names of the people it mentions, as Discord sent them, for when
     /// the cache doesn't know them.
     pub mentions: Vec<(Id<UserMarker>, String)>,
@@ -138,7 +138,7 @@ impl ChatMessage {
             reply: ReplyPreview::from_reply(message),
             attachments: message.attachments.iter().map(Attachment::from_discord).collect(),
             embeds: embeds::embeds(&message.embeds),
-            stickers: message.sticker_items.iter().map(|sticker| sticker.name.clone()).collect(),
+            stickers: message.sticker_items.iter().map(Sticker::from_discord).collect(),
             mentions: mention_names(message),
         }
     }
@@ -471,6 +471,56 @@ fn relative(delta: i64) -> String {
         format!("{unit}s")
     };
     if delta >= 0 { format!("in {count} {unit}") } else { format!("{count} {unit} ago") }
+}
+
+/// How a sticker is drawn.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StickerFormat {
+    Png,
+    /// An animated PNG.
+    Apng,
+    /// A Lottie animation, like Discord's own Wumpus stickers.
+    Lottie,
+    Gif,
+}
+
+/// A sticker sent in a message.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Sticker {
+    pub id: u64,
+    pub name: String,
+    pub format: StickerFormat,
+}
+
+impl Sticker {
+    pub fn from_discord(sticker: &twilight_model::channel::message::sticker::MessageSticker) -> Self {
+        Self { id: sticker.id.get(), name: sticker.name.clone(), format: sticker_format(sticker.format_type) }
+    }
+
+    /// Where its picture or animation is.
+    pub fn url(&self) -> String {
+        sticker_url(self.id, self.format)
+    }
+}
+
+pub fn sticker_format(format: twilight_model::channel::message::sticker::StickerFormatType) -> StickerFormat {
+    use twilight_model::channel::message::sticker::StickerFormatType;
+    match format {
+        StickerFormatType::Apng => StickerFormat::Apng,
+        StickerFormatType::Lottie => StickerFormat::Lottie,
+        StickerFormatType::Gif => StickerFormat::Gif,
+        _ => StickerFormat::Png,
+    }
+}
+
+/// Where a sticker's picture or animation is. GIF stickers are only on the
+/// media server.
+pub fn sticker_url(id: u64, format: StickerFormat) -> String {
+    match format {
+        StickerFormat::Png | StickerFormat::Apng => format!("{CDN}/stickers/{id}.png"),
+        StickerFormat::Lottie => format!("{CDN}/stickers/{id}.json"),
+        StickerFormat::Gif => format!("https://media.discordapp.net/stickers/{id}.gif"),
+    }
 }
 
 /// The emoji's picture.

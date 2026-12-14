@@ -2,6 +2,7 @@
 
 mod assets;
 mod log;
+mod lottie;
 mod messages;
 mod session;
 mod settings;

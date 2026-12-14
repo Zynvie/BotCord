@@ -36,6 +36,7 @@ use super::{
     avatar::Avatar,
     channel_sidebar::channel_icon,
     attachments::{self, Players},
+    stickers::{self, Stickers},
     delete_modal::DeleteModal,
     image_viewer::ImageViewer,
     profile::{ProfilePopout, Side},
@@ -686,6 +687,7 @@ pub(super) struct MessagesView {
     revealed: Rc<HashSet<(Id<MessageMarker>, usize)>>,
     /// Videos, GIFs and sounds in the list, kept while they're in view.
     players: Rc<RefCell<Players>>,
+    stickers: Rc<RefCell<Stickers>>,
     /// The server the channel is in, for opening profiles.
     guild: Option<Id<GuildMarker>>,
     channel: Option<SidebarChannel>,
@@ -718,6 +720,7 @@ impl MessagesView {
             viewer,
             revealed: Rc::default(),
             players: Rc::default(),
+            stickers: Rc::default(),
             guild: None,
             channel: None,
             content_intent: true,
@@ -1027,6 +1030,7 @@ impl MessagesView {
             viewer: self.viewer.clone(),
             revealed: self.revealed.clone(),
             players: self.players.clone(),
+            stickers: self.stickers.clone(),
         };
         let c = cx.colors();
 
@@ -1048,6 +1052,7 @@ impl MessagesView {
                         Row::Day(day) => day_divider(*day, cx).into_any_element(),
                         Row::Message { message, group_start, state } => {
                             attachments::prepare(message, &context, cx);
+                            stickers::prepare(message, &context, cx);
                             message_row(message, *group_start, state, &context, cx).into_any_element()
                         }
                     }
@@ -1087,6 +1092,7 @@ impl MessagesView {
 impl Render for MessagesView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.players.borrow_mut().forget_unseen(cx);
+        self.stickers.borrow_mut().forget_unseen();
         let channel = self.channel.clone();
         div().size_full().flex().flex_col().child(self.render_body(channel.as_ref(), cx))
     }
@@ -1284,6 +1290,7 @@ pub(super) struct RowContext {
     pub(super) viewer: Entity<ImageViewer>,
     pub(super) revealed: Rc<HashSet<(Id<MessageMarker>, usize)>>,
     pub(super) players: Rc<RefCell<Players>>,
+    pub(super) stickers: Rc<RefCell<Stickers>>,
 }
 
 fn message_row(
@@ -1359,7 +1366,7 @@ fn message_row(
         })
         .children(attachments::attachments(message, context, cx))
         .children(message.embeds.iter().enumerate().map(|(ix, embed)| attachments::embed(message, ix, embed, context, cx)))
-    .children(message.stickers.iter().map(|name| placeholder(format!("Sticker: {name}"), cx)));
+    .children(stickers::stickers(message, context, cx));
     let content = match state {
         SendState::Sent => content,
         SendState::Sending => content.opacity(0.5),

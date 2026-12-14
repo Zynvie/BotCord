@@ -22,6 +22,8 @@ sudo apt install libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libvulkan-
 
 Videos, GIFs and sounds play in the app through libmpv, loaded when BotCord starts. Without it they open in the browser instead. To play them in the app, install libmpv (`libmpv2` on Debian and Ubuntu; on Windows, put `libmpv-2.dll` next to `botcord.exe`). For YouTube and other sites, also install [yt-dlp](https://github.com/yt-dlp/yt-dlp).
 
+Discord's own animated stickers (the Lottie ones) play through rlottie, also loaded when needed. Without it they show their name. Install `librlottie0-1` on Debian and Ubuntu, `rlottie` on Arch and Fedora; on Windows, put `rlottie.dll` next to `botcord.exe`.
+
 Then build and run:
 
 ```bash

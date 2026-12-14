@@ -5,6 +5,7 @@ mod attachments;
 mod delete_modal;
 mod image_viewer;
 mod markdown;
+mod stickers;
 mod uploads;
 mod video_player;
 pub mod devtools;
