@@ -12,7 +12,7 @@ use std::{
 use botcord_core::{
     guilds::{self, SidebarChannel},
     members,
-    embeds,
+    embeds, emoji,
     messages::{self, Author, Body, ChatMessage, ReplyPreview, Segment},
     session::{self, Cache, MAX_UPLOADS, ReplyTo},
 };
@@ -45,6 +45,7 @@ use super::{
     uploads::{self, Attached, Read},
 };
 use crate::{
+    assets,
     messages::{History, HistoryChanged, LoadStatus, MessageStore},
     session::{SessionModel, Status},
     theme::ActiveColors,
@@ -1680,6 +1681,23 @@ fn message_text(message: &ChatMessage, context: &RowContext, cx: &App) -> Option
     Some(markdown::markdown(format!("text-{}", message.id).into(), text, &message.mentions, message.edited, context, cx))
 }
 
+/// How big custom emoji are fetched: Discord's big size, at 2x.
+const EMOJI_SIZE: u16 = 96;
+
+/// Plain text with its Unicode emoji drawn as Twemoji pictures.
+pub(super) fn with_emoji(mut rich: RichText, text: &str) -> RichText {
+    for piece in emoji::split(text) {
+        rich = match piece {
+            emoji::Piece::Text(text) => rich.text(text),
+            emoji::Piece::Emoji(text) => match assets::twemoji(text) {
+                Some(picture) => rich.emoji(picture),
+                None => rich.text(text),
+            },
+        };
+    }
+    rich
+}
+
 /// Text with its links, mentions, emoji and timestamps, as in a message,
 /// added to `rich` in the format it has.
 pub(super) fn inline_text(
@@ -1697,7 +1715,7 @@ pub(super) fn inline_text(
     let pill_hover = HighlightStyle { color: Some(gpui_kit::white()), background_color: Some(c.accent), ..Default::default() };
     for segment in messages::segments(text) {
         rich = match segment {
-            Segment::Text(text) => rich.text(text),
+            Segment::Text(text) => with_emoji(rich, text),
             Segment::Link(url) => rich.link(url, url.to_owned()),
             Segment::MaskedLink { label, url } => rich.link(label, url.to_owned()),
             Segment::User(user) => {
@@ -1747,8 +1765,7 @@ pub(super) fn inline_text(
                 }
             }
             Segment::Everyone(text) => rich.span(text, pill),
-            // GPUI can't put a picture in the middle of a line, so the name stands in.
-            Segment::Emoji { name, .. } => rich.text(&format!(":{name}:")),
+            Segment::Emoji { id, animated, .. } => rich.emoji(messages::emoji_url(id, animated, EMOJI_SIZE)),
             Segment::Timestamp { seconds, style } => rich.span(
                 &messages::format_mention_timestamp(seconds, style, context.now, &context.tz),
                 HighlightStyle { background_color: Some(c.hover), ..Default::default() },

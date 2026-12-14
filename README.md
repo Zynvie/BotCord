@@ -37,3 +37,9 @@ cargo run --release
 ## License
 
 All rights reserved. See [LICENSE](LICENSE).
+
+### Bundled third-party assets
+
+- [Inter](https://rsms.me/inter/) by Rasmus Andersson, under the SIL Open Font License (`assets/fonts/OFL.txt`).
+- Emoji graphics from [Twemoji](https://github.com/discord/twemoji) (`assets/twemoji.pack`), © Twitter, Inc. and other contributors, licensed under [CC-BY 4.0](https://creativecommons.org/licenses/by/4.0/). Packed unchanged from the `@discordapp/twemoji` package.
+- Emoji names and categories from [emojibase-data](https://github.com/milesj/emojibase) and [discord-emoji-converter](https://github.com/ArkinSolomon/discord-emoji-converter), both MIT. `scripts/emoji.py` builds `crates/botcord-core/data/emoji.tsv` from them.

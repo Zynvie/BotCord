@@ -1,7 +1,9 @@
 //! A message's markdown drawn like Discord draws it: headings, subtext,
 //! quotes, code blocks and lists, around text with its own styles.
 
+use botcord_core::emoji;
 use botcord_core::markdown::{self, Block, Span, Style};
+use botcord_core::messages::{self, Segment};
 use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -31,9 +33,45 @@ pub(super) fn markdown(
     // Most messages are one paragraph: no need for anything around it.
     match blocks.as_slice() {
         [] => draw.paragraph(id, &[], edited, cx).into_any_element(),
+        // Only emoji: they're shown big, like Discord does.
+        [Block::Paragraph(spans)] if only_emoji(text) => div()
+            .flex()
+            .flex_wrap()
+            .items_end()
+            .gap_x(px(4.))
+            .child(div().text_size(JUMBO_TEXT).line_height(px(54.)).child(draw.paragraph(id, spans, None, cx)))
+            .when_some(edited, |this, style| this.child(RichText::new("edited").span("(edited)", style).into_any_element()))
+            .into_any_element(),
         [Block::Paragraph(spans)] => draw.paragraph(id, spans, edited, cx).into_any_element(),
         _ => div().flex().flex_col().gap(px(2.)).children(draw.blocks(&id, &blocks, 0, edited, cx)).into_any_element(),
     }
+}
+
+/// Text size that makes emoji 48px, Discord's big size: an emoji is 1.375
+/// times the text size.
+const JUMBO_TEXT: Pixels = px(48. / 1.375);
+/// The most emoji a message can have and still show them big.
+const JUMBO_MAX: usize = 27;
+
+/// Whether `text` is just emoji, custom or not, and spaces.
+fn only_emoji(text: &str) -> bool {
+    let mut count = 0;
+    for segment in messages::segments(text) {
+        match segment {
+            Segment::Emoji { .. } => count += 1,
+            Segment::Text(text) => {
+                for piece in emoji::split(text) {
+                    match piece {
+                        emoji::Piece::Emoji(_) => count += 1,
+                        emoji::Piece::Text(text) if text.trim().is_empty() => {}
+                        emoji::Piece::Text(_) => return false,
+                    }
+                }
+            }
+            _ => return false,
+        }
+    }
+    (1..=JUMBO_MAX).contains(&count)
 }
 
 struct Draw<'a> {

@@ -10,6 +10,7 @@ use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
+use crate::assets::{EMOJI_GAP, EMOJI_GAP_FONT};
 use crate::theme::ActiveColors;
 
 /// What clicking a piece of text does.
@@ -32,6 +33,8 @@ enum Kind {
     Link(SharedString),
     /// Mentions: `style`, or `hover` while the mouse is over it.
     Action { style: HighlightStyle, hover: HighlightStyle, action: Action },
+    /// An emoji: a gap in the text with its picture drawn over it.
+    Emoji(SharedString),
 }
 
 struct Piece {
@@ -81,6 +84,12 @@ impl RichText {
 
     pub fn link(self, text: &str, url: impl Into<SharedString>) -> Self {
         self.push(text, Kind::Link(url.into()))
+    }
+
+    /// An emoji's picture, from a URL or a bundled path, in a gap as wide as
+    /// an emoji in the text's size.
+    pub fn emoji(self, picture: impl Into<SharedString>) -> Self {
+        self.push(EMOJI_GAP.encode_utf8(&mut [0; 4]), Kind::Emoji(picture.into()))
     }
 
     /// Plain text in its own style, like a muted "(edited)".
@@ -147,6 +156,7 @@ impl RenderOnce for RichText {
             };
             let style = match kind {
                 Kind::Plain(style) => with_format(*style),
+                Kind::Emoji(_) => with_format(HighlightStyle::default()),
                 Kind::Action { style, hover, .. } => with_format(if hovered { *hover } else { *style }),
                 Kind::Link(_) => with_format(HighlightStyle {
                     color: Some(link_color),
@@ -195,8 +205,23 @@ impl RenderOnce for RichText {
                 }
             }
         }
-        let fonts: Vec<(Range<usize>, SharedString)> =
-            self.pieces.iter().filter(|piece| piece.format.code).map(|piece| (piece.range.clone(), mono.clone())).collect();
+        let gap_font = SharedString::new_static(EMOJI_GAP_FONT);
+        let fonts: Vec<(Range<usize>, SharedString)> = self
+            .pieces
+            .iter()
+            .filter_map(|piece| match piece.kind {
+                Kind::Emoji(_) => Some((piece.range.clone(), gap_font.clone())),
+                _ => piece.format.code.then(|| (piece.range.clone(), mono.clone())),
+            })
+            .collect();
+        let emoji: Vec<(Range<usize>, SharedString)> = self
+            .pieces
+            .iter()
+            .filter_map(|piece| match &piece.kind {
+                Kind::Emoji(picture) => Some((piece.range.clone(), picture.clone())),
+                _ => None,
+            })
+            .collect();
         let text = StyledText::new(self.text).with_highlights(highlights).with_font_family_overrides(fonts);
         let layout = text.layout().clone();
         let backgrounds = (!boxes.is_empty()).then(|| {
@@ -208,6 +233,34 @@ impl RenderOnce for RichText {
                         for bounds in range_bounds(&layout, range.clone()) {
                             window.paint_quad(fill(bounds, *color).corner_radii(px(3.)));
                         }
+                    }
+                },
+            )
+            .absolute()
+            .inset_0()
+        });
+        // Pictures go over the gaps once the text is laid out, which is
+        // during prepaint, so they're laid out then too.
+        let pictures = (!emoji.is_empty()).then(|| {
+            let layout = layout.clone();
+            let align = self.align;
+            canvas(
+                move |_, window, cx| {
+                    let mut pictures = Vec::new();
+                    for (ix, (range, picture)) in emoji.into_iter().enumerate() {
+                        let Some(gap) = row_bounds(&layout, range, align).into_iter().next() else { continue };
+                        // The gap is the picture with a margin: 1.375em of 1.525em.
+                        let side = gap.size.width * (1.375 / 1.525);
+                        let origin = point(gap.left() + gap.size.width * (0.1 / 1.525), gap.top() + (gap.size.height - side) / 2.);
+                        let mut element = img(picture).id(ix).w(side).h(side).object_fit(ObjectFit::Contain).into_any_element();
+                        element.prepaint_as_root(origin, size(side, side).map(AvailableSpace::Definite), window, cx);
+                        pictures.push(element);
+                    }
+                    pictures
+                },
+                |_, pictures, window, cx| {
+                    for mut picture in pictures {
+                        picture.paint(window, cx);
                     }
                 },
             )
@@ -236,7 +289,7 @@ impl RenderOnce for RichText {
         let clickable: Vec<Option<Range<usize>>> = self
             .pieces
             .iter()
-            .map(|piece| (hidden(&piece.format) || !matches!(piece.kind, Kind::Plain(_))).then(|| piece.range.clone()))
+            .map(|piece| (hidden(&piece.format) || !matches!(piece.kind, Kind::Plain(_) | Kind::Emoji(_))).then(|| piece.range.clone()))
             .collect();
         let targets: Rc<Vec<(Kind, Format)>> = Rc::new(self.pieces.into_iter().map(|piece| (piece.kind, piece.format)).collect());
 
@@ -279,12 +332,13 @@ impl RenderOnce for RichText {
                 match kind {
                     Kind::Link(url) => cx.open_url(url),
                     Kind::Action { action, .. } => action(event, window, cx),
-                    Kind::Plain(_) => {}
+                    Kind::Plain(_) | Kind::Emoji(_) => {}
                 }
             })
             .relative()
             .children(backgrounds)
             .child(text)
+            .children(pictures)
             .children(covers)
     }
 }
@@ -296,7 +350,23 @@ const BOX_PAD: Pixels = px(2.);
 
 /// The boxes behind a range of left-aligned text, one per row it's on.
 fn range_bounds(layout: &TextLayout, range: Range<usize>) -> Vec<Bounds<Pixels>> {
+    row_bounds(layout, range, TextAlign::Left)
+        .into_iter()
+        .map(|bounds| {
+            Bounds::from_corners(
+                point(bounds.left() - BOX_PAD, bounds.top() + BOX_INSET),
+                point(bounds.right() + BOX_PAD, bounds.bottom() - BOX_INSET),
+            )
+        })
+        .collect()
+}
+
+/// Where a range of text is, one rectangle a line high per row it's on.
+/// GPUI's own `position_for_index` puts the start of a wrapped row at the
+/// end of the row before it, so this goes by the rows instead.
+fn row_bounds(layout: &TextLayout, range: Range<usize>, align: TextAlign) -> Vec<Bounds<Pixels>> {
     let mut out = Vec::new();
+    let width = layout.bounds().size.width;
     let origin = layout.bounds().origin;
     let line_height = layout.line_height();
     let mut line_start = 0;
@@ -312,12 +382,16 @@ fn range_bounds(layout: &TextLayout, range: Range<usize>) -> Vec<Bounds<Pixels>>
             let start = range.start.max(line_start + row_start);
             let end = range.end.min(line_start + row_end);
             if start < end {
-                let x = |ix: usize| line.unwrapped_layout.x_for_index(ix - line_start) - line.unwrapped_layout.x_for_index(row_start);
-                let top = y + line_height * row as f32 + BOX_INSET;
-                out.push(Bounds::from_corners(
-                    origin + point(x(start) - BOX_PAD, top),
-                    origin + point(x(end) + BOX_PAD, top + line_height - BOX_INSET * 2.),
-                ));
+                let row_x = line.unwrapped_layout.x_for_index(row_start);
+                let x = |ix: usize| line.unwrapped_layout.x_for_index(ix - line_start) - row_x;
+                let row_width = line.unwrapped_layout.x_for_index(row_end) - row_x;
+                let shift = match align {
+                    TextAlign::Left => px(0.),
+                    TextAlign::Center => (width - row_width) / 2.,
+                    TextAlign::Right => width - row_width,
+                };
+                let top = y + line_height * row as f32;
+                out.push(Bounds::from_corners(origin + point(shift + x(start), top), origin + point(shift + x(end), top + line_height)));
             }
         }
         y += line_height * row_starts.len() as f32;

@@ -1,4 +1,6 @@
 use std::borrow::Cow;
+use std::collections::HashMap;
+use std::sync::OnceLock;
 
 use gpui_kit::{App, AssetSource, Result, SharedString};
 
@@ -19,12 +21,19 @@ pub const GAMEPAD: &str = "botcord/gamepad.svg";
 /// depending on whatever sans-serif font the system has.
 pub const UI_FONT: &str = "Inter";
 
-const FONTS: [&[u8]; 5] = [
+/// The font of the gap left in text where an emoji's picture goes: one
+/// empty character, U+E000, as wide as an emoji. `scripts/emoji-gap-font.py`
+/// makes it.
+pub const EMOJI_GAP_FONT: &str = "BotCord Emoji Gap";
+pub const EMOJI_GAP: char = '\u{e000}';
+
+const FONTS: [&[u8]; 6] = [
     include_bytes!("../../../assets/fonts/Inter-Regular.otf"),
     include_bytes!("../../../assets/fonts/Inter-Medium.otf"),
     include_bytes!("../../../assets/fonts/Inter-SemiBold.otf"),
     include_bytes!("../../../assets/fonts/Inter-Bold.otf"),
     include_bytes!("../../../assets/fonts/Inter-Italic.otf"),
+    include_bytes!("../../../assets/fonts/BotCordEmojiGap.ttf"),
 ];
 
 /// BotCord's own assets, falling back to the full Lucide icon set from GPUI Kit.
@@ -40,7 +49,10 @@ impl AssetSource for Assets {
             ARROW_LEFT => Ok(Some(arrow("0 0 6 12", "M6 0V12L0 6Z"))),
             ARROW_RIGHT => Ok(Some(arrow("0 0 6 12", "M0 0V12L6 6Z"))),
             GAMEPAD => Ok(Some(Cow::Borrowed(GAMEPAD_SVG.as_bytes()))),
-            _ => gpui_kit::assets::AllAssets.load(path),
+            _ => match path.strip_prefix(TWEMOJI).and_then(|name| name.strip_suffix(".svg")) {
+                Some(name) => Ok(twemoji_svg(name).map(Cow::Owned)),
+                None => gpui_kit::assets::AllAssets.load(path),
+            },
         }
     }
 
@@ -61,4 +73,55 @@ pub fn load_fonts(cx: &App) {
     if let Err(error) = cx.text_system().add_fonts(fonts) {
         tracing::warn!("couldn't load the bundled fonts: {error}");
     }
+}
+
+const TWEMOJI: &str = "twemoji/";
+
+/// Every Twemoji picture, each deflated on its own. `scripts/emoji.py`
+/// makes it: a count, then each picture's name, offset and length, then the
+/// pictures.
+const TWEMOJI_PACK: &[u8] = include_bytes!("../../../assets/twemoji.pack");
+
+fn twemoji_index() -> &'static HashMap<&'static str, (usize, usize)> {
+    static INDEX: OnceLock<HashMap<&'static str, (usize, usize)>> = OnceLock::new();
+    INDEX.get_or_init(|| {
+        let mut index = HashMap::new();
+        let pack = TWEMOJI_PACK;
+        let u32_at = |at: usize| u32::from_le_bytes([pack[at], pack[at + 1], pack[at + 2], pack[at + 3]]) as usize;
+        let count = u32_at(0);
+        let mut at = 4;
+        let mut entries = Vec::with_capacity(count);
+        for _ in 0..count {
+            let length = pack[at] as usize;
+            let name = std::str::from_utf8(&pack[at + 1..at + 1 + length]).unwrap_or_default();
+            at += 1 + length;
+            entries.push((name, u32_at(at), u32_at(at + 4)));
+            at += 8;
+        }
+        // Offsets count from the end of the list.
+        for (name, offset, length) in entries {
+            index.insert(name, (at + offset, length));
+        }
+        index
+    })
+}
+
+/// The path of the Twemoji picture for a Unicode emoji, if there is one.
+pub fn twemoji(emoji: &str) -> Option<SharedString> {
+    let name = botcord_core::emoji::twemoji_name(emoji);
+    let index = twemoji_index();
+    if index.contains_key(name.as_str()) {
+        return Some(format!("{TWEMOJI}{name}.svg").into());
+    }
+    // A few are named with the variation selector after all.
+    let with_selector = emoji.chars().map(|c| format!("{:x}", c as u32)).collect::<Vec<_>>().join("-");
+    index.contains_key(with_selector.as_str()).then(|| format!("{TWEMOJI}{with_selector}.svg").into())
+}
+
+fn twemoji_svg(name: &str) -> Option<Vec<u8>> {
+    let &(start, length) = twemoji_index().get(name)?;
+    let svg = miniz_oxide::inflate::decompress_to_vec(TWEMOJI_PACK.get(start..start + length)?).ok()?;
+    // Drawn at 72px instead of the 36px it says, so it stays sharp when big.
+    let svg = String::from_utf8(svg).ok()?;
+    Some(svg.replacen("<svg ", r#"<svg width="72" height="72" "#, 1).into_bytes())
 }
