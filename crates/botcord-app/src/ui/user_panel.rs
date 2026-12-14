@@ -14,12 +14,14 @@ use crate::{session::SessionModel, theme::ActiveColors};
 pub struct UserPanel {
     pub user: BotUser,
     pub session: Entity<SessionModel>,
+    pub settings: Entity<super::settings::SettingsModal>,
 }
 
 impl RenderOnce for UserPanel {
     fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
         let c = cx.colors();
         let session = self.session;
+        let settings = self.settings;
 
         div()
             .absolute()
@@ -59,6 +61,7 @@ impl RenderOnce for UserPanel {
             )
             .child(
                 icon_button("settings", IconName::Settings, c.hover, c.text_muted)
+                    .on_click(move |_, window, cx| settings.update(cx, |settings, cx| settings.show(window, cx)))
                     .with_tooltip("settings-tooltip", button_tooltip("User Settings")),
             )
     }

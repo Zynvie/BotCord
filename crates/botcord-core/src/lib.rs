@@ -16,3 +16,4 @@ pub mod guilds;
 pub mod members;
 pub mod messages;
 pub mod session;
+pub mod settings;

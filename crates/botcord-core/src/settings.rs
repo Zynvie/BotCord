@@ -1,0 +1,75 @@
+//! App settings, kept in `settings.toml` next to `accounts.toml`.
+
+use std::{fs, io, path::Path};
+
+use serde::{Deserialize, Serialize};
+
+use crate::config_dir;
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Settings {
+    /// Records logs, gateway events and API calls for DevTools.
+    pub developer_mode: bool,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum SettingsError {
+    #[error("could not read or write settings.toml: {0}")]
+    Io(#[from] io::Error),
+    #[error("settings.toml is not valid: {0}")]
+    Parse(#[from] toml::de::Error),
+    #[error("could not write settings.toml: {0}")]
+    Serialize(#[from] toml::ser::Error),
+}
+
+impl Settings {
+    pub fn load() -> Result<Self, SettingsError> {
+        match config_dir() {
+            Some(dir) => Self::load_from(&dir.join("settings.toml")),
+            None => Ok(Self::default()),
+        }
+    }
+
+    pub fn save(&self) -> Result<(), SettingsError> {
+        match config_dir() {
+            Some(dir) => self.save_to(&dir.join("settings.toml")),
+            None => Ok(()),
+        }
+    }
+
+    pub fn load_from(path: &Path) -> Result<Self, SettingsError> {
+        match fs::read_to_string(path) {
+            Ok(text) => Ok(toml::from_str(&text)?),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Self::default()),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    pub fn save_to(&self, path: &Path) -> Result<(), SettingsError> {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        fs::write(path, toml::to_string_pretty(self)?)?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn round_trip_and_unknown_keys() {
+        let dir = std::env::temp_dir().join(format!("botcord-settings-{}", std::process::id()));
+        let path = dir.join("settings.toml");
+        assert_eq!(Settings::load_from(&path).unwrap(), Settings::default());
+
+        Settings { developer_mode: true }.save_to(&path).unwrap();
+        assert!(Settings::load_from(&path).unwrap().developer_mode);
+
+        fs::write(&path, "future_setting = 3\n").unwrap();
+        assert_eq!(Settings::load_from(&path).unwrap(), Settings::default());
+        fs::remove_dir_all(dir).unwrap();
+    }
+}

@@ -3,6 +3,7 @@
 mod assets;
 mod messages;
 mod session;
+mod settings;
 mod theme;
 mod ui;
 
@@ -42,6 +43,7 @@ pub fn run(options: RunOptions) {
             let colors = theme::Colors::dark();
             theme::apply_to_components(&colors, cx);
             cx.set_global(colors);
+            settings::AppSettings::load(cx);
 
             let bounds = Bounds::centered(None, size(px(1280.), px(800.)), cx);
             let window_options = WindowOptions {

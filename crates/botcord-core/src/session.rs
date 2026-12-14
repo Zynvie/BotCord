@@ -98,6 +98,7 @@ pub fn runtime() -> &'static Runtime {
 pub struct BotUser {
     pub id: u64,
     pub name: String,
+    pub username: String,
     pub avatar: Option<String>,
 }
 
@@ -113,6 +114,7 @@ impl From<&CurrentUser> for BotUser {
         Self {
             id: user.id.get(),
             name: user.global_name.clone().unwrap_or_else(|| user.name.clone()),
+            username: user.name.clone(),
             avatar: user.avatar.map(|hash| hash.to_string()),
         }
     }

@@ -8,6 +8,7 @@ pub mod rich_text;
 pub mod scroll_list;
 pub mod tooltip;
 mod server_rail;
+pub mod settings;
 mod title_bar;
 mod user_panel;
 
@@ -35,6 +36,7 @@ pub struct AppShell {
     chat: Entity<chat::ChatView>,
     members: Entity<member_list::MemberList>,
     profile: Entity<profile::ProfilePopout>,
+    settings: Entity<settings::SettingsModal>,
 }
 
 impl AppShell {
@@ -44,12 +46,13 @@ impl AppShell {
         let profile = cx.new(|cx| profile::ProfilePopout::new(session.clone(), window, cx));
         let chat = cx.new(|cx| chat::ChatView::new(session.clone(), profile.clone(), window, cx));
         let members = cx.new(|cx| member_list::MemberList::new(session.clone(), profile.clone(), cx));
+        let settings = cx.new(|cx| settings::SettingsModal::new(session.clone(), window, cx));
         cx.observe(&session, |_, _, cx| cx.notify()).detach();
         cx.subscribe_in(&profile, window, |this, _, profile::Mention(user), window, cx| {
             this.chat.update(cx, |chat, cx| chat.insert_mention(*user, window, cx));
         })
         .detach();
-        Self { session, login, chat, members, profile }
+        Self { session, login, chat, members, profile, settings }
     }
 }
 
@@ -60,7 +63,8 @@ impl Render for AppShell {
         // Normally done by GPUI Kit's Root, which this window doesn't use.
         window.set_rem_size(cx.theme().font_size);
         let body = match &self.session.read(cx).status {
-            Status::Ready(user) => main_layout(user.clone(), self.session.clone(), self.chat.clone(), self.members.clone()).into_any_element(),
+            Status::Ready(user) => main_layout(user.clone(), self.session.clone(), self.settings.clone(), self.chat.clone(), self.members.clone())
+                .into_any_element(),
             Status::Connecting if !self.login_was_shown(cx) => login::ConnectingScreen.into_any_element(),
             _ => self.login.clone().into_any_element(),
         };
@@ -80,7 +84,7 @@ impl Render for AppShell {
                 .text_color(c.text)
                 .text_size(px(14.))
                 .child(title_bar::TitleBar)
-                .child(div().flex_1().min_h_0().child(body))
+                .child(div().relative().flex_1().min_h_0().child(body).child(self.settings.clone()))
                 .child(self.profile.clone()),
         )
     }
@@ -97,6 +101,7 @@ impl AppShell {
 fn main_layout(
     user: BotUser,
     session: Entity<SessionModel>,
+    settings: Entity<settings::SettingsModal>,
     chat: Entity<chat::ChatView>,
     members: Entity<member_list::MemberList>,
 ) -> impl IntoElement {
@@ -111,7 +116,7 @@ fn main_layout(
                 .h_full()
                 .child(server_rail::ServerRail { session: session.clone() })
                 .child(channel_sidebar::ChannelSidebar { session: session.clone() })
-                .child(user_panel::UserPanel { user, session: session.clone() }),
+                .child(user_panel::UserPanel { user, session: session.clone(), settings }),
         )
         .child(chat)
         .child(members)
