@@ -6,6 +6,7 @@ mod audit_log;
 mod bans;
 mod channel;
 mod overview;
+mod people;
 mod roles;
 
 use std::{
@@ -46,6 +47,9 @@ pub enum Section {
     ChannelOverview,
     ChannelPermissions,
     ChannelInvites,
+    Members,
+    Invites,
+    Widget,
 }
 
 impl Section {
@@ -58,6 +62,9 @@ impl Section {
             Self::ChannelOverview => "Overview",
             Self::ChannelPermissions => "Permissions",
             Self::ChannelInvites => "Invites",
+            Self::Members => "Members",
+            Self::Invites => "Invites",
+            Self::Widget => "Widget",
         }
     }
 
@@ -70,6 +77,9 @@ impl Section {
             Self::ChannelOverview => IconName::Settings,
             Self::ChannelPermissions => IconName::Shield,
             Self::ChannelInvites => IconName::Mail,
+            Self::Members => IconName::Users,
+            Self::Invites => IconName::Mail,
+            Self::Widget => IconName::LayoutDashboard,
         }
     }
 
@@ -82,6 +92,8 @@ impl Section {
             Self::Bans => Permissions::BAN_MEMBERS,
             Self::ChannelOverview | Self::ChannelInvites => Permissions::MANAGE_CHANNELS,
             Self::ChannelPermissions => Permissions::MANAGE_ROLES,
+            Self::Members => Permissions::empty(),
+            Self::Invites | Self::Widget => Permissions::MANAGE_GUILD,
         }
     }
 
@@ -93,12 +105,18 @@ impl Section {
             Self::Bans => "Ban Members",
             Self::ChannelOverview | Self::ChannelInvites => "Manage Channel",
             Self::ChannelPermissions => "Manage Permissions",
+            Self::Members => "",
+            Self::Invites | Self::Widget => "Manage Server",
         }
     }
 }
 
 /// The groups of the nav, as Discord groups them.
-const GROUPS: &[(Option<&str>, &[Section])] = &[(None, &[Section::Overview, Section::Roles]), (Some("Moderation"), &[Section::AuditLog, Section::Bans])];
+const GROUPS: &[(Option<&str>, &[Section])] = &[
+    (None, &[Section::Overview, Section::Roles, Section::Widget]),
+    (Some("Moderation"), &[Section::AuditLog, Section::Bans]),
+    (Some("People"), &[Section::Members, Section::Invites]),
+];
 
 /// The nav of a channel's settings.
 const CHANNEL_GROUPS: &[(Option<&str>, &[Section])] = &[(None, &[Section::ChannelOverview, Section::ChannelPermissions, Section::ChannelInvites])];
@@ -153,6 +171,9 @@ pub struct ServerSettings {
     audit: audit_log::AuditPage,
     bans: bans::BansPage,
     channel_page: channel::ChannelPage,
+    people: people::PeoplePage,
+    /// The server's invites, None until they come in.
+    server_invites: Option<Vec<botcord_core::channel_settings::Invite>>,
     /// Where each dropdown was drawn, so its menu opens under it.
     selects: RefCell<HashMap<&'static str, Spot>>,
     _watch: Vec<Subscription>,
@@ -182,6 +203,8 @@ impl ServerSettings {
             audit: audit_log::AuditPage::default(),
             bans: bans::BansPage::new(window, cx),
             channel_page: channel::ChannelPage::new(window, cx),
+            people: people::PeoplePage::new(window, cx),
+            server_invites: None,
             channel: None,
             session,
             guild: None,
@@ -257,6 +280,9 @@ impl ServerSettings {
                     }
                 }
                 Section::ChannelInvites => self.load_invites(window, cx),
+                Section::Members => {}
+                Section::Invites => self.load_server_invites(window, cx),
+                Section::Widget => self.load_widget(window, cx),
             }
         }
         cx.notify();
@@ -281,7 +307,8 @@ impl ServerSettings {
         match self.section {
             Section::Overview => self.overview.dirty(guild, &self.session, cx),
             Section::Roles => self.roles.dirty(guild, &self.session, cx),
-            Section::AuditLog | Section::Bans | Section::ChannelInvites => false,
+            Section::AuditLog | Section::Bans | Section::ChannelInvites | Section::Members | Section::Invites => false,
+            Section::Widget => self.people.widget_dirty(),
             Section::ChannelOverview => self.channel.is_some_and(|channel| self.channel_page.overview_dirty(channel, &self.session, cx)),
             Section::ChannelPermissions => self.channel.is_some_and(|channel| self.channel_page.permissions_dirty(channel, &self.session, cx)),
         }
@@ -316,7 +343,8 @@ impl ServerSettings {
                     this.roles.saved(&role);
                 }, window, cx);
             }
-            Section::AuditLog | Section::Bans | Section::ChannelInvites => {}
+            Section::AuditLog | Section::Bans | Section::ChannelInvites | Section::Members | Section::Invites => {}
+            Section::Widget => self.save_widget(window, cx),
             Section::ChannelOverview | Section::ChannelPermissions => {
                 let Some(channel) = self.channel else { return };
                 let call = if self.section == Section::ChannelOverview { self.channel_page.save_overview(channel, &self.session, cx) } else { self.channel_page.save_permissions(channel, &self.session, cx) };
@@ -338,7 +366,8 @@ impl ServerSettings {
         match self.section {
             Section::Overview => self.overview.load(guild, &self.session, window, cx),
             Section::Roles => self.roles.reset(guild, &self.session, window, cx),
-            Section::AuditLog | Section::Bans | Section::ChannelInvites => {}
+            Section::AuditLog | Section::Bans | Section::ChannelInvites | Section::Members | Section::Invites => {}
+            Section::Widget => self.reset_widget(),
             Section::ChannelOverview | Section::ChannelPermissions => {
                 if let Some(channel) = self.channel {
                     self.channel_page.load(channel, &self.session, window, cx);
@@ -591,6 +620,9 @@ impl ServerSettings {
             Section::ChannelOverview => self.render_channel_overview(allowed, cx).into_any_element(),
             Section::ChannelPermissions => self.render_channel_permissions(guild, allowed, cx).into_any_element(),
             Section::ChannelInvites => self.render_channel_invites(guild, allowed, cx).into_any_element(),
+            Section::Members => self.render_members(guild, cx).into_any_element(),
+            Section::Invites => self.render_server_invites(guild, allowed, cx).into_any_element(),
+            Section::Widget => self.render_widget(guild, allowed, cx).into_any_element(),
         };
         let notice = (!allowed).then(|| {
             div()
@@ -605,7 +637,7 @@ impl ServerSettings {
                 .text_size(px(14.))
                 .text_color(c.text_muted)
                 .child(Icon::new(IconName::Lock).size(px(16.)))
-                .child(format!("The bot needs the {} permission to {} these.", section.needs_name(), if matches!(section, Section::AuditLog | Section::Bans | Section::ChannelInvites) { "see" } else { "change" }))
+                .child(format!("The bot needs the {} permission to {} these.", section.needs_name(), if matches!(section, Section::AuditLog | Section::Bans | Section::ChannelInvites | Section::Invites) { "see" } else { "change" }))
         });
         let error = self.error.clone().filter(|_| !self.dirty(cx)).map(|error| error_banner(error, cx));
         let dirty = self.dirty(cx);
@@ -624,7 +656,7 @@ impl ServerSettings {
                     this.child(
                         div().id("server-settings-page").size_full().overflow_y_scroll().child(
                             div()
-                                .max_w(px(740.))
+                                .max_w(px(if matches!(section, Section::Members | Section::Invites | Section::ChannelInvites) { 960. } else { 740. }))
                                 .pt(px(28.))
                                 .pb(px(96.))
                                 .pl(px(40.))

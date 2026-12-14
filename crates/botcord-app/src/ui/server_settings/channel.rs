@@ -663,7 +663,7 @@ impl ServerSettings {
         let invites = self.channel_page.invites.clone();
         let loading = allowed && invites.is_none();
         let now_ms = messages::now_micros() / 1000;
-        let rows: Vec<AnyElement> = invites.unwrap_or_default().into_iter().map(|invite| invite_row(invite, guild, &cache, now_ms, allowed, cx).into_any_element()).collect();
+        let rows: Vec<AnyElement> = invites.unwrap_or_default().into_iter().map(|invite| invite_row(invite, guild, &cache, now_ms, allowed, false, cx).into_any_element()).collect();
         let empty = rows.is_empty() && !loading && allowed;
         let header = |text: &'static str| div().text_size(px(12.)).font_weight(FontWeight::BOLD).text_color(c.text_muted).child(text);
 
@@ -709,7 +709,7 @@ impl ServerSettings {
     }
 }
 
-fn invite_row(invite: Invite, guild: Id<GuildMarker>, cache: &Cache, now_ms: i64, can_revoke: bool, cx: &mut Context<ServerSettings>) -> impl IntoElement + use<> {
+pub(super) fn invite_row(invite: Invite, guild: Id<GuildMarker>, cache: &Cache, now_ms: i64, can_revoke: bool, channel_column: bool, cx: &mut Context<ServerSettings>) -> impl IntoElement + use<> {
     let c = cx.colors();
     let (name, avatar, seed) = match &invite.inviter {
         Some(user) => {
@@ -734,6 +734,7 @@ fn invite_row(invite: Invite, guild: Id<GuildMarker>, cache: &Cache, now_ms: i64
         .text_size(px(14.))
         .hover(move |style| style.bg(c.hover))
         .child(div().flex_1().min_w_0().flex().items_center().gap(px(10.)).child(Avatar::new(avatar, name.clone(), seed).size(px(28.))).child(div().truncate().child(name)))
+        .when(channel_column, |this| this.child(div().w(px(130.)).truncate().text_color(c.text_muted).child(invite.channel.as_ref().and_then(|channel| channel.name.clone()).map(|name| format!("#{name}")).unwrap_or_default())))
         .child(div().w(px(120.)).truncate().font_family("monospace").child(invite.code.clone()))
         .child(div().w(px(70.)).child(uses))
         .child(div().w(px(90.)).text_color(c.text_muted).child(expires))
@@ -760,7 +761,7 @@ fn invite_row(invite: Invite, guild: Id<GuildMarker>, cache: &Cache, now_ms: i64
                                 let Some(api) = this.session.read(cx).api() else { return };
                                 let code = code.clone();
                                 this.run(channel_settings::delete_invite(&api, &code), move |this, _, _, _| {
-                                    if let Some(invites) = this.channel_page.invites.as_mut() {
+                                    for invites in [this.channel_page.invites.as_mut(), this.server_invites.as_mut()].into_iter().flatten() {
                                         invites.retain(|invite| invite.code != code);
                                     }
                                 }, window, cx);

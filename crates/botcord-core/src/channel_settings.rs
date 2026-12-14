@@ -13,7 +13,7 @@ use twilight_model::{
     guild::Permissions,
     id::{
         Id,
-        marker::{ChannelMarker, UserMarker},
+        marker::{ChannelMarker, GuildMarker, UserMarker},
     },
     user::User,
 };
@@ -130,6 +130,14 @@ pub struct Invite {
     pub temporary: bool,
     pub created_at: Option<String>,
     pub inviter: Option<User>,
+    /// Where it leads, in a server's list of invites.
+    pub channel: Option<InviteChannel>,
+}
+
+#[derive(Debug, Clone, Deserialize, PartialEq)]
+pub struct InviteChannel {
+    pub id: String,
+    pub name: Option<String>,
 }
 
 impl Invite {
@@ -156,6 +164,27 @@ pub fn countdown(ms: i64, now_ms: i64) -> String {
 
 pub fn invites(api: &Arc<dyn Api>, channel: Id<ChannelMarker>) -> ApiFuture<Vec<Invite>> {
     send_json(api, RawMethod::Get, format!("channels/{channel}/invites"), None, None)
+}
+
+/// Every invite to the server.
+pub fn guild_invites(api: &Arc<dyn Api>, guild: Id<GuildMarker>) -> ApiFuture<Vec<Invite>> {
+    send_json(api, RawMethod::Get, format!("guilds/{guild}/invites"), None, None)
+}
+
+/// The server widget's settings.
+#[derive(Debug, Clone, Deserialize, PartialEq)]
+pub struct Widget {
+    #[serde(default)]
+    pub enabled: bool,
+    pub channel_id: Option<String>,
+}
+
+pub fn widget(api: &Arc<dyn Api>, guild: Id<GuildMarker>) -> ApiFuture<Widget> {
+    send_json(api, RawMethod::Get, format!("guilds/{guild}/widget"), None, None)
+}
+
+pub fn edit_widget(api: &Arc<dyn Api>, guild: Id<GuildMarker>, enabled: bool, channel: Option<Id<ChannelMarker>>) -> ApiFuture<Widget> {
+    send_json(api, RawMethod::Patch, format!("guilds/{guild}/widget"), Some(json!({"enabled": enabled, "channel_id": channel.map(|id| id.to_string())})), None)
 }
 
 pub fn create_invite(api: &Arc<dyn Api>, channel: Id<ChannelMarker>, max_age: u64, max_uses: u64) -> ApiFuture<Invite> {
@@ -189,7 +218,7 @@ mod tests {
 
     #[test]
     fn counts_down_to_expiry() {
-        let invite = Invite { code: "abc".into(), uses: 0, max_uses: 0, max_age: 604_800, temporary: false, created_at: Some("2026-12-14T12:00:00Z".into()), inviter: None };
+        let invite = Invite { code: "abc".into(), uses: 0, max_uses: 0, max_age: 604_800, temporary: false, created_at: Some("2026-12-14T12:00:00Z".into()), inviter: None, channel: None };
         let created = jiff::Timestamp::from_second(1_797_249_600).unwrap().as_millisecond();
         assert_eq!(invite.expires_ms(), Some(created + 604_800_000));
         assert_eq!(countdown(created + 604_800_000, created + 3_600_000), "6d 23h");
