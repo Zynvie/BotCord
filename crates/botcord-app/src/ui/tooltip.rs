@@ -15,7 +15,10 @@ use gpui_kit::component::Icon;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-use crate::theme::ActiveColors;
+use crate::{
+    assets::{ARROW_DOWN, ARROW_LEFT, ARROW_RIGHT, ARROW_UP},
+    theme::ActiveColors,
+};
 
 /// Which side of its element a tooltip opens on.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -109,6 +112,8 @@ struct State {
     opened: usize,
     /// Where the element was last painted, in window coordinates.
     bounds: Bounds<Pixels>,
+    /// The tooltip's size when it was last shown, arrow included.
+    size: Size<Pixels>,
     pending: Option<Task<()>>,
 }
 
@@ -116,9 +121,9 @@ impl RenderOnce for WithTooltip {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let state = window.use_keyed_state(self.id.clone(), cx, |_, _| State::default());
         let Tooltip { content, side, delay, gap } = self.tooltip;
-        let (open, opened, bounds) = {
+        let (open, opened, bounds, tooltip_size) = {
             let state = state.read(cx);
-            (state.open, state.opened, state.bounds)
+            (state.open, state.opened, state.bounds, state.size)
         };
 
         let track_bounds = {
@@ -143,6 +148,7 @@ impl RenderOnce for WithTooltip {
                 move |hovered, _, cx| set_hovered(&state, *hovered, delay, cx)
             })
             .when(open, |this| {
+                let side = fitting_side(side, bounds, tooltip_size + Size::new(gap, gap), window.viewport_size());
                 let c = cx.colors();
                 let card = div()
                     .max_w(px(320.))
@@ -150,17 +156,51 @@ impl RenderOnce for WithTooltip {
                     .py_2()
                     .rounded(px(8.))
                     .bg(c.tooltip)
-                    .border_1()
-                    .border_color(c.border)
-                    .shadow_lg()
                     .text_size(px(14.))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(c.text)
-                    .child(content(window, cx))
+                    .child(content(window, cx));
+                let (arrow, arrow_size) = match side {
+                    Side::Top => (ARROW_DOWN, size(px(12.), px(6.))),
+                    Side::Bottom => (ARROW_UP, size(px(12.), px(6.))),
+                    Side::Left => (ARROW_RIGHT, size(px(6.), px(12.))),
+                    Side::Right => (ARROW_LEFT, size(px(6.), px(12.))),
+                };
+                let arrow = svg().path(arrow).flex_none().w(arrow_size.width).h(arrow_size.height).text_color(c.tooltip);
+                let measure = {
+                    let state = state.clone();
+                    canvas(
+                        move |bounds, _, cx| {
+                            state.update(cx, |state, cx| {
+                                if state.size != bounds.size {
+                                    state.size = bounds.size;
+                                    cx.notify();
+                                }
+                            })
+                        },
+                        |_, _, _, _| {},
+                    )
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .size_full()
+                };
+                // The arrow sits between the card and the element, pointing at it.
+                let tooltip = div()
+                    .relative()
+                    .flex()
+                    .items_center()
+                    .map(|this| match side {
+                        Side::Top => this.flex_col().child(card).child(arrow),
+                        Side::Bottom => this.flex_col().child(arrow).child(card),
+                        Side::Left => this.child(card).child(arrow),
+                        Side::Right => this.child(arrow).child(card),
+                    })
+                    .child(measure)
                     .with_animation(
                         SharedString::from(format!("tooltip-fade-{opened}")),
                         Animation::new(Duration::from_millis(120)).with_easing(ease_out_quint()),
-                        |card, t| card.opacity(t),
+                        |tooltip, t| tooltip.opacity(t),
                     );
                 let (corner, anchor, offset) = match side {
                     Side::Top => (Anchor::TopCenter, Anchor::BottomCenter, point(px(0.), -gap)),
@@ -169,11 +209,28 @@ impl RenderOnce for WithTooltip {
                     Side::Right => (Anchor::RightCenter, Anchor::LeftCenter, point(gap, px(0.))),
                 };
                 this.child(
-                    deferred(anchored().attach(bounds, corner).anchor(anchor).offset(offset).child(card))
+                    deferred(anchored().attach(bounds, corner).anchor(anchor).offset(offset).child(tooltip))
                         .with_priority(10),
                 )
             })
     }
+}
+
+/// `side`, or the opposite side when the tooltip only fits there.
+fn fitting_side(side: Side, target: Bounds<Pixels>, needed: Size<Pixels>, window: Size<Pixels>) -> Side {
+    let room = |side: Side| match side {
+        Side::Top => target.top() - needed.height,
+        Side::Bottom => window.height - target.bottom() - needed.height,
+        Side::Left => target.left() - needed.width,
+        Side::Right => window.width - target.right() - needed.width,
+    };
+    let opposite = match side {
+        Side::Top => Side::Bottom,
+        Side::Bottom => Side::Top,
+        Side::Left => Side::Right,
+        Side::Right => Side::Left,
+    };
+    if room(side) < px(0.) && room(opposite) >= px(0.) { opposite } else { side }
 }
 
 fn set_hovered(state: &Entity<State>, hovered: bool, delay: Duration, cx: &mut App) {
@@ -205,5 +262,26 @@ fn open(state: &mut State, cx: &mut Context<State>) {
         state.open = true;
         state.opened += 1;
         cx.notify();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use gpui_kit::{Bounds, point, px, size};
+
+    use super::{Side, fitting_side};
+
+    #[test]
+    fn flips_only_when_the_other_side_fits() {
+        let window = size(px(1000.), px(800.));
+        let tooltip = size(px(200.), px(40.));
+        let at = |x: f32, y: f32| Bounds::new(point(px(x), px(y)), size(px(48.), px(48.)));
+
+        assert_eq!(fitting_side(Side::Right, at(10., 300.), tooltip, window), Side::Right);
+        assert_eq!(fitting_side(Side::Right, at(900., 300.), tooltip, window), Side::Left);
+        assert_eq!(fitting_side(Side::Top, at(500., 10.), tooltip, window), Side::Bottom);
+        assert_eq!(fitting_side(Side::Bottom, at(500., 790.), tooltip, window), Side::Top);
+        // Too wide for either side: stay where it was asked for.
+        assert_eq!(fitting_side(Side::Left, at(500., 300.), size(px(900.), px(40.)), window), Side::Left);
     }
 }
