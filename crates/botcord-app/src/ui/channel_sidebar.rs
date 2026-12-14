@@ -5,7 +5,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use twilight_model::{channel::ChannelType, id::Id};
 
-use super::LEFT_COLUMN_BOTTOM_SPACE;
+use super::{LEFT_COLUMN_BOTTOM_SPACE, scroll_list::ScrollList};
 use crate::{
     session::{SessionModel, Status},
     theme::ActiveColors,
@@ -85,18 +85,11 @@ impl RenderOnce for ChannelSidebar {
                     .child(div().truncate().child(title.unwrap_or_else(|| "No server selected".into()))),
             )
             .child(
-                div()
-                    .id("channels")
-                    .flex_1()
-                    .min_h_0()
-                    .overflow_y_scroll()
-                    .px_2()
-                    .pt_3()
-                    .pb(LEFT_COLUMN_BOTTOM_SPACE)
-                    .flex()
-                    .flex_col()
-                    .gap(px(2.))
-                    .children(rows),
+                // Ends above the floating user panel instead of scrolling behind it.
+                div().flex_1().min_h_0().mb(LEFT_COLUMN_BOTTOM_SPACE).child(ScrollList::new(
+                    "channels",
+                    div().px_2().pt_3().pb_2().flex().flex_col().gap(px(2.)).children(rows),
+                )),
             )
     }
 }
@@ -138,8 +131,10 @@ fn channel_row(channel: SidebarChannel, selected: bool, session: Entity<SessionM
         .py(px(6.))
         .rounded(px(6.))
         .cursor_pointer()
+        // Same weight either way, or the name reflows when it's selected.
+        .font_weight(FontWeight::MEDIUM)
         .text_color(if selected { c.text } else { c.text_muted })
-        .when(selected, |row| row.bg(c.selected).font_weight(FontWeight::MEDIUM))
+        .when(selected, |row| row.bg(c.selected))
         .when(!selected, |row| row.hover(|style| style.bg(c.hover).text_color(c.text)))
         .when(can_open, |row| {
             row.on_click(move |_, _, cx| session.update(cx, |session, cx| session.select_channel(id, cx)))
