@@ -41,6 +41,7 @@ pub mod session;
 pub mod settings;
 pub mod soundboard;
 pub mod stage;
+pub mod switcher;
 pub mod threads;
 pub mod typing;
 pub mod unread;

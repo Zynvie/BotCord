@@ -90,6 +90,9 @@ pub struct SessionModel {
     pub dms: Dms,
     /// The last channel opened in each server.
     pub selected_channels: HashMap<Id<GuildMarker>, Id<ChannelMarker>>,
+    /// Channels and threads opened lately, newest first, for the quick
+    /// switcher.
+    pub recent: Vec<Id<ChannelMarker>>,
     pub collapsed_categories: HashSet<Id<ChannelMarker>>,
     /// Messages of the channels opened in this session.
     pub messages: Entity<MessageStore>,
@@ -192,6 +195,7 @@ impl SessionModel {
             selected_dm: None,
             dms: Dms::default(),
             selected_channels: HashMap::new(),
+            recent: Vec::new(),
             collapsed_categories: HashSet::new(),
             messages: cx.new(|_| MessageStore::default()),
             intents: PrivilegedIntents::ALL,
@@ -584,10 +588,17 @@ impl SessionModel {
                 self.close_thread(cx);
             }
             self.selected_channels.insert(guild, channel);
+            self.visited(channel);
             self.read_open(cx);
             self.save_later(cx);
             cx.notify();
         }
+    }
+
+    fn visited(&mut self, channel: Id<ChannelMarker>) {
+        self.recent.retain(|id| *id != channel);
+        self.recent.insert(0, channel);
+        self.recent.truncate(12);
     }
 
     /// Joins a voice channel and opens its chat, leaving any other call.
@@ -678,6 +689,7 @@ impl SessionModel {
         }
         self.new_thread = None;
         self.open_thread = Some(thread);
+        self.visited(thread);
         if self.unread.mark_read(thread.get()).is_some() {
             self.save_later(cx);
         }
