@@ -1,8 +1,6 @@
 //! Links to many songs: YouTube and SoundCloud playlists through yt-dlp,
 //! Spotify albums and playlists through their pages.
 
-use std::sync::Arc;
-
 use crate::{Source, spotify};
 
 /// One song of a list.
@@ -61,37 +59,9 @@ fn read_ytdlp(json: &str, url: &str) -> Result<Vec<Entry>, String> {
     if songs.is_empty() { Err("That playlist is empty.".into()) } else { Ok(songs) }
 }
 
-/// How many Spotify pages are read at once.
-const AT_ONCE: usize = 6;
-
 async fn spotify_list(url: &str) -> Result<Vec<Entry>, String> {
-    let http = reqwest::Client::new();
-    let page = async { http.get(url).header("User-Agent", spotify::USER_AGENT).send().await?.error_for_status()?.text().await };
-    let page = page.await.map_err(|error| format!("Couldn't reach Spotify: {error}"))?;
-    let links = spotify::song_links(&page);
-    if links.is_empty() {
-        return Err("Couldn't find any songs on that Spotify page.".into());
-    }
-    // Their names, a few pages at a time.
-    let limit = Arc::new(tokio::sync::Semaphore::new(AT_ONCE));
-    let mut tasks = Vec::new();
-    for link in links.clone() {
-        let (http, limit) = (http.clone(), limit.clone());
-        tasks.push(tokio::spawn(async move {
-            let _turn = limit.acquire_owned().await.ok()?;
-            let song = spotify::look_up(&http, &link).await.ok()?;
-            let title = song.info.title?;
-            Some(match song.info.artist {
-                Some(artist) => format!("{title} · {artist}"),
-                None => title,
-            })
-        }));
-    }
-    let mut songs = Vec::new();
-    for (link, task) in links.into_iter().zip(tasks) {
-        songs.push(Entry { source: Source::Link(link), name: task.await.ok().flatten() });
-    }
-    Ok(songs)
+    let songs = spotify::list(&reqwest::Client::new(), url).await?;
+    Ok(songs.into_iter().map(|(link, name)| Entry { source: Source::Link(link), name: Some(name) }).collect())
 }
 
 #[cfg(test)]

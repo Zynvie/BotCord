@@ -115,8 +115,8 @@ impl Connection for SongbirdConnection {
         self.runtime.spawn(async move {
             // Spotify's audio is locked, so its songs play from YouTube.
             let spotify = match &source {
-                Source::Link(url) if crate::spotify::is_spotify(url) => match crate::spotify::look_up(&http, url).await {
-                    Ok(song) => Some(song),
+                Source::Link(url) if crate::spotify::is_spotify(url) => match async { let song = crate::spotify::look_up(&http, url).await?; let video = crate::spotify::find_on_youtube(&song).await?; Ok::<_, String>((song, video)) }.await {
+                    Ok(found) => Some(found),
                     Err(message) => {
                         if current.load(Ordering::SeqCst) == generation {
                             let _ = events.send(VoiceEvent::TrackFailed(message));
@@ -127,14 +127,15 @@ impl Connection for SongbirdConnection {
                 _ => None,
             };
             let mut input: Input = match (&source, &spotify) {
-                (_, Some(song)) => YoutubeDl::new_search(http, song.search()).into(),
+                (_, Some((_, video))) => YoutubeDl::new(http, video.clone()).into(),
                 (Source::File(path), _) => File::new(path.clone()).into(),
                 (Source::Link(url), _) => YoutubeDl::new(http, url.clone()).into(),
             };
             // For links this runs yt-dlp, which says what it is or why not.
             let info = match input.aux_metadata().await {
                 Ok(meta) => match &spotify {
-                    Some(song) => TrackInfo { duration: meta.duration, ..song.info.clone() },
+                    // Spotify's names, with the length of what really plays.
+                    Some((song, _)) => TrackInfo { duration: meta.duration.or(song.info.duration), ..song.info.clone() },
                     None => TrackInfo { title: meta.title.or(meta.track), artist: meta.artist.or(meta.channel), duration: meta.duration, thumbnail: meta.thumbnail },
                 },
                 Err(error) => {
