@@ -17,6 +17,7 @@ use botcord_core::{
     embeds, emoji, message_actions,
     messages::{self, Author, Body, ChatMessage, Forward, ReactionEmoji, ReplyPreview, Segment, Sticker, SystemPiece, ThreadLink, UsedCommand},
     session::{self, Cache, MAX_UPLOADS, ReplyTo},
+    suggest::{self, Suggestion},
 };
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{ActiveTheme as _, Icon};
@@ -225,7 +226,8 @@ pub struct ChatView {
     /// Set while a paste with no files is sent on to the message box.
     typing_paste: bool,
     emoji_picker: Entity<EmojiPicker>,
-    /// Emoji for the `:name` being typed, offered over the message box.
+    /// Emoji for the `:name`, people for the `@name` or channels for the
+    /// `#name` being typed, offered over the message box.
     suggesting: Option<Suggesting>,
     /// Who's typing in the open channel, as last drawn.
     typing_shown: Vec<String>,
@@ -256,12 +258,21 @@ pub struct ChatView {
 }
 
 struct Suggesting {
-    /// Where the colon is in the message box.
+    /// Where the `:`, `@` or `#` is in the message box.
     start: usize,
+    mark: char,
     query: SharedString,
-    items: Vec<emoji_picker::Item>,
+    items: Vec<SuggestionItem>,
     selected: usize,
 }
+
+enum SuggestionItem {
+    Emoji(emoji_picker::Item),
+    Mention(Suggestion),
+}
+
+/// The most people, roles and channels suggested for an `@` or `#`.
+const MENTION_SUGGESTIONS: usize = 10;
 
 impl ChatView {
     pub fn new(
@@ -940,36 +951,79 @@ impl ChatView {
         let composer = self.composer.read(cx);
         let text = composer.value();
         let before = &text[..composer.cursor().min(text.len())];
-        let Some((start, query)) = emoji::typed_name(before) else {
+        // Whichever was typed last.
+        let typed = match (emoji::typed_name(before), suggest::typed(before)) {
+            (Some((colon, name)), mention) if mention.is_none_or(|(at, _, _)| colon > at) => Some((colon, ':', name)),
+            (_, mention) => mention,
+        };
+        let Some((start, mark, query)) = typed else {
             self.suggesting = None;
             return;
         };
-        if self.suggesting.as_ref().is_some_and(|suggesting| suggesting.start == start && suggesting.query == query) {
+        if self.suggesting.as_ref().is_some_and(|suggesting| suggesting.start == start && suggesting.mark == mark && suggesting.query == query) {
             return;
         }
         let query: SharedString = query.to_owned().into();
         let model = self.session.read(cx);
-        let servers = match (model.cache(), &model.status) {
-            (Some(cache), Status::Ready(user)) => guilds::server_emojis(cache, self.channel, Id::new(user.id), &model.guild_order),
+        let items: Vec<SuggestionItem> = match (model.cache(), &model.status, self.channel) {
+            (Some(cache), Status::Ready(user), channel) if mark == ':' => {
+                let servers = guilds::server_emojis(cache, channel, Id::new(user.id), &model.guild_order);
+                emoji_picker::suggestions(&servers, &query, AppSettings::skin_tone(cx), SUGGESTIONS).into_iter().map(SuggestionItem::Emoji).collect()
+            }
+            (Some(cache), Status::Ready(user), Some(channel)) => {
+                let viewer = Id::new(user.id);
+                let guild = cache.channel(channel).and_then(|channel| channel.guild_id);
+                let found = match (mark, guild) {
+                    ('@', guild) => suggest::people(cache, guild, channel, viewer, &query, MENTION_SUGGESTIONS),
+                    (_, Some(guild)) => suggest::channels(cache, guild, viewer, &query, MENTION_SUGGESTIONS),
+                    _ => Vec::new(),
+                };
+                found.into_iter().map(SuggestionItem::Mention).collect()
+            }
             _ => Vec::new(),
         };
-        let items = emoji_picker::suggestions(&servers, &query, AppSettings::skin_tone(cx), SUGGESTIONS);
-        self.suggesting = (!items.is_empty()).then_some(Suggesting { start, query, items, selected: 0 });
+        self.suggesting = (!items.is_empty()).then_some(Suggesting { start, mark, query, items, selected: 0 });
     }
 
-    /// Puts the suggestion in place of the `:name` typed, with a space after.
+    /// Puts the suggestion in place of what was typed, with a space after:
+    /// an emoji, or a mention shown by name.
     fn accept_suggestion(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(suggesting) = self.suggesting.take() else { return };
-        let Some(item) = suggesting.items.get(ix) else { return };
-        AppSettings::used_emoji(&item.key, cx);
-        let inserted = format!("{} ", item.text);
-        self.composer.update(cx, |composer, cx| {
-            let cursor = composer.cursor().min(composer.value().len());
-            let start = suggesting.start.min(cursor);
-            composer.set_selections(vec![(start..cursor, false)], cx);
-            composer.replace(inserted, window, cx);
-            composer.focus(window, cx);
-        });
+        let Some(mut suggesting) = self.suggesting.take() else { return };
+        if ix >= suggesting.items.len() {
+            return;
+        }
+        let item = suggesting.items.swap_remove(ix);
+        let cursor = self.composer.read(cx).cursor().min(self.composer.read(cx).value().len());
+        let range = suggesting.start.min(cursor)..cursor;
+        let segment = match &item {
+            SuggestionItem::Mention(Suggestion::User { id, .. }) => Some((format!("<@{id}>"), Segment::User(*id))),
+            SuggestionItem::Mention(Suggestion::Role { id, .. }) => Some((format!("<@&{id}>"), Segment::Role(*id))),
+            SuggestionItem::Mention(Suggestion::Channel { id, .. }) => Some((format!("<#{id}>"), Segment::Channel(*id))),
+            _ => None,
+        };
+        if let Some((raw, segment)) = segment {
+            let model = self.session.read(cx);
+            let cache = model.cache().map(|cache| &**cache);
+            let guild = self.channel.zip(cache).and_then(|(channel, cache)| cache.channel(channel)?.guild_id);
+            let label = super::composer_format::label(&segment, cache, guild).unwrap_or_default();
+            let colors = cx.colors();
+            self.formatting.mention(&self.composer, range, (raw, label), &colors, window, cx);
+            self.composer.update(cx, |composer, cx| composer.focus(window, cx));
+        } else {
+            let inserted = match &item {
+                SuggestionItem::Emoji(emoji) => {
+                    AppSettings::used_emoji(&emoji.key, cx);
+                    format!("{} ", emoji.text)
+                }
+                SuggestionItem::Mention(Suggestion::Everyone { text, .. }) => format!("{text} "),
+                SuggestionItem::Mention(_) => return,
+            };
+            self.composer.update(cx, |composer, cx| {
+                composer.set_selections(vec![(range, false)], cx);
+                composer.replace(inserted, window, cx);
+                composer.focus(window, cx);
+            });
+        }
         self.suggesting = None;
         cx.notify();
     }
@@ -1012,10 +1066,35 @@ impl ChatView {
     fn render_suggestions(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
         let suggesting = self.suggesting.as_ref()?;
         let c = cx.colors();
-        let rows = suggesting.items.iter().enumerate().map(|(ix, item)| {
+        let heading = |text: String| div().px_2().pt_1().pb_2().text_size(px(12.)).font_weight(FontWeight::SEMIBOLD).text_color(c.text_muted).child(text);
+        let section = |item: &SuggestionItem| match item {
+            SuggestionItem::Emoji(_) => 0,
+            SuggestionItem::Mention(Suggestion::User { .. }) => 1,
+            SuggestionItem::Mention(Suggestion::Role { .. }) => 2,
+            SuggestionItem::Mention(Suggestion::Everyone { .. }) => 3,
+            SuggestionItem::Mention(Suggestion::Channel { .. }) => 4,
+        };
+        let query = &suggesting.query;
+        let mut children: Vec<AnyElement> = Vec::new();
+        for (ix, item) in suggesting.items.iter().enumerate() {
+            let first = ix == 0 || section(&suggesting.items[ix - 1]) != section(item);
+            if first {
+                let title = match section(item) {
+                    0 => Some(format!("EMOJI MATCHING :{query}")),
+                    1 => Some(if query.is_empty() { "MEMBERS".to_owned() } else { format!("MEMBERS MATCHING @{query}") }),
+                    2 => Some("ROLES".to_owned()),
+                    4 => Some(if query.is_empty() { "CHANNELS".to_owned() } else { format!("CHANNELS MATCHING #{query}") }),
+                    _ => None,
+                };
+                if let Some(title) = title {
+                    children.push(heading(title).when(ix > 0, |this| this.mt_2()).into_any_element());
+                }
+            }
             let selected = ix == suggesting.selected;
-            div()
-                .id(("emoji-suggestion", ix))
+            let main = if selected { c.text } else { c.text_muted };
+            let side = |text: SharedString| div().flex_none().max_w(px(260.)).truncate().text_size(px(12.)).text_color(c.text_muted).child(text);
+            let row = div()
+                .id(("suggestion", ix))
                 .h(px(36.))
                 .px_2()
                 .flex()
@@ -1030,16 +1109,31 @@ impl ChatView {
                         cx.notify();
                     }
                 }))
-                .on_click(cx.listener(move |this, _, window, cx| this.accept_suggestion(ix, window, cx)))
-                .child(emoji_picker::picture(item.picture.clone(), item.text.clone(), px(20.), false))
-                .child(div().flex_1().min_w_0().truncate().text_color(if selected { c.text } else { c.text_muted }).child(item.name.clone()))
-                .when_some(item.from.clone(), |this, from| {
-                    this.child(div().flex_none().max_w(px(200.)).truncate().text_size(px(12.)).text_color(c.text_muted).child(from))
-                })
-        });
+                .on_click(cx.listener(move |this, _, window, cx| this.accept_suggestion(ix, window, cx)));
+            let row = match item {
+                SuggestionItem::Emoji(item) => row
+                    .child(emoji_picker::picture(item.picture.clone(), item.text.clone(), px(20.), false))
+                    .child(div().flex_1().min_w_0().truncate().text_color(main).child(item.name.clone()))
+                    .when_some(item.from.clone(), |this, from| this.child(side(from))),
+                SuggestionItem::Mention(Suggestion::User { id, name, username, avatar_url, color }) => row
+                    .child(Avatar::new(avatar_url.clone(), name.clone(), id.get()).size(px(24.)))
+                    .child(div().flex_1().min_w_0().truncate().text_color(color.map_or(main, |color| rgb(color).into())).child(name.clone()))
+                    .child(side(username.clone().into())),
+                SuggestionItem::Mention(Suggestion::Role { name, color, .. }) => row
+                    .child(div().flex_1().min_w_0().truncate().text_color(if *color == 0 { main } else { rgb(*color).into() }).child(format!("@{name}"))),
+                SuggestionItem::Mention(Suggestion::Everyone { text, about }) => row
+                    .child(div().flex_none().text_color(main).child(*text))
+                    .child(div().flex_1().min_w_0().truncate().text_right().text_size(px(12.)).text_color(c.text_muted).child(*about)),
+                SuggestionItem::Mention(Suggestion::Channel { name, kind, category, .. }) => row
+                    .child(Icon::new(channel_icon(*kind)).size(px(18.)).text_color(c.text_muted))
+                    .child(div().flex_1().min_w_0().truncate().text_color(main).child(name.clone()))
+                    .when_some(category.clone(), |this, category| this.child(side(category.to_uppercase().into()))),
+            };
+            children.push(row.into_any_element());
+        }
         Some(
             div()
-                .id("emoji-suggestions")
+                .id("suggestions")
                 .absolute()
                 .left_0()
                 .right_0()
@@ -1052,16 +1146,7 @@ impl ChatView {
                 .border_1()
                 .border_color(c.border)
                 .shadow_lg()
-                .child(
-                    div()
-                        .px_2()
-                        .pb_2()
-                        .text_size(px(12.))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(c.text_muted)
-                        .child(format!("EMOJI MATCHING :{}", suggesting.query)),
-                )
-                .children(rows),
+                .children(children),
         )
     }
 
