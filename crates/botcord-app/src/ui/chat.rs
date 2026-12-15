@@ -14,8 +14,8 @@ use botcord_core::{
     threads,
     guilds::{self, SidebarChannel},
     members,
-    embeds, emoji,
-    messages::{self, Author, Body, ChatMessage, ReactionEmoji, ReplyPreview, Segment, Sticker, ThreadLink},
+    embeds, emoji, message_actions,
+    messages::{self, Author, Body, ChatMessage, Forward, ReactionEmoji, ReplyPreview, Segment, Sticker, SystemPiece, ThreadLink, UsedCommand},
     session::{self, Cache, MAX_UPLOADS, ReplyTo},
 };
 use gpui_kit::assets::IconName;
@@ -89,6 +89,8 @@ enum MessageAction {
     CreateThread(Rc<ChatMessage>),
     /// Show the channel's threads, from "started a thread".
     ShowThreads,
+    /// Show the channel's pins, from "pinned a message".
+    ShowPins,
     /// The list was scrolled away from the newest messages, or back.
     ScrolledUp(bool),
 }
@@ -324,6 +326,7 @@ impl ChatView {
                     this.session.update(cx, |session, cx| session.start_new_thread(message.channel_id, Some(message), String::new(), cx));
                 }
                 MessageAction::ShowThreads => this.toggle_thread_list(window, cx),
+                MessageAction::ShowPins => this.show_pins(cx),
                 MessageAction::ScrolledUp(up) => {
                     this.scrolled_up = *up;
                     cx.notify();
@@ -545,6 +548,13 @@ impl ChatView {
             self.post_tags.retain(|picked| *picked != tag);
         }
         cx.notify();
+    }
+
+    /// Opens the pins, leaving them open if they are.
+    fn show_pins(&mut self, cx: &mut Context<Self>) {
+        if !self.pins.read(cx).is_open() {
+            self.toggle_pins(cx);
+        }
     }
 
     fn toggle_pins(&mut self, cx: &mut Context<Self>) {
@@ -1258,10 +1268,16 @@ pub(super) struct MessagesView {
     scrolled_up: bool,
     /// Where unread messages started in the open channel, as the session says.
     new_since: Option<(Id<ChannelMarker>, u64)>,
-    _subscriptions: [Subscription; 2],
+    _subscriptions: [Subscription; 3],
 }
 
 impl EventEmitter<MessageAction> for MessagesView {}
+
+impl RowContext {
+    pub(super) fn session(&self) -> &Entity<SessionModel> {
+        &self.session
+    }
+}
 
 impl MessagesView {
     fn new(
@@ -1271,7 +1287,10 @@ impl MessagesView {
         viewer: Entity<ImageViewer>,
         cx: &mut Context<Self>,
     ) -> Self {
+        let invite_cards = super::invites::cards(cx);
         let subscriptions = [
+            // Invite cards fill in once Discord says where they lead.
+            cx.observe(&invite_cards, |_, _, cx| cx.notify()),
             cx.subscribe(&store, |this, _, HistoryChanged(channel), cx| {
                 this.sync(*channel, cx);
                 this.check_seek(*channel, cx);
@@ -1722,6 +1741,7 @@ impl MessagesView {
             menu: Rc::new(MenuContext {
                 view: cx.weak_entity(),
                 store: self.store.clone(),
+                session: self.session.clone(),
                 guild: self.guild,
                 bot,
                 can_send,
@@ -1756,6 +1776,7 @@ impl MessagesView {
                         Row::Message { message, group_start, state } => {
                             attachments::prepare(message, &context, cx);
                             stickers::prepare(message, &context, cx);
+                            super::invites::prepare(message, &context, cx);
                             message_row(message, *group_start, state, &context, cx).into_any_element()
                         }
                     }
@@ -2359,6 +2380,7 @@ pub(super) struct RowContext {
 struct MenuContext {
     view: WeakEntity<MessagesView>,
     store: Entity<MessageStore>,
+    session: Entity<SessionModel>,
     guild: Option<Id<GuildMarker>>,
     bot: Option<Id<UserMarker>>,
     can_send: bool,
@@ -2404,7 +2426,8 @@ fn message_row(
         .when(*state == SendState::Sent, |this| {
             let (menu, message) = (context.menu.clone(), message.clone());
             this.on_mouse_down(MouseButton::Right, move |event, window, cx| {
-                context_menu::open(message_menu(&message, &menu, event.position), event.position, window, cx);
+                let items = message_menu(&message, &menu, event.position, cx);
+                context_menu::open(items, event.position, window, cx);
             })
         });
     // Added last so it's drawn over the message.
@@ -2414,30 +2437,16 @@ fn message_row(
         let icon = div().absolute().left_0().top(px(4.)).w(px(GUTTER)).flex().justify_center().child(Icon::new(IconName::MessageSquareText).size(px(16.)).text_color(c.text_muted));
         return div().pt_2().child(row.child(icon).child(thread_started(message, link, context, cx)).children(tools));
     }
-    if let Body::System(text) = &message.body {
+    if let Body::System(_) = &message.body {
+        let pin = message.system.iter().any(|piece| matches!(piece, SystemPiece::AllPins));
+        let (icon, color) = if pin { (IconName::Pin, c.text_muted) } else { (IconName::ArrowRight, c.success) };
         return div().pt_2().child(
             row.flex()
                 .items_center()
-                .gap_1()
-                .child(
-                    div()
-                        .absolute()
-                        .left_0()
-                        .w(px(GUTTER))
-                        .flex()
-                        .justify_center()
-                        .child(Icon::new(IconName::ArrowRight).size(px(16.)).text_color(c.success)),
-                )
-                .child({
-                    let look = look(&message.author, context.guild, &context.session, cx);
-                    profile_link(div().id(("system-author", id)), message.author.id, context)
-                        .font_weight(FontWeight::MEDIUM)
-                        .hover(|this| this.underline())
-                        .when_some(look.color, |this, color| this.text_color(color))
-                        .child(look.name)
-                })
-                .child(div().text_color(c.text_muted).child(text.clone()))
-                .child(timestamp(messages::format_timestamp(message.timestamp, now, tz), cx))
+                .gap_2()
+                .child(div().absolute().left_0().w(px(GUTTER)).flex().justify_center().child(Icon::new(icon).size(px(16.)).text_color(color)))
+                .child(div().min_w_0().text_color(c.text_muted).child(system_line(message, context, cx)))
+                .child(div().flex_none().child(timestamp(messages::format_timestamp(message.timestamp, now, tz), cx)))
                 .children(tools),
         );
     }
@@ -2447,7 +2456,8 @@ fn message_row(
         && message.embeds.is_empty()
         && message.stickers.is_empty()
         && message.components.is_empty()
-        && message.poll.is_none();
+        && message.poll.is_none()
+        && message.forward.is_none();
     let content = div()
         .flex()
         .flex_col()
@@ -2469,6 +2479,8 @@ fn message_row(
         .children(attachments::attachments(message, context, cx))
         .children(message.embeds.iter().enumerate().map(|(ix, embed)| attachments::embed(message, ix, embed, context, cx)))
         .children(super::components::components(message, context, cx))
+    .children(message.forward.as_deref().map(|forward| forwarded(forward, context, cx)))
+    .children(super::invites::invite_cards(message, context, cx))
     .children(stickers::stickers(message, context, cx))
     .children(message.poll.as_deref().map(|poll| {
         let end = (context.bot == Some(message.author.id) && *state == SendState::Sent).then(|| store.clone());
@@ -2510,7 +2522,11 @@ fn message_row(
     let author = &message.author;
     let author_look = look(author, context.guild, &context.session, cx);
     let open_profile = |element: Stateful<Div>| profile_link(element, author.id, context);
-    let reply = message.reply.as_deref().map(|reply| reply_line(reply, message, context, cx));
+    let reply = match (message.reply.as_deref(), message.command.as_deref()) {
+        (Some(reply), _) => Some(reply_line(reply, message, context, cx).into_any_element()),
+        (None, Some(command)) => Some(command_line(command, message, context, cx).into_any_element()),
+        (None, None) => None,
+    };
     let avatar_top = if reply.is_some() { px(4.) + px(REPLY_HEIGHT) } else { px(4.) };
     div().pt_4().child(
         row.child(open_profile(div().id(("author-avatar", id)).absolute().left_4().top(avatar_top)).child(
@@ -2553,6 +2569,7 @@ pub(super) fn preview_row(
     let menu = Rc::new(MenuContext {
         view: WeakEntity::new_invalid(),
         store: store.clone(),
+        session: session.clone(),
         guild,
         bot,
         can_send: false,
@@ -2585,6 +2602,48 @@ pub(super) fn preview_row(
         menu,
     };
     message_row(message, true, &SendState::Preview, &context, cx).into_any_element()
+}
+
+/// How Discord words its own message, with the author's name opening their
+/// profile and "a message" jumping to what was pinned.
+fn system_line(message: &ChatMessage, context: &RowContext, cx: &App) -> RichText {
+    let c = cx.colors();
+    let look = look(&message.author, context.guild, &context.session, cx);
+    let name_style = HighlightStyle { color: Some(look.color.unwrap_or(c.text)), font_weight: Some(FontWeight::MEDIUM), ..Default::default() };
+    let name_hover = HighlightStyle { underline: Some(UnderlineStyle { thickness: px(1.), ..Default::default() }), ..name_style };
+    let link = HighlightStyle { color: Some(c.text), font_weight: Some(FontWeight::MEDIUM), ..Default::default() };
+    let link_hover = HighlightStyle { underline: Some(UnderlineStyle { thickness: px(1.), ..Default::default() }), ..link };
+    let bold = HighlightStyle { color: Some(c.text), font_weight: Some(FontWeight::SEMIBOLD), ..Default::default() };
+    let mut rich = RichText::new(("system", message.id.get()));
+    for piece in &message.system {
+        rich = match piece {
+            SystemPiece::Text(text) => rich.text(text),
+            SystemPiece::Bold(text) => rich.span(text, bold),
+            SystemPiece::Author => match context.profile.clone() {
+                Some((popout, guild)) => {
+                    let user = message.author.id;
+                    rich.action(&look.name, name_style, name_hover, Rc::new(move |event, window, cx| {
+                        let at = point(event.position().x + px(16.), event.position().y - px(20.));
+                        popout.update(cx, |popout, cx| popout.open(guild, user, at, Side::Right, window, cx));
+                    }))
+                }
+                None => rich.span(&look.name, name_style),
+            },
+            SystemPiece::Pinned(id) => {
+                let (view, channel, id) = (context.view.clone(), message.channel_id, *id);
+                rich.action("a message", link, link_hover, Rc::new(move |_, _, cx| {
+                    view.update(cx, |view, cx| view.seek(channel, id, cx)).ok();
+                }))
+            }
+            SystemPiece::AllPins => {
+                let view = context.view.clone();
+                rich.action("pinned messages", link, link_hover, Rc::new(move |_, _, cx| {
+                    view.update(cx, |_, cx| cx.emit(MessageAction::ShowPins)).ok();
+                }))
+            }
+        };
+    }
+    rich
 }
 
 /// Makes a name or picture open that person's profile beside it when
@@ -3006,7 +3065,8 @@ fn toolbar(message: &Rc<ChatMessage>, context: &RowContext, cx: &App) -> Option<
     let can_delete = own || context.can_manage;
     let can_react = context.can_react;
     let can_thread = context.can_thread && is_text && message.thread.is_none();
-    if !(can_reply || can_edit || can_delete || can_react || can_thread) {
+    let can_forward = is_text;
+    if !(can_reply || can_edit || can_delete || can_react || can_thread || can_forward) {
         return None;
     }
     let id = message.id.get();
@@ -3041,6 +3101,10 @@ fn toolbar(message: &Rc<ChatMessage>, context: &RowContext, cx: &App) -> Option<
             let message = message.clone();
             view.update(cx, |_, cx| cx.emit(MessageAction::Reply(message))).ok();
         }))
+    });
+    let forward = can_forward.then(|| {
+        let (message, guild) = (message.clone(), context.guild);
+        button("forward", IconName::Forward, "Forward", false, Box::new(move |_, window, cx| super::forward::open(message.clone(), guild, window, cx)))
     });
     let thread = can_thread.then(|| {
         let (view, message) = (view.clone(), message.clone());
@@ -3087,6 +3151,7 @@ fn toolbar(message: &Rc<ChatMessage>, context: &RowContext, cx: &App) -> Option<
             })
             .children(react)
             .children(reply)
+            .children(forward)
             .children(thread)
             .children(edit)
             .children(delete),
@@ -3094,8 +3159,16 @@ fn toolbar(message: &Rc<ChatMessage>, context: &RowContext, cx: &App) -> Option<
 }
 
 /// What right-clicking a message offers, much as in Discord.
-fn message_menu(message: &Rc<ChatMessage>, context: &MenuContext, at: Point<Pixels>) -> Vec<MenuItem> {
+fn message_menu(message: &Rc<ChatMessage>, context: &MenuContext, at: Point<Pixels>, cx: &App) -> Vec<MenuItem> {
     let own = context.bot == Some(message.author.id);
+    let model = context.session.read(cx);
+    let (can_publish, can_hide_embeds) = match (model.cache(), context.bot) {
+        (Some(cache), Some(bot)) => (
+            message_actions::can_publish(cache, message.channel_id, bot, message.author.id, message.flags),
+            context.guild.is_none() && own || message_actions::can_hide_embeds(cache, message.channel_id, bot, message.author.id),
+        ),
+        _ => (false, false),
+    };
     let text = match &message.body {
         Body::Text(text) => Some(text.clone()),
         Body::System(_) => None,
@@ -3139,6 +3212,10 @@ fn message_menu(message: &Rc<ChatMessage>, context: &MenuContext, at: Point<Pixe
             view.update(cx, |_, cx| cx.emit(MessageAction::Reply(message))).ok();
         }).icon(IconName::Reply));
     }
+    if is_text {
+        let (message, guild) = (message.clone(), context.guild);
+        items.push(MenuItem::action("Forward", move |window, cx| super::forward::open(message.clone(), guild, window, cx)).icon(IconName::Forward));
+    }
     if context.can_thread && is_text && message.thread.is_none() {
         let (view, message) = (view.clone(), message.clone());
         items.push(MenuItem::action("Create Thread", move |_, cx| {
@@ -3158,6 +3235,39 @@ fn message_menu(message: &Rc<ChatMessage>, context: &MenuContext, at: Point<Pixe
         items.push(MenuItem::action("End Poll", move |_, cx| {
             store.update(cx, |store, cx| store.end_poll(message.channel_id, message.id, cx));
         }).icon(IconName::Vote));
+    }
+    if can_publish {
+        let (session, message) = (context.session.clone(), message.clone());
+        items.push(MenuItem::action("Publish", move |_, cx| {
+            let Some(api) = session.read(cx).api() else { return };
+            let request = session::runtime().spawn(message_actions::publish(&api, message.channel_id, message.id));
+            cx.background_spawn(async move {
+                if let Ok(Err(error)) = request.await {
+                    tracing::warn!(%error, "couldn't publish the message");
+                }
+            })
+            .detach();
+        }).icon(IconName::Megaphone));
+    }
+    let hidden = message.flags & message_actions::SUPPRESS_EMBEDS != 0;
+    if can_hide_embeds && is_text && (hidden || !message.embeds.is_empty()) {
+        let (session, message) = (context.session.clone(), message.clone());
+        items.push(MenuItem::action(if hidden { "Show Embeds" } else { "Remove Embeds" }, move |_, cx| {
+            let Some(api) = session.read(cx).api() else { return };
+            let request = session::runtime().spawn(message_actions::set_embeds_hidden(&api, message.channel_id, message.id, message.flags, !hidden));
+            cx.background_spawn(async move {
+                if let Ok(Err(error)) = request.await {
+                    tracing::warn!(%error, "couldn't change the message's embeds");
+                }
+            })
+            .detach();
+        }).icon(IconName::EyeOff));
+    }
+    {
+        let (session, message) = (context.session.clone(), message.clone());
+        items.push(MenuItem::action("Mark Unread", move |_, cx| {
+            session.update(cx, |session, cx| session.mark_unread(message.channel_id, message.id, cx));
+        }).icon(IconName::BellDot));
     }
     items.push(MenuItem::Separator);
     if let Some(text) = text.filter(|text| !text.is_empty()) {
@@ -3300,6 +3410,108 @@ fn reply_line(reply: &ReplyPreview, message: &ChatMessage, context: &RowContext,
     }
 }
 
+/// "user used /ping" above a bot's answer to a command, drawn like a reply.
+fn command_line(command: &UsedCommand, message: &ChatMessage, context: &RowContext, cx: &App) -> impl IntoElement + use<> {
+    let c = cx.colors();
+    let spine = div()
+        .absolute()
+        .left(px(AVATAR_CENTER) - px(GUTTER))
+        .top(px(11.))
+        .w(px(GUTTER) - px(AVATAR_CENTER) - px(4.))
+        .h(px(9.))
+        .border_l_2()
+        .border_t_2()
+        .rounded_tl(px(6.))
+        .border_color(c.text_muted.opacity(0.4));
+    let author = Author { id: command.user, name: command.user_name.clone(), avatar_url: command.avatar_url.clone(), bot: false, verified: false };
+    let user_look = look(&author, context.guild, &context.session, cx);
+    let name = if command.slash { format!("/{}", command.name) } else { command.name.clone() };
+    div()
+        .id(("command-line", message.id.get()))
+        .relative()
+        .h(px(REPLY_HEIGHT))
+        .flex()
+        .items_center()
+        .gap_1()
+        .text_size(px(13.))
+        .text_color(c.text_muted)
+        .child(spine)
+        .child(Avatar::new(user_look.avatar_url.clone(), user_look.name.clone(), command.user.get()).size(px(16.)))
+        .child(
+            profile_link(div().id(("command-user", message.id.get())), command.user, context)
+                .flex_none()
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(user_look.color.unwrap_or(c.text))
+                .opacity(0.85)
+                .hover(|this| this.opacity(1.).underline())
+                .child(user_look.name),
+        )
+        .child("used")
+        .child(div().flex_none().text_color(c.link).child(name))
+}
+
+/// A forwarded message inside the one that passed it on: a bar down its
+/// left, "Forwarded", what it said, and where it came from.
+fn forwarded(forward: &Forward, context: &RowContext, cx: &App) -> AnyElement {
+    let c = cx.colors();
+    let inner = &forward.message;
+    let id = inner.id.get();
+    let model = context.session.read(cx);
+    let cache = model.cache();
+    let channel = forward.channel.and_then(|channel| cache.and_then(|cache| cache.channel(channel)).map(|found| (channel, found.name.clone().unwrap_or_default(), found.guild_id)));
+    let elsewhere = forward.guild.filter(|guild| Some(*guild) != context.guild);
+    let place = match (&channel, elsewhere) {
+        (Some((_, name, _)), None) => Some(format!("#{name}")),
+        (_, Some(guild)) => Some(cache.and_then(|cache| cache.guild(guild).map(|guild| guild.name().to_owned())).unwrap_or_else(|| "Another server".into())),
+        (None, None) if forward.guild.is_none() && forward.channel.is_some() => Some("Direct message".into()),
+        _ => None,
+    };
+    let reachable = forward.channel.is_some_and(|channel| model.is_dm(channel)) || channel.is_some();
+    let when = messages::format_timestamp(inner.timestamp, context.now, &context.tz);
+    let nothing = matches!(&inner.body, Body::Text(text) if text.is_empty()) && inner.attachments.is_empty() && inner.embeds.is_empty() && inner.stickers.is_empty() && inner.components.is_empty();
+    let source = forward.channel.zip(Some((forward.guild, forward.source)));
+    let footer = div()
+        .id(("forward-source", id))
+        .flex()
+        .items_center()
+        .gap_1()
+        .text_size(px(12.))
+        .text_color(c.text_muted)
+        .children(place.map(|place| div().when(reachable, |this| this.text_color(c.text_muted).font_weight(FontWeight::MEDIUM)).child(place)))
+        .child(div().child("•"))
+        .child(when)
+        .when(reachable, |this| {
+            this.cursor_pointer().hover(|this| this.text_color(c.text)).child(Icon::new(IconName::ChevronRight).size(px(12.))).on_click(move |_, _, cx| {
+                let Some((channel, (guild, message))) = source else { return };
+                if let Some(session) = cx.try_global::<crate::session::AppSession>().map(|session| session.0.clone()) {
+                    session.update(cx, |session, cx| session.go_to(guild, channel, message, cx));
+                }
+            })
+        });
+    div()
+        .flex()
+        .gap_3()
+        .max_w(px(560.))
+        .child(div().flex_none().w(px(4.)).rounded(px(2.)).bg(c.text_muted.opacity(0.35)))
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .min_w_0()
+                .py(px(2.))
+                .child(div().flex().items_center().gap_1().text_size(px(13.)).italic().text_color(c.text_muted).child(Icon::new(IconName::Forward).size(px(14.))).child("Forwarded"))
+                .children(message_text(inner, context, cx))
+                .when(nothing, |this| this.child(placeholder("No text to show".into(), cx)))
+                .children(attachments::attachments(inner, context, cx))
+                .children(inner.embeds.iter().enumerate().map(|(ix, embed)| attachments::embed(inner, ix, embed, context, cx)))
+                .children(super::components::components(inner, context, cx))
+                .children(stickers::stickers(inner, context, cx))
+                .child(footer),
+        )
+        .into_any_element()
+}
+
 /// Message text with mentions written out as names, for one-line previews.
 fn plain_text(text: &str, mentions: &[(Id<UserMarker>, String)], context: &RowContext, cx: &App) -> String {
     written_out(text, mentions, context.guild, &context.session, context.now, &context.tz, cx)
@@ -3393,7 +3605,13 @@ pub(super) fn inline_text(
     for segment in messages::segments(text) {
         rich = match segment {
             Segment::Text(text) => with_emoji(rich, text),
-            Segment::Link(url) => rich.link(url, url.to_owned()),
+            Segment::Link(url) => match link_chip(url, cache) {
+                Some((label, guild, channel, message)) => {
+                    let session = context.session.clone();
+                    rich.action(&label, pill, pill_hover, Rc::new(move |_, _, cx| session.update(cx, |session, cx| session.go_to(guild, channel, message, cx))))
+                }
+                None => rich.link(url, url.to_owned()),
+            },
             Segment::MaskedLink { label, url } => rich.link(label, url.to_owned()),
             Segment::User(user) => {
                 let name = format!("@{}", user_name(user, mentions, context.guild, cache));
@@ -3451,6 +3669,21 @@ pub(super) fn inline_text(
         };
     }
     rich
+}
+
+/// A link to a channel or message the bot can see, shown as Discord does:
+/// "#general", or "#general › Message" for a message, with where it goes.
+#[allow(clippy::type_complexity)]
+fn link_chip(url: &str, cache: Option<&Cache>) -> Option<(String, Option<Id<GuildMarker>>, Id<ChannelMarker>, Option<Id<MessageMarker>>)> {
+    let (guild, channel, message) = guilds::parse_link(url)?;
+    let channel = Id::<ChannelMarker>::new_checked(channel)?;
+    let found = cache?.channel(channel)?;
+    if found.guild_id.map(|id| id.get()) != guild {
+        return None;
+    }
+    let name = found.name.clone().unwrap_or_default();
+    let label = if message.is_some() { format!("#{name} › Message") } else { format!("#{name}") };
+    Some((label, found.guild_id, channel, message.and_then(Id::new_checked)))
 }
 
 /// What a mentioned user is called where the message is: their nickname,

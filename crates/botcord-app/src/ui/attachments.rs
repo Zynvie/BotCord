@@ -107,6 +107,7 @@ fn media_items(message: &ChatMessage) -> Vec<(String, video_player::Media, Size<
             needs_ytdl: false,
             name: attachment.name.clone(),
             size: Some(attachment.size),
+            voice: attachment.voice.clone(),
         };
         items.push((attachment_key(message, ix), media, video_size(attachment.width, attachment.height)));
     }
@@ -137,6 +138,7 @@ fn media_items(message: &ChatMessage) -> Vec<(String, video_player::Media, Size<
             needs_ytdl,
             name: embed.title.clone().unwrap_or_default(),
             size: None,
+            voice: None,
         };
         items.push((embed_key(message, ix), media, drawn));
     }

@@ -42,6 +42,8 @@ pub struct Media {
     /// For sounds, shown on their card.
     pub name: String,
     pub size: Option<u64>,
+    /// A voice message's length and waveform, drawn instead of a card.
+    pub voice: Option<botcord_core::embeds::Voice>,
 }
 
 impl Media {
@@ -298,6 +300,7 @@ impl VideoPlayer {
             player.set_max_size((f32::from(size.width) * scale) as u32, (f32::from(size.height) * scale) as u32);
         }
         match self.media.kind {
+            MediaKind::Audio if self.media.voice.is_some() => self.voice_view(this, window, cx),
             MediaKind::Audio => self.audio_view(this, window, cx),
             MediaKind::Gif => self.gif_view(size, cx),
             MediaKind::Video => self.video_view(this, size, corner, window, cx),
@@ -575,6 +578,95 @@ impl VideoPlayer {
     }
 
     /// A sound: its file card with a player bar under it, like Discord's.
+    /// A voice message, as Discord draws one: a round play button, the
+    /// waveform filling in as it plays, and the time left.
+    fn voice_view(&self, this: Entity<Self>, window: &mut Window, cx: &App) -> AnyElement {
+        const BARS: usize = 40;
+        let c = cx.colors();
+        let id = this.entity_id().as_u64();
+        let Some(voice) = &self.media.voice else { return div().into_any_element() };
+        let length = self.duration.unwrap_or(voice.seconds).max(0.1);
+        let played = if self.player.is_some() { (self.time / length).clamp(0., 1.) as f32 } else { 0. };
+        let playing = self.player.is_some() && !self.paused && !self.ended;
+        // The samples, squeezed or stretched to the bars drawn.
+        let samples = &voice.waveform;
+        let heights: Vec<f32> = (0..BARS)
+            .map(|bar| {
+                if samples.is_empty() {
+                    return 0.2;
+                }
+                let from = bar * samples.len() / BARS;
+                let to = ((bar + 1) * samples.len() / BARS).max(from + 1).min(samples.len());
+                let peak = samples[from..to].iter().copied().max().unwrap_or(0);
+                (f32::from(peak) / 255.).clamp(0.12, 1.)
+            })
+            .collect();
+        let left = if self.player.is_some() { (length - self.time).max(0.) } else { voice.seconds };
+        let toggle = this.clone();
+        let seek = this.clone();
+        let recorded = self.seek_bar.clone();
+        div()
+            .w(px(320.))
+            .max_w_full()
+            .h(px(56.))
+            .px_3()
+            .flex()
+            .items_center()
+            .gap_3()
+            .rounded(px(28.))
+            .bg(c.sidebar)
+            .border_1()
+            .border_color(c.border)
+            .child(
+                div()
+                    .id(("voice-play", id))
+                    .flex_none()
+                    .size(px(36.))
+                    .rounded_full()
+                    .bg(c.accent)
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
+                    .hover(|style| style.opacity(0.85))
+                    .on_click(move |_, window, cx| {
+                        cx.stop_propagation();
+                        toggle.update(cx, |this, cx| this.toggle(window, cx));
+                    })
+                    .child(Icon::new(if playing { IconName::Pause } else { IconName::Play }).size(px(16.)).text_color(white())),
+            )
+            .child(
+                div()
+                    .id(("voice-wave", id))
+                    .relative()
+                    .flex_1()
+                    .h(px(28.))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .cursor_pointer()
+                    .on_mouse_down(MouseButton::Left, move |event, _, cx| {
+                        cx.stop_propagation();
+                        seek.update(cx, |this, cx| {
+                            if this.player.is_none() {
+                                return;
+                            }
+                            this.dragging = Some(Drag::Seek);
+                            this.drag_to(event.position, cx);
+                        });
+                    })
+                    .children(heights.iter().enumerate().map(|(bar, height)| {
+                        let lit = (bar as f32 + 0.5) / BARS as f32 <= played;
+                        div().w(px(3.)).h(relative(*height)).rounded_full().bg(if lit { c.text } else { c.text_muted.opacity(0.45) })
+                    }))
+                    .child(canvas(move |bounds, _, _| recorded.set(Some(bounds)), |_, _, _, _| {}).absolute().inset_0()),
+            )
+            .child(div().flex_none().w(px(36.)).text_size(px(12.)).text_color(c.text_muted).child(clock(left)))
+            .when_some(self.error.clone(), |this, _| this.border_color(c.danger))
+            .children(self.drag_listener(this, window))
+            .into_any_element()
+    }
+
     fn audio_view(&self, this: Entity<Self>, window: &mut Window, cx: &App) -> AnyElement {
         let c = cx.colors();
         let id = this.entity_id().as_u64();

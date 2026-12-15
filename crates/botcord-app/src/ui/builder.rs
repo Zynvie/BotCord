@@ -675,6 +675,10 @@ impl MessageBuilder {
             poll: None,
             components,
             webhook: self.hooks.chosen.is_some(),
+            system: Vec::new(),
+            forward: None,
+            command: None,
+            flags: 0,
         }))
     }
 

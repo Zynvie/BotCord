@@ -94,6 +94,14 @@ impl Unreads {
         Some(before)
     }
 
+    /// Makes `message` and everything after it in a channel unread again.
+    pub fn mark_unread(&mut self, channel: u64, message: u64) {
+        let newest = self.latest.entry(channel).or_default();
+        *newest = (*newest).max(message);
+        let state = self.states.entry(channel).or_default();
+        *state = ReadState { read: message.saturating_sub(1), mentions: 0 };
+    }
+
     pub fn is_unread(&self, channel: u64) -> bool {
         let latest = self.latest.get(&channel).copied().unwrap_or_default();
         latest > self.states.get(&channel).map_or(0, |state| state.read)
@@ -126,6 +134,16 @@ pub fn save((bot, states): (u64, HashMap<u64, ReadState>)) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn marks_unread_from_a_message() {
+        let mut unreads = Unreads { bot: 1, ..Default::default() };
+        unreads.connected(10, 100);
+        unreads.mark_unread(10, 90);
+        assert!(unreads.is_unread(10));
+        assert_eq!(unreads.mark_read(10), Some(89));
+        assert!(!unreads.is_unread(10));
+    }
 
     #[test]
     fn counts_what_is_new() {

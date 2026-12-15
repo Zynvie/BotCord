@@ -29,6 +29,8 @@ mod dm_profile;
 mod forum;
 mod thread_list;
 mod pins;
+mod forward;
+mod invites;
 mod new_dm;
 pub mod profile;
 pub mod rich_text;
@@ -93,6 +95,7 @@ pub struct AppShell {
     viewer: Entity<image_viewer::ImageViewer>,
     links: Entity<link_modal::LinkModal>,
     new_dm: Entity<new_dm::NewDmModal>,
+    forward: Entity<forward::ForwardModal>,
     add_account: Entity<add_account::AddAccountModal>,
     manage_accounts: Entity<manage_accounts::ManageAccountsModal>,
     /// A column edge being dragged.
@@ -140,6 +143,7 @@ impl AppShell {
         let viewer = cx.new(image_viewer::ImageViewer::new);
         let links = cx.new(link_modal::LinkModal::new);
         let new_dm = cx.new(|cx| new_dm::NewDmModal::new(session.clone(), window, cx));
+        let forward = cx.new(|cx| forward::ForwardModal::new(session.clone(), window, cx));
         let add_account = cx.new(|cx| add_account::AddAccountModal::new(session.clone(), window, cx));
         let manage_accounts = cx.new(|cx| manage_accounts::ManageAccountsModal::new(session.clone(), cx));
         let moderation = cx.new(|cx| moderation_modal::ModerationModal::new(session.clone(), window, cx));
@@ -170,7 +174,7 @@ impl AppShell {
             this.chat.update(cx, |chat, cx| chat.insert_mention(*user, window, cx));
         })
         .detach();
-        Self { session, login, chat, thread, members, dm_profile, profile, bot_profile, menu, settings, server_settings, delete, moderation, events, stage, polls, builder, voice_player, soundboard, reactions, viewer, links, new_dm, add_account, manage_accounts, resize: None, last_press: None, title_mentions: 0, focus: cx.focus_handle() }
+        Self { session, login, chat, thread, members, dm_profile, profile, bot_profile, menu, settings, server_settings, delete, moderation, events, stage, polls, builder, voice_player, soundboard, reactions, viewer, links, new_dm, forward, add_account, manage_accounts, resize: None, last_press: None, title_mentions: 0, focus: cx.focus_handle() }
     }
 }
 
@@ -257,6 +261,7 @@ impl Render for AppShell {
                         .child(self.viewer.clone())
                         .child(self.links.clone())
                         .child(self.new_dm.clone())
+                        .child(self.forward.clone())
                         .child(self.moderation.clone())
                         .child(self.events.clone())
                         .child(self.polls.clone())

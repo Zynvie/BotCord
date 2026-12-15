@@ -32,7 +32,19 @@ pub struct Attachment {
     pub spoiler: bool,
     /// The alt text.
     pub description: Option<String>,
+    /// Set for voice messages, shown with a play button and waveform.
+    pub voice: Option<Voice>,
 }
+
+/// A voice message's length and loudness over time.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Voice {
+    pub seconds: f64,
+    /// Up to 256 samples, 0 to 255.
+    pub waveform: Vec<u8>,
+}
+
+impl Eq for Voice {}
 
 impl Attachment {
     pub fn from_discord(attachment: &DiscordAttachment) -> Self {
@@ -47,6 +59,7 @@ impl Attachment {
             height: attachment.height.map(clamp_u32),
             spoiler: attachment.filename.starts_with("SPOILER_"),
             description: attachment.description.clone().filter(|text| !text.trim().is_empty()),
+            voice: attachment.duration_secs.zip(attachment.waveform.as_deref()).map(|(seconds, waveform)| Voice { seconds, waveform: decode_base64(waveform) }),
         }
     }
 
@@ -55,6 +68,30 @@ impl Attachment {
     pub fn is_picture(&self) -> bool {
         self.kind == FileKind::Image && self.width.is_some() && self.height.is_some()
     }
+}
+
+/// Standard base64, as Discord sends waveforms. Anything that isn't base64
+/// is skipped.
+pub fn decode_base64(text: &str) -> Vec<u8> {
+    let value = |c: u8| match c {
+        b'A'..=b'Z' => Some(c - b'A'),
+        b'a'..=b'z' => Some(c - b'a' + 26),
+        b'0'..=b'9' => Some(c - b'0' + 52),
+        b'+' | b'-' => Some(62),
+        b'/' | b'_' => Some(63),
+        _ => None,
+    };
+    let mut out = Vec::with_capacity(text.len() * 3 / 4);
+    let (mut bits, mut held) = (0u32, 0);
+    for c in text.bytes().filter_map(value) {
+        bits = (bits << 6) | u32::from(c);
+        held += 6;
+        if held >= 8 {
+            held -= 8;
+            out.push((bits >> held) as u8);
+        }
+    }
+    out
 }
 
 fn clamp_u32(value: u64) -> u32 {

@@ -110,6 +110,9 @@ pub struct SessionModel {
     /// The open channel and the last message read in it before it opened,
     /// for the "NEW" line in the chat.
     pub new_since: Option<(Id<ChannelMarker>, u64)>,
+    /// A channel marked unread while open: it stays unread until another
+    /// opens.
+    kept_unread: Option<Id<ChannelMarker>>,
     /// Writes `unread` and `dms` to disk a moment after they last changed.
     save_unread: Option<Task<()>>,
     /// Who's typing in each channel, in the order they started.
@@ -200,6 +203,7 @@ impl SessionModel {
             mutes: Mutes::default(),
             jump_to: None,
             new_since: None,
+            kept_unread: None,
             save_unread: None,
             typing: HashMap::new(),
             expire_typing: None,
@@ -873,6 +877,10 @@ impl SessionModel {
     /// until another channel opens.
     fn read_open(&mut self, cx: &mut Context<Self>) {
         let Some(channel) = self.selected_channel() else { return };
+        if self.kept_unread == Some(channel) {
+            return;
+        }
+        self.kept_unread = None;
         if self.new_since.is_some_and(|(open, _)| open != channel) {
             self.new_since = None;
         }
@@ -969,6 +977,18 @@ impl SessionModel {
             self.save_later(cx);
             cx.notify();
         }
+    }
+
+    /// Makes `message` and everything after it unread, with the "NEW" line
+    /// above it, as Discord's Mark Unread does.
+    pub fn mark_unread(&mut self, channel: Id<ChannelMarker>, message: Id<MessageMarker>, cx: &mut Context<Self>) {
+        self.unread.mark_unread(channel.get(), message.get());
+        if self.selected_channel() == Some(channel) {
+            self.kept_unread = Some(channel);
+            self.new_since = Some((channel, message.get().saturating_sub(1)));
+        }
+        self.save_later(cx);
+        cx.notify();
     }
 
     /// Marks every channel and thread in a server read.
@@ -1232,7 +1252,7 @@ impl SessionModel {
                     typists.retain(|typist| typist.user != message.author.id);
                     stopped = typists.len() != before;
                 }
-                let open = self.selected_channel() == Some(message.channel_id) || self.open_thread == Some(message.channel_id);
+                let open = (self.selected_channel() == Some(message.channel_id) && self.kept_unread != Some(message.channel_id)) || self.open_thread == Some(message.channel_id);
                 let mut listed = false;
                 let dm = message.guild_id.is_none();
                 if dm {

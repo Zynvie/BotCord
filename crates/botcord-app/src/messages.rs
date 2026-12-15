@@ -354,6 +354,7 @@ impl MessageStore {
                         height: None,
                         spoiler: upload.spoiler,
                         description: None,
+                        voice: None,
                     }
                 })
                 .collect(),
@@ -367,6 +368,10 @@ impl MessageStore {
             pinned: false,
             components: Vec::new(),
             webhook: false,
+            system: Vec::new(),
+            forward: None,
+            command: None,
+            flags: 0,
             poll: None,
         };
         let reply = reply.map(|(reply, _)| reply);
@@ -944,6 +949,10 @@ mod tests {
             pinned: false,
             components: Vec::new(),
             webhook: false,
+            system: Vec::new(),
+            forward: None,
+            command: None,
+            flags: 0,
             poll: None,
         }
     }

@@ -163,6 +163,7 @@ fn block(component: &Component) -> Option<Block> {
                 width: None,
                 height: None,
                 description: None,
+                voice: None,
             })
         }
         Component::Container(container) => Block::Container {

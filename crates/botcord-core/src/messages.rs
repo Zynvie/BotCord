@@ -73,6 +73,52 @@ pub struct ChatMessage {
     pub components: Vec<crate::components::Block>,
     /// Sent by a webhook, whose ID is the author's.
     pub webhook: bool,
+    /// How Discord words its own messages, with the author's name, bold
+    /// parts and links in place; empty for messages people write.
+    pub system: Vec<SystemPiece>,
+    /// A message passed on from somewhere else, shown inside this one.
+    pub forward: Option<Box<Forward>>,
+    /// The command a bot's message answers, for "used /ping" above it.
+    pub command: Option<Box<UsedCommand>>,
+    /// Discord's flags for it, such as embeds taken away or published.
+    pub flags: u64,
+}
+
+/// One part of how Discord words its own messages.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SystemPiece {
+    Text(String),
+    Bold(String),
+    /// The author's name, as a link to their profile.
+    Author,
+    /// "a message", jumping to the message that was pinned.
+    Pinned(Id<MessageMarker>),
+    /// "pinned messages", opening the channel's pins.
+    AllPins,
+}
+
+/// A forwarded message: what it said, as it was when forwarded, and where
+/// it came from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Forward {
+    /// Drawn like any message, with this one's ID and author.
+    pub message: ChatMessage,
+    pub guild: Option<Id<GuildMarker>>,
+    pub channel: Option<Id<ChannelMarker>>,
+    pub source: Option<Id<MessageMarker>>,
+}
+
+/// Who ran which command that a bot's message answers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UsedCommand {
+    pub user: Id<UserMarker>,
+    /// Their name where it was used.
+    pub user_name: String,
+    pub avatar_url: String,
+    /// The command's name, without the slash.
+    pub name: String,
+    /// A slash command, written with "/"; menu commands aren't.
+    pub slash: bool,
 }
 
 /// A thread as a message mentions it. The cache has the live name and
@@ -251,10 +297,8 @@ pub fn react(reactions: &mut Vec<Reaction>, emoji: &ReactionEmoji, add: bool, mi
 
 impl ChatMessage {
     pub fn from_message(message: &Message) -> Self {
-        let body = match system_text(message.kind) {
-            Some(text) => Body::System(text.to_owned()),
-            None => Body::Text(message.content.clone()),
-        };
+        let system = system_pieces(message);
+        let body = if system.is_empty() { Body::Text(message.content.clone()) } else { Body::System(flatten(&system)) };
 
         let mut chat = Self {
             id: message.id,
@@ -285,6 +329,10 @@ impl ChatMessage {
             pinned: message.pinned,
             components: Vec::new(),
             webhook: message.webhook_id.is_some(),
+            system,
+            forward: forward(message),
+            command: used_command(message),
+            flags: message.flags.map_or(0, |flags| flags.bits()),
         };
         let mut components = crate::components::blocks(&message.components);
         crate::components::take_attachments(&mut components, &mut chat.attachments);
@@ -309,33 +357,177 @@ fn thread_link(message: &Message) -> Option<ThreadLink> {
     None
 }
 
-/// The words Discord shows after the author's name for its own messages, or
-/// `None` for messages people write.
-fn system_text(kind: MessageType) -> Option<&'static str> {
-    Some(match kind {
+/// What a forward says, from the snapshot Discord keeps of the original.
+fn forward(message: &Message) -> Option<Box<Forward>> {
+    let snapshot = message.message_snapshots.first()?;
+    let original = &snapshot.message;
+    let reference = message.reference.as_ref();
+    let mut inner = ChatMessage::empty_like(message);
+    inner.body = Body::Text(original.content.clone());
+    inner.timestamp = original.timestamp.as_micros();
+    inner.edited = original.edited_timestamp.is_some();
+    inner.attachments = original.attachments.iter().map(Attachment::from_discord).collect();
+    inner.embeds = embeds::embeds(&original.embeds);
+    inner.stickers = original.sticker_items.iter().map(Sticker::from_discord).collect();
+    inner.mentions = original
+        .mentions
+        .iter()
+        .map(|mention| (mention.id, mention.member.as_ref().and_then(|member| member.nick.clone()).unwrap_or_else(|| mention.name.clone())))
+        .collect();
+    inner.mention_roles = original.mention_roles.clone();
+    let mut components = crate::components::blocks(&original.components);
+    crate::components::take_attachments(&mut components, &mut inner.attachments);
+    inner.components = components;
+    Some(Box::new(Forward {
+        message: inner,
+        guild: reference.and_then(|reference| reference.guild_id).or(snapshot.guild_id),
+        channel: reference.and_then(|reference| reference.channel_id),
+        source: reference.and_then(|reference| reference.message_id),
+    }))
+}
+
+/// The command a bot's message answers.
+#[allow(deprecated)]
+fn used_command(message: &Message) -> Option<Box<UsedCommand>> {
+    let slash = match message.kind {
+        MessageType::ChatInputCommand => true,
+        MessageType::ContextMenuCommand => false,
+        _ => return None,
+    };
+    // Discord still sends the command's name only in the older field.
+    let old = message.interaction.as_ref()?;
+    let user = message.interaction_metadata.as_ref().map_or(&old.user, |metadata| &metadata.user);
+    let nick = old.member.as_ref().and_then(|member| member.nick.clone());
+    let user_name = nick.or_else(|| user.global_name.clone()).unwrap_or_else(|| user.name.clone());
+    Some(Box::new(UsedCommand { user: user.id, user_name, avatar_url: avatar_url(user.id, user.avatar, 64), name: old.name.clone(), slash }))
+}
+
+impl ChatMessage {
+    /// A message with nothing in it yet, from `message`'s author and place.
+    fn empty_like(message: &Message) -> Self {
+        Self {
+            id: message.id,
+            channel_id: message.channel_id,
+            author: author(message),
+            body: Body::Text(String::new()),
+            timestamp: message.timestamp.as_micros(),
+            edited: false,
+            is_reply: false,
+            reply: None,
+            attachments: Vec::new(),
+            embeds: Vec::new(),
+            stickers: Vec::new(),
+            reactions: Vec::new(),
+            mentions: Vec::new(),
+            mention_everyone: false,
+            mention_roles: Vec::new(),
+            thread: None,
+            pinned: false,
+            poll: None,
+            components: Vec::new(),
+            webhook: false,
+            system: Vec::new(),
+            forward: None,
+            command: None,
+            flags: 0,
+        }
+    }
+}
+
+/// What Discord picks from to welcome someone, by when they joined.
+const WELCOMES: [(&str, &str); 13] = [
+    ("", " joined the party."),
+    ("", " is here."),
+    ("Welcome, ", ". We hope you brought pizza."),
+    ("A wild ", " appeared."),
+    ("", " just landed."),
+    ("", " just slid into the server."),
+    ("", " just showed up!"),
+    ("Welcome ", ". Say hi!"),
+    ("", " hopped into the server."),
+    ("Everyone welcome ", "!"),
+    ("Glad you're here, ", "."),
+    ("Good to see you, ", "."),
+    ("Yay you made it, ", "!"),
+];
+
+/// How Discord words its own messages, or nothing for messages people
+/// write.
+fn system_pieces(message: &Message) -> Vec<SystemPiece> {
+    use SystemPiece::*;
+    let text = |text: &str| Text(text.to_owned());
+    let content = message.content.trim();
+    let server = || match message.guild_id {
+        Some(_) => "the server".to_owned(),
+        None => "this place".to_owned(),
+    };
+    match message.kind {
         MessageType::Regular
         | MessageType::Reply
         | MessageType::ChatInputCommand
         | MessageType::ContextMenuCommand
-        | MessageType::ThreadStarterMessage => return None,
-        MessageType::UserJoin => "joined the server.",
-        MessageType::ChannelMessagePinned => "pinned a message to this channel.",
-        MessageType::GuildBoost => "just boosted the server!",
-        MessageType::GuildBoostTier1 => "just boosted the server! It reached Level 1!",
-        MessageType::GuildBoostTier2 => "just boosted the server! It reached Level 2!",
-        MessageType::GuildBoostTier3 => "just boosted the server! It reached Level 3!",
-        MessageType::ThreadCreated => "started a thread.",
-        MessageType::ChannelFollowAdd => "added a channel to follow its updates here.",
-        MessageType::ChannelNameChange => "changed the channel name.",
-        MessageType::ChannelIconChange => "changed the channel icon.",
-        MessageType::StageStart => "started a stage.",
-        MessageType::StageEnd => "ended the stage.",
-        MessageType::StageSpeaker => "is now a speaker.",
-        MessageType::StageTopic => "changed the stage topic.",
-        MessageType::AutoModerationAction => "had a message blocked by AutoMod.",
-        MessageType::PollResult => "posted poll results.",
-        _ => "sent a message BotCord can't show yet.",
-    })
+        | MessageType::ThreadStarterMessage => Vec::new(),
+        MessageType::UserJoin => {
+            let (before, after) = WELCOMES[(message.timestamp.as_micros() / 1000).rem_euclid(WELCOMES.len() as i64) as usize];
+            [(!before.is_empty()).then(|| text(before)), Some(Author), Some(text(after))].into_iter().flatten().collect()
+        }
+        MessageType::ChannelMessagePinned => {
+            let pinned = message.reference.as_ref().and_then(|reference| reference.message_id);
+            let mut pieces = vec![Author, text(" pinned ")];
+            match pinned {
+                Some(id) => pieces.push(Pinned(id)),
+                None => pieces.push(text("a message")),
+            }
+            pieces.extend([text(" to this channel. See all "), AllPins, text(".")]);
+            pieces
+        }
+        MessageType::GuildBoost => match content.parse::<u32>() {
+            Ok(times) if times > 1 => vec![Author, text(" just boosted the server "), Bold(times.to_string()), text(" times!")],
+            _ => vec![Author, text(" just boosted the server!")],
+        },
+        MessageType::GuildBoostTier1 => vec![Author, text(" just boosted the server! It has achieved "), Bold("Level 1!".into())],
+        MessageType::GuildBoostTier2 => vec![Author, text(" just boosted the server! It has achieved "), Bold("Level 2!".into())],
+        MessageType::GuildBoostTier3 => vec![Author, text(" just boosted the server! It has achieved "), Bold("Level 3!".into())],
+        MessageType::ThreadCreated => vec![Author, text(" started a thread.")],
+        MessageType::ChannelFollowAdd => vec![Author, text(" has added "), Bold(content.to_owned()), text(" to this channel. Its most important updates will show up here.")],
+        MessageType::ChannelNameChange => vec![Author, text(" changed the channel name: "), Bold(content.to_owned())],
+        MessageType::ChannelIconChange => vec![Author, text(" changed the channel icon.")],
+        MessageType::RecipientAdd => vec![Author, text(" added someone to the group.")],
+        MessageType::RecipientRemove => vec![Author, text(" left the group.")],
+        MessageType::Call => vec![Author, text(" started a call.")],
+        MessageType::StageStart => vec![Author, text(" started "), Bold(content.to_owned())],
+        MessageType::StageEnd => vec![Author, text(" ended "), Bold(content.to_owned())],
+        MessageType::StageSpeaker => vec![Author, text(" is now a speaker.")],
+        MessageType::StageTopic => vec![Author, text(" changed the Stage topic: "), Bold(content.to_owned())],
+        MessageType::AutoModerationAction => vec![text("AutoMod has blocked a message from "), Author, text(".")],
+        MessageType::GuildDiscoveryDisqualified => vec![text("This server has been removed from Server Discovery because it no longer passes all the requirements.")],
+        MessageType::GuildDiscoveryRequalified => vec![text("This server is eligible for Server Discovery again and has been automatically relisted!")],
+        MessageType::GuildDiscoveryGracePeriodInitialWarning => vec![text("This server has failed Discovery activity requirements for 1 week.")],
+        MessageType::GuildDiscoveryGracePeriodFinalWarning => vec![text("This server has failed Discovery activity requirements for 3 weeks in a row.")],
+        MessageType::GuildInviteReminder => vec![text("Wondering who to invite? Start by inviting anyone who can help you build "), Bold(server()), text("!")],
+        MessageType::GuildIncidentAlertModeEnabled => vec![Author, text(" enabled security actions until "), Bold(content.to_owned()), text(".")],
+        MessageType::GuildIncidentAlertModeDisabled => vec![Author, text(" disabled security actions.")],
+        MessageType::GuildIncidentReportRaid => vec![Author, text(" reported a raid in "), Bold(server()), text(".")],
+        MessageType::GuildIncidentReportRaidFalseAlarm => vec![Author, text(" reported a false alarm in "), Bold(server()), text(".")],
+        MessageType::PollResult => vec![Author, text("'s poll has closed.")],
+        // Subscriptions and purchases aren't shown: they're barely out.
+        _ => vec![Author, text(" sent a message BotCord can't show yet.")],
+    }
+}
+
+/// System words as plain text, without the author's name in front, for
+/// previews.
+fn flatten(pieces: &[SystemPiece]) -> String {
+    let text: String = pieces
+        .iter()
+        .map(|piece| match piece {
+            SystemPiece::Text(text) | SystemPiece::Bold(text) => text.as_str(),
+            SystemPiece::Author => "",
+            SystemPiece::Pinned(_) => "a message",
+            SystemPiece::AllPins => "pinned messages",
+        })
+        .collect();
+    text.trim().to_owned()
 }
 
 /// Whether `next` is shown under `previous`'s name instead of starting a
@@ -791,6 +983,10 @@ mod tests {
             pinned: false,
             components: Vec::new(),
             webhook: false,
+            system: Vec::new(),
+            forward: None,
+            command: None,
+            flags: 0,
             poll: None,
         }
     }
@@ -832,7 +1028,7 @@ mod tests {
         assert!(!continues_group(&first, &reply, &tz));
 
         let mut joined = message(1, at("2026-12-14T10:01:00Z"));
-        joined.body = Body::System("joined the server.".into());
+        joined.body = Body::System("joined the party.".into());
         assert!(!continues_group(&first, &joined, &tz));
     }
 
