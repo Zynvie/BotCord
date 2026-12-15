@@ -463,6 +463,8 @@ fn dm_row(
 fn category_row(category: &SidebarChannel, collapsed: bool, session: Entity<SessionModel>, cx: &App) -> impl IntoElement {
     let c = cx.colors();
     let id = category.id;
+    let guild = session.read(cx).selected_guild;
+    let manages = manages_channels(&session, cx);
     div()
         .id(ElementId::Name(format!("category-{id}").into()))
         .flex()
@@ -480,16 +482,38 @@ fn category_row(category: &SidebarChannel, collapsed: bool, session: Entity<Sess
         .when_some(session.read(cx).selected_guild, |row, guild| {
             row.on_mouse_down(MouseButton::Right, move |event, window, cx| {
                 cx.stop_propagation();
-                let items = vec![MenuItem::action("Edit Category", move |window, cx| super::server_settings::open_channel(guild, id, window, cx)).icon(IconName::Settings), MenuItem::Separator, MenuItem::copy("Copy Category ID", id.to_string()).icon(IconName::IdCard)];
+                let mut items = vec![MenuItem::action("Edit Category", move |window, cx| super::server_settings::open_channel(guild, id, window, cx)).icon(IconName::Settings)];
+                if manages {
+                    items.push(MenuItem::action("Create Channel", move |window, cx| super::channel_admin::create(guild, Some(id), false, window, cx)).icon(IconName::Plus));
+                    items.push(MenuItem::action("Delete Category", move |window, cx| super::channel_admin::delete(id, window, cx)).icon(IconName::Trash).danger());
+                }
+                items.push(MenuItem::Separator);
+                items.push(MenuItem::copy("Copy Category ID", id.to_string()).icon(IconName::IdCard));
                 context_menu::open(items, event.position, window, cx);
             })
         })
+        .when_some(guild.filter(|_| manages), |row, guild| draggable(row, id, category.name.clone(), category.kind, guild, session.clone(), cx))
         .on_click(move |_, _, cx| session.update(cx, |session, cx| session.toggle_category(id, cx)))
         .child(
             Icon::new(if collapsed { IconName::ChevronRight } else { IconName::ChevronDown })
                 .size(px(12.)),
         )
         .child(div().flex_1().truncate().child(category.name.clone()))
+        .when_some(guild.filter(|_| manages), |row, guild| {
+            row.child(
+                div()
+                    .id(ElementId::Name(format!("category-add-{id}").into()))
+                    .flex_none()
+                    .invisible()
+                    .group_hover("category-row", |style| style.visible())
+                    .hover(move |style| style.text_color(c.text))
+                    .on_click(move |_, window, cx| {
+                        cx.stop_propagation();
+                        super::channel_admin::create(guild, Some(id), false, window, cx);
+                    })
+                    .child(Icon::new(IconName::Plus).size(px(16.))),
+            )
+        })
 }
 
 /// `unread` is whether there's something new, and how many times it pings
@@ -518,6 +542,7 @@ fn channel_row(channel: SidebarChannel, selected: bool, (unread, mentions): (boo
         .text_color(if selected || unread { c.text } else if muted { c.text_muted.opacity(0.5) } else { c.text_muted })
         .when(selected, |row| row.bg(c.selected))
         .when(!selected, |row| row.hover(|style| style.bg(c.hover).text_color(if muted { c.text_muted } else { c.text })))
+        .when_some(guild.filter(|_| manages_channels(&session, cx)), |row, guild| draggable(row, id, channel.name.clone(), channel.kind, guild, session.clone(), cx))
         // Like Discord, clicking a voice channel joins it, and opens its chat.
         .on_click(move |_, _, cx| {
             session.update(cx, |session, cx| if is_voice { session.join_voice(id, cx) } else { session.select_channel(id, cx) })
@@ -686,7 +711,71 @@ pub fn channel_menu(session: &Entity<SessionModel>, guild: Option<Id<GuildMarker
         items.push(MenuItem::copy("Copy Link", format!("https://discord.com/channels/{guild}/{channel}")).icon(IconName::Link));
     }
     items.push(MenuItem::copy("Copy Channel ID", channel.to_string()).icon(IconName::IdCard));
+    if guild.is_some() && !thread && manages_channels(session, cx) {
+        items.push(MenuItem::Separator);
+        items.push(MenuItem::action("Delete Channel", move |window, cx| super::channel_admin::delete(channel, window, cx)).icon(IconName::Trash).danger());
+    }
     items
+}
+
+/// A channel or category being dragged to a new place.
+#[derive(Clone)]
+struct DraggedChannel {
+    id: Id<ChannelMarker>,
+    name: SharedString,
+    kind: ChannelType,
+}
+
+impl Render for DraggedChannel {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let c = cx.colors();
+        div()
+            .px_2()
+            .py(px(6.))
+            .flex()
+            .items_center()
+            .gap_2()
+            .rounded(px(6.))
+            .bg(c.selected)
+            .shadow_lg()
+            .font_weight(FontWeight::MEDIUM)
+            .opacity(0.9)
+            .when(self.kind != ChannelType::GuildCategory, |this| this.child(Icon::new(channel_icon(self.kind)).size(px(18.)).text_color(c.text_muted)))
+            .child(self.name.clone())
+    }
+}
+
+/// Lets a row be dragged, and dropped on to put what's dragged above it,
+/// as in Discord.
+fn draggable(row: Stateful<Div>, id: Id<ChannelMarker>, name: String, kind: ChannelType, guild: Id<GuildMarker>, session: Entity<SessionModel>, cx: &App) -> Stateful<Div> {
+    let accent = cx.colors().accent;
+    let dragged = DraggedChannel { id, name: name.into(), kind };
+    row.on_drag(dragged, |dragged, _, _, cx| cx.new(|_| dragged.clone()))
+        .drag_over::<DraggedChannel>(move |style, _, _, _| style.border_t_2().border_color(accent))
+        .on_drop(move |dragged: &DraggedChannel, _, cx| {
+            let model = session.read(cx);
+            let (Some(cache), Some(api)) = (model.cache(), model.api()) else { return };
+            let moves = botcord_core::channel_settings::moves(&botcord_core::channel_settings::slots(cache, guild), dragged.id, id);
+            if moves.is_empty() {
+                return;
+            }
+            let request = botcord_core::session::runtime().spawn(botcord_core::channel_settings::reorder(&api, guild, &moves));
+            cx.background_spawn(async move {
+                if let Ok(Err(error)) = request.await {
+                    tracing::warn!(%error, "couldn't move the channel");
+                }
+            })
+            .detach();
+        })
+}
+
+/// Whether the bot can add, move and delete channels in the open server.
+fn manages_channels(session: &Entity<SessionModel>, cx: &App) -> bool {
+    let model = session.read(cx);
+    match (model.cache(), model.viewer(), model.selected_guild) {
+        (Some(cache), Some(viewer), Some(guild)) => botcord_core::channel_settings::can_manage_channels(cache, guild, viewer),
+        _ => false,
+    }
 }
 
 /// For an announcement channel: a Follow submenu of the channels the bot

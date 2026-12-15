@@ -2,6 +2,7 @@ mod add_account;
 pub mod avatar;
 mod bot_profile;
 mod builder;
+mod channel_admin;
 mod channel_sidebar;
 mod chat;
 mod components;
@@ -99,6 +100,7 @@ pub struct AppShell {
     new_dm: Entity<new_dm::NewDmModal>,
     forward: Entity<forward::ForwardModal>,
     switcher: Entity<switcher::QuickSwitcher>,
+    channel_admin: Entity<channel_admin::ChannelAdmin>,
     add_account: Entity<add_account::AddAccountModal>,
     manage_accounts: Entity<manage_accounts::ManageAccountsModal>,
     /// A column edge being dragged.
@@ -148,6 +150,7 @@ impl AppShell {
         let new_dm = cx.new(|cx| new_dm::NewDmModal::new(session.clone(), window, cx));
         let forward = cx.new(|cx| forward::ForwardModal::new(session.clone(), window, cx));
         let switcher = cx.new(|cx| switcher::QuickSwitcher::new(session.clone(), window, cx));
+        let channel_admin = cx.new(|cx| channel_admin::ChannelAdmin::new(session.clone(), window, cx));
         let add_account = cx.new(|cx| add_account::AddAccountModal::new(session.clone(), window, cx));
         let manage_accounts = cx.new(|cx| manage_accounts::ManageAccountsModal::new(session.clone(), cx));
         let moderation = cx.new(|cx| moderation_modal::ModerationModal::new(session.clone(), window, cx));
@@ -178,7 +181,7 @@ impl AppShell {
             this.chat.update(cx, |chat, cx| chat.insert_mention(*user, window, cx));
         })
         .detach();
-        Self { session, login, chat, thread, members, dm_profile, profile, bot_profile, menu, settings, server_settings, delete, moderation, events, stage, polls, builder, voice_player, soundboard, reactions, viewer, links, new_dm, forward, switcher, add_account, manage_accounts, resize: None, last_press: None, title_mentions: 0, focus: cx.focus_handle() }
+        Self { session, login, chat, thread, members, dm_profile, profile, bot_profile, menu, settings, server_settings, delete, moderation, events, stage, polls, builder, voice_player, soundboard, reactions, viewer, links, new_dm, forward, switcher, channel_admin, add_account, manage_accounts, resize: None, last_press: None, title_mentions: 0, focus: cx.focus_handle() }
     }
 }
 
@@ -275,6 +278,7 @@ impl Render for AppShell {
                         .child(self.new_dm.clone())
                         .child(self.forward.clone())
                         .child(self.switcher.clone())
+                        .child(self.channel_admin.clone())
                         .child(self.moderation.clone())
                         .child(self.events.clone())
                         .child(self.polls.clone())

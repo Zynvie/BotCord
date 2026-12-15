@@ -195,9 +195,191 @@ pub fn delete_invite(api: &Arc<dyn Api>, code: &str) -> ApiFuture<()> {
     send_empty(api, RawMethod::Delete, format!("invites/{code}"), None, None)
 }
 
+/// The kinds of channel the Create Channel box offers, as Discord does.
+pub const CREATABLE: [(ChannelType, &str, &str); 5] = [
+    (ChannelType::GuildText, "Text", "Send messages, images, GIFs, emoji, opinions, and puns"),
+    (ChannelType::GuildVoice, "Voice", "Hang out together with voice, video, and screen share"),
+    (ChannelType::GuildForum, "Forum", "Create a space for organized discussions"),
+    (ChannelType::GuildAnnouncement, "Announcement", "Important updates for people in and out of the server"),
+    (ChannelType::GuildStageVoice, "Stage", "Host events with an audience"),
+];
+
+/// A name as Discord will keep it: text-like channels are lowercased, with
+/// dashes for spaces.
+pub fn clean_name(kind: ChannelType, name: &str) -> String {
+    let name = name.trim();
+    match kind {
+        ChannelType::GuildText | ChannelType::GuildAnnouncement | ChannelType::GuildForum => name.to_lowercase().split_whitespace().collect::<Vec<_>>().join("-"),
+        _ => name.to_owned(),
+    }
+}
+
+/// Whether the bot can add, change and move the server's channels.
+pub fn can_manage_channels(cache: &Cache, guild: Id<GuildMarker>, viewer: Id<UserMarker>) -> bool {
+    cache.permissions().root(viewer, guild).is_ok_and(|permissions| permissions.contains(Permissions::MANAGE_CHANNELS))
+}
+
+/// Makes a channel, or a category, in `parent` if given. A private one is
+/// hidden from @everyone.
+pub fn create_channel(
+    api: &Arc<dyn Api>,
+    guild: Id<GuildMarker>,
+    name: &str,
+    kind: ChannelType,
+    parent: Option<Id<ChannelMarker>>,
+    private: bool,
+) -> ApiFuture<twilight_model::channel::Channel> {
+    let mut body = json!({"name": clean_name(kind, name), "type": u8::from(kind)});
+    if let Some(parent) = parent.filter(|_| kind != ChannelType::GuildCategory) {
+        body["parent_id"] = json!(parent.to_string());
+    }
+    if private {
+        body["permission_overwrites"] = json!([{"id": guild.to_string(), "type": 0, "allow": "0", "deny": Permissions::VIEW_CHANNEL.bits().to_string()}]);
+    }
+    send_json(api, RawMethod::Post, format!("guilds/{guild}/channels"), Some(body), None)
+}
+
+/// A channel or category, as far as moving it goes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Slot {
+    pub id: Id<ChannelMarker>,
+    pub category: bool,
+    /// Voice channels sit below text ones in a category, whatever their
+    /// position says.
+    pub voice: bool,
+    pub position: i32,
+    pub parent: Option<Id<ChannelMarker>>,
+}
+
+/// One entry of the reorder request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Move {
+    pub id: Id<ChannelMarker>,
+    pub position: i32,
+    /// Set when it changes category; `Some(None)` takes it out of one.
+    pub parent: Option<Option<Id<ChannelMarker>>>,
+}
+
+/// The server's channels and categories, for [`moves`].
+pub fn slots(cache: &Cache, guild: Id<GuildMarker>) -> Vec<Slot> {
+    let Some(ids) = cache.guild_channels(guild) else { return Vec::new() };
+    ids.iter()
+        .filter_map(|id| cache.channel(*id))
+        .filter(|channel| !channel.kind.is_thread())
+        .map(|channel| Slot {
+            id: channel.id,
+            category: channel.kind == ChannelType::GuildCategory,
+            voice: matches!(channel.kind, ChannelType::GuildVoice | ChannelType::GuildStageVoice),
+            position: channel.position.unwrap_or(0),
+            parent: channel.parent_id,
+        })
+        .collect()
+}
+
+/// What changes when `dragged` is dropped on `target`: a category goes
+/// above the target's category; a channel goes above the target channel,
+/// or to the top of a category dropped on.
+pub fn moves(slots: &[Slot], dragged: Id<ChannelMarker>, target: Id<ChannelMarker>) -> Vec<Move> {
+    let (Some(moving), Some(onto)) = (slots.iter().find(|slot| slot.id == dragged), slots.iter().find(|slot| slot.id == target)) else { return Vec::new() };
+    if dragged == target {
+        return Vec::new();
+    }
+    let ordered = |mut list: Vec<Slot>| {
+        list.sort_by_key(|slot| (slot.voice, slot.position, slot.id));
+        list
+    };
+    let (parent, mut siblings, at) = if moving.category {
+        let above = if onto.category { Some(onto.id) } else { onto.parent };
+        let list = ordered(slots.iter().filter(|slot| slot.category && slot.id != dragged).copied().collect());
+        let at = above.and_then(|above| list.iter().position(|slot| slot.id == above)).unwrap_or(0);
+        (None, list, at)
+    } else {
+        let parent = if onto.category { Some(onto.id) } else { onto.parent };
+        let list = ordered(slots.iter().filter(|slot| !slot.category && slot.parent == parent && slot.id != dragged).copied().collect());
+        let at = if onto.category {
+            // The top of its text channels, or of its voice channels.
+            list.iter().position(|slot| slot.voice == moving.voice).unwrap_or(list.len())
+        } else {
+            list.iter().position(|slot| slot.id == target).unwrap_or(list.len())
+        };
+        (parent, list, at)
+    };
+    siblings.insert(at, *moving);
+    let siblings = if moving.category { siblings } else { ordered_keep(siblings) };
+    siblings
+        .iter()
+        .enumerate()
+        .filter_map(|(position, slot)| {
+            let position = position as i32;
+            let moved_category = slot.id == dragged && !moving.category && slot.parent != parent;
+            (slot.position != position || moved_category).then_some(Move {
+                id: slot.id,
+                position,
+                parent: moved_category.then_some(parent),
+            })
+        })
+        .collect()
+}
+
+/// Keeps text channels above voice ones without reordering within each.
+fn ordered_keep(list: Vec<Slot>) -> Vec<Slot> {
+    let (text, voice): (Vec<_>, Vec<_>) = list.into_iter().partition(|slot| !slot.voice);
+    text.into_iter().chain(voice).collect()
+}
+
+/// Sends the new positions in one request.
+pub fn reorder(api: &Arc<dyn Api>, guild: Id<GuildMarker>, moves: &[Move]) -> ApiFuture<()> {
+    let body: Vec<Value> = moves
+        .iter()
+        .map(|change| {
+            let mut entry = json!({"id": change.id.to_string(), "position": change.position});
+            if let Some(parent) = change.parent {
+                entry["parent_id"] = json!(parent.map(|parent| parent.to_string()));
+                entry["lock_permissions"] = json!(false);
+            }
+            entry
+        })
+        .collect();
+    send_empty(api, RawMethod::Patch, format!("guilds/{guild}/channels"), Some(Value::Array(body)), None)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn slot(id: u64, category: bool, voice: bool, position: i32, parent: Option<u64>) -> Slot {
+        Slot { id: Id::new(id), category, voice, position, parent: parent.map(Id::new) }
+    }
+
+    #[test]
+    fn moves_channels() {
+        let slots = [
+            slot(1, true, false, 0, None),
+            slot(2, true, false, 1, None),
+            slot(10, false, false, 0, Some(1)),
+            slot(11, false, false, 1, Some(1)),
+            slot(12, false, true, 2, Some(1)),
+            slot(20, false, false, 0, Some(2)),
+        ];
+        // 11 above 10.
+        let found = moves(&slots, Id::new(11), Id::new(10));
+        assert_eq!(found, vec![Move { id: Id::new(11), position: 0, parent: None }, Move { id: Id::new(10), position: 1, parent: None }]);
+        // 20 into the first category, onto its header: to the top.
+        let found = moves(&slots, Id::new(20), Id::new(1));
+        assert!(found.contains(&Move { id: Id::new(20), position: 0, parent: Some(Some(Id::new(1))) }));
+        // A voice channel dropped on a category goes to the top of its voice channels.
+        let found = moves(&slots, Id::new(12), Id::new(2));
+        assert_eq!(found, vec![Move { id: Id::new(12), position: 1, parent: Some(Some(Id::new(2))) }]);
+        // The second category above the first.
+        let found = moves(&slots, Id::new(2), Id::new(10));
+        assert_eq!(found, vec![Move { id: Id::new(2), position: 0, parent: None }, Move { id: Id::new(1), position: 1, parent: None }]);
+    }
+
+    #[test]
+    fn cleans_names() {
+        assert_eq!(clean_name(ChannelType::GuildText, " Off Topic  Chat "), "off-topic-chat");
+        assert_eq!(clean_name(ChannelType::GuildVoice, " Late Night "), "Late Night");
+    }
 
     fn entry(id: u64, member: bool, allow: u64, deny: u64) -> PermissionOverwrite {
         PermissionOverwrite {

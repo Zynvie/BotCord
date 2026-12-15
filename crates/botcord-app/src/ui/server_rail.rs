@@ -124,6 +124,12 @@ pub(super) fn server_menu(session: &Entity<SessionModel>, guild: twilight_model:
         MenuItem::action("Server Settings", move |window, cx| super::server_settings::open(guild, window, cx)).icon(gpui_kit::assets::IconName::Settings),
         MenuItem::Separator,
     ];
+    let manages = model.cache().zip(model.viewer()).is_some_and(|(cache, viewer)| botcord_core::channel_settings::can_manage_channels(cache, guild, viewer));
+    if manages {
+        items.push(MenuItem::action("Create Channel", move |window, cx| super::channel_admin::create(guild, None, false, window, cx)).icon(gpui_kit::assets::IconName::Plus));
+        items.push(MenuItem::action("Create Category", move |window, cx| super::channel_admin::create(guild, None, true, window, cx)).icon(gpui_kit::assets::IconName::FolderPlus));
+        items.push(MenuItem::Separator);
+    }
     if unread || mentions > 0 {
         let session = session.clone();
         items.push(MenuItem::action("Mark As Read", move |_, cx| session.update(cx, |session, cx| session.mark_guild_read(guild, cx))).icon(gpui_kit::assets::IconName::Check));
