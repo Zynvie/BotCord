@@ -181,6 +181,13 @@ fn voice_section(session: &Entity<SessionModel>, cx: &App) -> Option<AnyElement>
                     .on_click(|_, window, cx| super::voice_player::toggle(window, cx))
                     .with_tooltip("play-audio-tooltip", button_tooltip("Play Audio"))
             })
+            .child({
+                let open = super::soundboard::is_open(cx);
+                icon_button("soundboard", IconName::AudioLines, c.hover, if open { c.text } else { c.text_muted })
+                    .when(open, |this| this.bg(c.selected))
+                    .on_click(|_, window, cx| super::soundboard::toggle(window, cx))
+                    .with_tooltip("soundboard-tooltip", button_tooltip("Soundboard"))
+            })
             .child(
                 icon_button("disconnect", IconName::PhoneOff, c.hover, c.text_muted)
                     .on_click(move |_, _, cx| leave.update(cx, |session, cx| session.leave_voice(cx)))

@@ -200,6 +200,28 @@ pub enum SessionEvent {
     Intents(PrivilegedIntents),
     /// The connection ended for good; the user has to log in again.
     Failed(LoginError),
+    /// A gateway event twilight has no model for, as Discord sent it: its
+    /// name and data. Only those in [`RAW_EVENTS`].
+    Raw { kind: String, data: serde_json::Value },
+}
+
+/// The events passed on as [`SessionEvent::Raw`].
+pub const RAW_EVENTS: [&str; 5] = [
+    "GUILD_SOUNDBOARD_SOUND_CREATE",
+    "GUILD_SOUNDBOARD_SOUND_UPDATE",
+    "GUILD_SOUNDBOARD_SOUND_DELETE",
+    "GUILD_SOUNDBOARD_SOUNDS_UPDATE",
+    "VOICE_CHANNEL_EFFECT_SEND",
+];
+
+/// A [`SessionEvent::Raw`] from a gateway message, if it's one.
+pub fn raw_event(json: &str) -> Option<SessionEvent> {
+    if !RAW_EVENTS.iter().any(|name| json.contains(name)) {
+        return None;
+    }
+    let mut value: serde_json::Value = serde_json::from_str(json).ok()?;
+    let kind = value.get("t")?.as_str()?.to_owned();
+    RAW_EVENTS.contains(&kind.as_str()).then(|| SessionEvent::Raw { kind, data: value["d"].take() })
 }
 
 /// Accepts a token pasted with or without the `Bot ` prefix.
@@ -1455,6 +1477,12 @@ async fn next_events(
                 if recorder().is_enabled() {
                     recorder().received(&json, shard.latency().recent().first().copied());
                 }
+                if let Some(raw) = raw_event(&json) {
+                    if events.send(raw).is_err() {
+                        return None;
+                    }
+                    continue;
+                }
                 match parse_event(json) {
                     Ok(Some(event)) => event,
                     Ok(None) => continue,
@@ -1500,6 +1528,14 @@ fn fatal_close(code: u16, reason: &str) -> Option<LoginError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn passes_on_soundboard_events() {
+        let json = r#"{"op":0,"s":1,"t":"GUILD_SOUNDBOARD_SOUND_DELETE","d":{"guild_id":"1","sound_id":"2"}}"#;
+        let Some(SessionEvent::Raw { kind, data }) = raw_event(json) else { panic!("not passed on") };
+        assert_eq!((kind.as_str(), data["sound_id"].as_str()), ("GUILD_SOUNDBOARD_SOUND_DELETE", Some("2")));
+        assert!(raw_event(r#"{"op":0,"t":"MESSAGE_CREATE","d":{"content":"GUILD_SOUNDBOARD_SOUND_DELETE"}}"#).is_none());
+    }
 
     #[test]
     fn reads_sticker_updates() {

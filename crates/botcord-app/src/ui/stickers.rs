@@ -229,7 +229,7 @@ impl Render for StickerView {
     }
 }
 
-async fn fetch(client: Arc<dyn http_client::HttpClient>, url: &str) -> anyhow::Result<Vec<u8>> {
+pub(crate) async fn fetch(client: Arc<dyn http_client::HttpClient>, url: &str) -> anyhow::Result<Vec<u8>> {
     let mut response = client.get(url, AsyncBody::empty(), true).await?;
     anyhow::ensure!(response.status().is_success(), "HTTP {}", response.status());
     let mut bytes = Vec::new();

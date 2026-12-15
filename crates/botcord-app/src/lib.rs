@@ -10,6 +10,7 @@ mod settings;
 mod theme;
 mod ui;
 mod video;
+mod soundboard;
 mod voice;
 mod zoom;
 

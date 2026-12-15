@@ -278,7 +278,7 @@ impl ServerSettings {
     }
 
     /// Whether the bot has `permission` in the server.
-    fn allowed_permission(&self, permission: Permissions, cx: &App) -> bool {
+    pub(super) fn allowed_permission(&self, permission: Permissions, cx: &App) -> bool {
         self.powers(cx).is_some_and(|powers| powers.can(permission))
     }
 

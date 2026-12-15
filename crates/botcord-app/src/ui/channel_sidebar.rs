@@ -456,6 +456,8 @@ fn voice_member_row(member: VoiceMember, channel: Id<ChannelMarker>, session: En
     let user = member.user;
     let guild = session.read(cx).selected_guild;
     let speaking = crate::voice::is_speaking(user, cx);
+    // A sound they just played shows its emoji by their name for a moment.
+    let effect = cx.try_global::<crate::soundboard::AppSoundboard>().and_then(|board| board.0.read(cx).effect(user).cloned());
     let state_icon = |icon: IconName, by_server: bool, tip: &'static str, key: &'static str| {
         div()
             .id(ElementId::Name(format!("voice-{key}-{channel}-{user}").into()))
@@ -497,6 +499,9 @@ fn voice_member_row(member: VoiceMember, channel: Id<ChannelMarker>, session: En
                 .child(Avatar::new(member.avatar.clone(), member.name.clone(), user.get()).size(px(17.))),
         )
         .child(div().flex_1().truncate().child(member.name))
+        .when_some(effect, |row, sound| {
+            row.child(super::soundboard::emoji(&sound, 16.).unwrap_or_else(|| Icon::new(IconName::Volume2).size(px(14.)).text_color(c.text_muted).into_any_element()))
+        })
         .when(member.streaming, |row| {
             row.child(div().flex_none().px(px(4.)).rounded(px(4.)).bg(c.danger).text_color(white()).text_size(px(10.)).font_weight(FontWeight::BOLD).child("LIVE"))
         })

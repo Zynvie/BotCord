@@ -37,6 +37,9 @@ pub fn toggle(window: &mut Window, cx: &mut App) {
         }
         cx.notify();
     });
+    if is_open(cx) {
+        super::soundboard::close(cx);
+    }
 }
 
 pub fn is_open(cx: &App) -> bool {

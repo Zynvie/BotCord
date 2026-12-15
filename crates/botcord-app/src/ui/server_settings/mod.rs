@@ -6,6 +6,7 @@ mod audit_log;
 mod bans;
 mod channel;
 mod expressions;
+mod sounds;
 mod integrations;
 mod overview;
 mod people;
@@ -55,6 +56,7 @@ pub enum Section {
     Widget,
     Emoji,
     Stickers,
+    Soundboard,
     SafetySetup,
     AutoMod,
     Integrations,
@@ -75,6 +77,7 @@ impl Section {
             Self::Widget => "Widget",
             Self::Emoji => "Emoji",
             Self::Stickers => "Stickers",
+            Self::Soundboard => "Soundboard",
             Self::SafetySetup => "Safety Setup",
             Self::AutoMod => "AutoMod",
             Self::Integrations => "Integrations",
@@ -95,6 +98,7 @@ impl Section {
             Self::Widget => IconName::LayoutDashboard,
             Self::Emoji => IconName::FaceSlightlySmiling,
             Self::Stickers => IconName::Sticker,
+            Self::Soundboard => IconName::AudioLines,
             Self::SafetySetup => IconName::ShieldCheck,
             Self::AutoMod => IconName::Bot,
             Self::Integrations => IconName::Puzzle,
@@ -113,7 +117,7 @@ impl Section {
             Self::Members => Permissions::empty(),
             Self::Invites | Self::Widget | Self::SafetySetup | Self::AutoMod => Permissions::MANAGE_GUILD,
             Self::Integrations => Permissions::MANAGE_WEBHOOKS,
-            Self::Emoji | Self::Stickers => Permissions::CREATE_GUILD_EXPRESSIONS,
+            Self::Emoji | Self::Stickers | Self::Soundboard => Permissions::CREATE_GUILD_EXPRESSIONS,
         }
     }
 
@@ -128,14 +132,14 @@ impl Section {
             Self::Members => "",
             Self::Invites | Self::Widget | Self::SafetySetup | Self::AutoMod => "Manage Server",
             Self::Integrations => "Manage Webhooks",
-            Self::Emoji | Self::Stickers => "Create Expressions",
+            Self::Emoji | Self::Stickers | Self::Soundboard => "Create Expressions",
         }
     }
 }
 
 /// The groups of the nav, as Discord groups them.
 const GROUPS: &[(Option<&str>, &[Section])] = &[
-    (None, &[Section::Overview, Section::Roles, Section::Emoji, Section::Stickers, Section::Widget]),
+    (None, &[Section::Overview, Section::Roles, Section::Emoji, Section::Stickers, Section::Soundboard, Section::Widget]),
     (Some("Apps"), &[Section::Integrations]),
     (Some("Moderation"), &[Section::SafetySetup, Section::AutoMod, Section::AuditLog, Section::Bans]),
     (Some("People"), &[Section::Members, Section::Invites]),
@@ -196,6 +200,7 @@ pub struct ServerSettings {
     channel_page: channel::ChannelPage,
     people: people::PeoplePage,
     expressions: expressions::ExpressionsPage,
+    sounds: sounds::SoundsPage,
     safety: safety::SafetyPage,
     integrations: integrations::IntegrationsPage,
     /// The server's invites, None until they come in.
@@ -223,6 +228,10 @@ impl ServerSettings {
             }),
             cx.subscribe(&session, |_, _, _: &crate::session::MembersChanged, cx| cx.notify()),
         ];
+        let mut watch = watch;
+        if let Some(board) = cx.try_global::<crate::soundboard::AppSoundboard>().map(|board| board.0.clone()) {
+            watch.push(cx.observe(&board, |_, _, cx| cx.notify()));
+        }
         Self {
             overview: overview::Overview::new(window, cx),
             roles: roles::RolesPage::new(window, cx),
@@ -231,6 +240,7 @@ impl ServerSettings {
             channel_page: channel::ChannelPage::new(window, cx),
             people: people::PeoplePage::new(window, cx),
             expressions: expressions::ExpressionsPage::new(window, cx),
+            sounds: sounds::SoundsPage::new(window, cx),
             safety: safety::SafetyPage::new(window, cx),
             integrations: integrations::IntegrationsPage::new(window, cx),
             server_invites: None,
@@ -313,6 +323,7 @@ impl ServerSettings {
                 Section::ChannelInvites => self.load_invites(window, cx),
                 Section::Members => {}
                 Section::Emoji | Section::Stickers => self.expressions.clear(),
+                Section::Soundboard => self.sounds.clear(),
                 Section::Invites => self.load_server_invites(window, cx),
                 Section::Widget => self.load_widget(window, cx),
                 Section::SafetySetup => self.load_safety(cx),
@@ -342,7 +353,7 @@ impl ServerSettings {
         match self.section {
             Section::Overview => self.overview.dirty(guild, &self.session, cx),
             Section::Roles => self.roles.dirty(guild, &self.session, cx),
-            Section::AuditLog | Section::Bans | Section::ChannelInvites | Section::Members | Section::Invites | Section::Emoji | Section::Stickers => false,
+            Section::AuditLog | Section::Bans | Section::ChannelInvites | Section::Members | Section::Invites | Section::Emoji | Section::Stickers | Section::Soundboard => false,
             Section::Widget => self.people.widget_dirty(),
             Section::SafetySetup => self.safety.dirty(),
             Section::AutoMod | Section::Integrations => false,
@@ -380,7 +391,7 @@ impl ServerSettings {
                     this.roles.saved(&role);
                 }, window, cx);
             }
-            Section::AuditLog | Section::Bans | Section::ChannelInvites | Section::Members | Section::Invites | Section::Emoji | Section::Stickers => {}
+            Section::AuditLog | Section::Bans | Section::ChannelInvites | Section::Members | Section::Invites | Section::Emoji | Section::Stickers | Section::Soundboard => {}
             Section::Widget => self.save_widget(window, cx),
             Section::SafetySetup => self.save_safety(window, cx),
             Section::AutoMod | Section::Integrations => {}
@@ -405,7 +416,7 @@ impl ServerSettings {
         match self.section {
             Section::Overview => self.overview.load(guild, &self.session, window, cx),
             Section::Roles => self.roles.reset(guild, &self.session, window, cx),
-            Section::AuditLog | Section::Bans | Section::ChannelInvites | Section::Members | Section::Invites | Section::Emoji | Section::Stickers => {}
+            Section::AuditLog | Section::Bans | Section::ChannelInvites | Section::Members | Section::Invites | Section::Emoji | Section::Stickers | Section::Soundboard => {}
             Section::Widget => self.reset_widget(),
             Section::SafetySetup => self.reset_safety(),
             Section::AutoMod | Section::Integrations => {}
@@ -666,6 +677,7 @@ impl ServerSettings {
             Section::Widget => self.render_widget(guild, allowed, cx).into_any_element(),
             Section::Emoji => self.render_emoji(guild, allowed, cx).into_any_element(),
             Section::Stickers => self.render_stickers(guild, allowed, cx).into_any_element(),
+            Section::Soundboard => self.render_sounds(guild, allowed, cx).into_any_element(),
             Section::SafetySetup => self.render_safety(guild, allowed, cx).into_any_element(),
             Section::AutoMod => self.render_automod(guild, allowed, cx).into_any_element(),
             Section::Integrations => self.render_integrations(guild, allowed, cx).into_any_element(),

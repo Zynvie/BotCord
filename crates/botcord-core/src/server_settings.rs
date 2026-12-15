@@ -101,6 +101,8 @@ pub fn data_uri(bytes: &[u8], file_name: &str) -> String {
         "jpg" | "jpeg" => "image/jpeg",
         "gif" => "image/gif",
         "webp" => "image/webp",
+        "mp3" => "audio/mpeg",
+        "ogg" => "audio/ogg",
         _ => "image/png",
     };
     format!("data:{mime};base64,{}", base64(bytes))

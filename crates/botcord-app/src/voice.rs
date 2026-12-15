@@ -4,7 +4,7 @@
 use std::{collections::{HashMap, HashSet}, path::PathBuf, sync::Arc, time::{Duration, Instant}};
 
 use botcord_core::session;
-use botcord_voice::{Connection, ConnectionInfo, GlobalKey, MicSettings, Microphone, Queue, SharedEngine, Source, SongbirdEngine, Speaker, VoiceEvent};
+use botcord_voice::{Connection, ConnectionInfo, GlobalKey, MicSettings, Microphone, Clip, Queue, SharedEngine, Source, SongbirdEngine, Speaker, VoiceEvent};
 use gpui_kit::*;
 use twilight_model::id::{Id, marker::UserMarker};
 
@@ -64,6 +64,8 @@ pub struct VoiceModel {
     hotkey: Option<(String, GlobalKey)>,
     /// Why the push-to-talk key works only while BotCord is focused.
     pub hotkey_error: Option<SharedString>,
+    /// Speakers opened just to hear a sound, out of a call.
+    clip_speaker: Option<Task<()>>,
 }
 
 impl VoiceModel {
@@ -125,7 +127,42 @@ impl VoiceModel {
             deafened: false,
             hotkey: None,
             hotkey_error: None,
+            clip_speaker: None,
         }
+    }
+
+    /// Plays a short sound here only: on the call's speakers, or on ones
+    /// opened for it.
+    pub fn play_clip(&mut self, clip: &Arc<Clip>, volume: f32, cx: &mut Context<Self>) {
+        if let Some(speaker) = &self.speaker {
+            speaker.play_clip(clip, volume);
+            return;
+        }
+        let voice = AppSettings::voice(cx);
+        let (device, output) = (voice.output_device.clone(), voice.output_volume as f32 / 100.);
+        let clip = clip.clone();
+        let opening = cx.background_spawn(async move { Speaker::open(device.as_deref()) });
+        self.clip_speaker = Some(cx.spawn(async move |this, cx| {
+            let speaker = match opening.await {
+                Ok(speaker) => speaker,
+                Err(error) => {
+                    tracing::warn!(%error, "could not open the speakers for a sound");
+                    this.update(cx, |this, cx| {
+                        this.speaker_error = Some(error.into());
+                        cx.notify();
+                    })
+                    .ok();
+                    return;
+                }
+            };
+            speaker.set_volume(output);
+            speaker.play_clip(&clip, volume);
+            // Kept open until it has played.
+            while speaker.clip_left() > 0 {
+                cx.background_executor().timer(Duration::from_millis(100)).await;
+            }
+            cx.background_executor().timer(Duration::from_millis(300)).await;
+        }));
     }
 
     /// Watches the push-to-talk key across the desktop while the

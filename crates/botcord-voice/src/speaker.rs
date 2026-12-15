@@ -26,6 +26,9 @@ const MAX_BUFFERED: usize = RATE as usize * 2 / 5;
 struct Shared {
     /// Mixed stereo frames, interleaved, at 48 kHz.
     buffer: Mutex<VecDeque<f32>>,
+    /// A sound being heard on its own, like a soundboard sound's preview,
+    /// the same way but not cut short.
+    clip: Mutex<VecDeque<f32>>,
     /// Each person's volume, from 0 to 2; 1 if not set.
     volumes: Mutex<HashMap<u64, f32>>,
     volume: AtomicU32,
@@ -92,6 +95,7 @@ impl Speaker {
     pub fn open(device: Option<&str>) -> Result<Self, String> {
         let shared = Arc::new(Shared {
             buffer: Mutex::new(VecDeque::new()),
+            clip: Mutex::new(VecDeque::new()),
             volumes: Mutex::new(HashMap::new()),
             volume: AtomicU32::new(1f32.to_bits()),
             deafened: AtomicBool::new(false),
@@ -136,6 +140,19 @@ impl Speaker {
         *self.shared.volumes.lock().unwrap() = volumes;
     }
 
+    /// Plays `clip` at `volume`, in place of any clip still playing.
+    pub fn play_clip(&self, clip: &crate::Clip, volume: f32) {
+        let master = f32::from_bits(self.shared.volume.load(Ordering::Relaxed));
+        let mut queued = self.shared.clip.lock().unwrap();
+        queued.clear();
+        queued.extend(clip.samples.iter().map(|sample| (sample * volume * master).clamp(-1., 1.)));
+    }
+
+    /// How long until the clip has played, in 48 kHz frames.
+    pub fn clip_left(&self) -> usize {
+        self.shared.clip.lock().unwrap().len() / 2
+    }
+
     /// Plays nothing while deafened.
     pub fn set_deafened(&self, deafened: bool) {
         self.shared.deafened.store(deafened, Ordering::Relaxed);
@@ -173,12 +190,16 @@ fn start(device: Option<&str>, shared: Arc<Shared>) -> Result<Stream, String> {
 fn build<T: SizedSample + cpal::FromSample<f32>>(device: &cpal::Device, config: &cpal::StreamConfig, shared: Arc<Shared>) -> Result<Stream, cpal::BuildStreamError> {
     let channels = usize::from(config.channels);
     let mut resampler = Resampler::new(RATE, config.sample_rate.0);
+    let mut clip_resampler = Resampler::new(RATE, config.sample_rate.0);
     device.build_output_stream(
         config,
         move |out: &mut [T], _| {
             let mut buffer = shared.buffer.lock().unwrap();
+            let mut clip = shared.clip.lock().unwrap();
             for frame in out.chunks_mut(channels) {
                 let (left, right) = resampler.next(&mut buffer);
+                let (clip_left, clip_right) = clip_resampler.next(&mut clip);
+                let (left, right) = ((left + clip_left).clamp(-1., 1.), (right + clip_right).clamp(-1., 1.));
                 match frame {
                     [only] => *only = T::from_sample((left + right) / 2.),
                     [first, second, rest @ ..] => {

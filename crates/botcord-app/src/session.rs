@@ -158,6 +158,14 @@ pub struct Typist {
 impl EventEmitter<MembersChanged> for SessionModel {}
 impl EventEmitter<CallEvent> for SessionModel {}
 
+/// A gateway event twilight has no model for, like soundboard changes.
+pub struct RawEvent {
+    pub kind: String,
+    pub data: serde_json::Value,
+}
+
+impl EventEmitter<RawEvent> for SessionModel {}
+
 impl SessionModel {
     /// Connects with `source` if given, else with the saved account if there
     /// is one, else starts logged out.
@@ -1108,6 +1116,7 @@ impl SessionModel {
                 self.intents = intents;
                 cx.notify();
             }
+            SessionEvent::Raw { kind, data } => cx.emit(RawEvent { kind, data }),
             SessionEvent::Failed(error) => {
                 if error == LoginError::InvalidToken
                     && let Ok(Some(id)) = Accounts::load().map(|accounts| accounts.current)
