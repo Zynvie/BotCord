@@ -2632,7 +2632,7 @@ fn message_row(
     let avatar_top = if reply.is_some() { px(4.) + px(REPLY_HEIGHT) } else { px(4.) };
     div().pt_4().child(
         row.child(open_profile(div().id(("author-avatar", id)).absolute().left_4().top(avatar_top)).child(
-            Avatar::new(author_look.avatar_url.clone(), author_look.name.clone(), author.id.get()).decoration(author_look.flair.decoration.clone()),
+            Avatar::new(author_look.avatar_url.clone(), author_look.name.clone(), author.id.get()).decoration(author_look.flair.decoration.clone()).motion(super::avatar::Motion::OnHover("message".into())),
         ))
         .children(reply)
         .child(

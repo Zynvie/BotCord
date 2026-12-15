@@ -32,8 +32,13 @@ pub struct VoicePlayer {
     _subscriptions: Vec<Subscription>,
 }
 
-/// Opens or closes the player.
+/// Opens or closes the player; while it's popped out, brings its window
+/// to the front.
 pub fn toggle(window: &mut Window, cx: &mut App) {
+    if super::player_window::is_open(cx) {
+        super::player_window::open(cx);
+        return;
+    }
     let Some(player) = cx.try_global::<Players>().map(|players| players.0.clone()) else { return };
     player.update(cx, |player, cx| {
         player.open = !player.open;
@@ -45,6 +50,16 @@ pub fn toggle(window: &mut Window, cx: &mut App) {
     if is_open(cx) {
         super::soundboard::close(cx);
     }
+}
+
+/// Opens the small player again, once its window closes.
+pub fn show(cx: &mut App) {
+    let in_call = cx.try_global::<crate::session::AppSession>().is_some_and(|session| session.0.read(cx).call.is_some());
+    let Some(player) = cx.try_global::<Players>().map(|players| players.0.clone()) else { return };
+    player.update(cx, |player, cx| {
+        player.open = in_call;
+        cx.notify();
+    });
 }
 
 pub fn is_open(cx: &App) -> bool {
@@ -76,9 +91,12 @@ impl VoicePlayer {
         // Hanging up closes it.
         if let Some(session) = cx.try_global::<crate::session::AppSession>().map(|session| session.0.clone()) {
             cx.observe(&session, |this, session, cx| {
-                if this.open && session.read(cx).call.is_none() {
-                    this.open = false;
-                    cx.notify();
+                if session.read(cx).call.is_none() {
+                    if this.open {
+                        this.open = false;
+                        cx.notify();
+                    }
+                    super::player_window::close(cx);
                 }
             })
             .detach();
@@ -329,7 +347,8 @@ impl Render for VoicePlayer {
         let link_empty = self.link.read(cx).value().trim().is_empty();
         // Without a Spotify account, Spotify songs are a guess from YouTube.
         let spotify_link = |source: &Source| matches!(source, Source::Link(url) if botcord_voice::spotify::is_spotify(url));
-        let guessing = !botcord_voice::spotify_account::connected()
+        let refused = botcord_voice::spotify_account::connected() && botcord_voice::spotify_account::refused();
+        let guessing = (!botcord_voice::spotify_account::connected() || refused)
             && (botcord_voice::spotify::is_spotify(self.link.read(cx).value().trim()) || voice.queue.current.as_ref().is_some_and(|track| spotify_link(&track.source)));
         let room = window.viewport_size().height - px(super::left_column_bottom_space(cx)) - px(48.);
 
@@ -360,10 +379,33 @@ impl Render for VoicePlayer {
                     .pb_2()
                     .flex()
                     .items_center()
+                    .gap_1()
                     .child(div().flex_1().font_weight(FontWeight::SEMIBOLD).text_size(px(12.)).text_color(c.text_muted).child("PLAY AUDIO"))
                     .child(
                         div()
+                            .id("player-pop-out")
+                            .size(px(24.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded(px(4.))
+                            .cursor_pointer()
+                            .text_color(c.text_muted)
+                            .hover(move |style| style.text_color(c.text).bg(c.hover))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.close(cx);
+                                super::player_window::open(cx);
+                            }))
+                            .child(Icon::new(IconName::ExternalLink).size(px(15.)))
+                            .with_tooltip("player-pop-out-tip", Tooltip::text("Pop Out")),
+                    )
+                    .child(
+                        div()
                             .id("player-close")
+                            .size(px(24.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
                             .cursor_pointer()
                             .text_color(c.text_muted)
                             .hover(|style| style.text_color(c.text))
@@ -388,7 +430,7 @@ impl Render for VoicePlayer {
                         .text_size(px(12.))
                         .text_color(c.warning)
                         .child(Icon::new(IconName::TriangleAlert).size(px(14.)).flex_none().mt(px(1.)))
-                        .child(div().flex_1().min_w_0().child("Without Spotify connected, Spotify songs are found on YouTube and might be the wrong one. Connect Spotify Premium in Settings → Voice & Audio to play the real song, and albums and playlists.")),
+                        .child(div().flex_1().min_w_0().child(if refused { super::player_window::REFUSED_WARNING } else { "Without Spotify connected, Spotify songs are found on YouTube and might be the wrong one. Connect Spotify Premium in Settings → Voice & Audio to play the real song, and albums and playlists." })),
                 )
             })
             .when(!upcoming.is_empty(), |this| {

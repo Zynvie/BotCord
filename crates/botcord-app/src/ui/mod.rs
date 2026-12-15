@@ -45,6 +45,7 @@ pub mod settings;
 mod title_bar;
 mod user_panel;
 mod voice_player;
+pub mod player_window;
 pub mod color_picker;
 mod soundboard;
 mod switcher;

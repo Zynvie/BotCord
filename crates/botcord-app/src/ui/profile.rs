@@ -560,7 +560,7 @@ impl ProfilePopout {
             .flex()
             .items_center()
             .justify_center()
-            .child(Avatar::new(profile.avatar_url.clone(), profile.name.clone(), profile.id.get()).size(px(AVATAR_SIZE)).decoration(flair.decoration.clone()))
+            .child(Avatar::new(profile.avatar_url.clone(), profile.name.clone(), profile.id.get()).size(px(AVATAR_SIZE)).decoration(flair.decoration.clone()).motion(super::avatar::Motion::Always))
             .when_some(status, |this, dot| {
                 this.child(
                     div()

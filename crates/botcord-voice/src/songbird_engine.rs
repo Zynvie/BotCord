@@ -121,18 +121,22 @@ impl Connection for SongbirdConnection {
             if let Source::Link(url) = &source
                 && crate::spotify::is_spotify(url)
                 && crate::spotify_account::connected()
+                && !crate::spotify_account::refused()
             {
                 let started = crate::spotify_account::play(url).await;
                 if current.load(Ordering::SeqCst) != generation {
                     return;
                 }
-                let (play, info) = match started {
-                    Ok(started) => started,
+                let started = match started {
+                    Ok(started) => Some(started),
+                    // Spotify won't let this account play it, so it's found on YouTube below.
+                    Err(message) if message == crate::spotify_account::REFUSED => None,
                     Err(message) => {
                         let _ = events.send(VoiceEvent::TrackFailed(message));
                         return;
                     }
                 };
+                if let Some((play, info)) = started {
                 let input: Input = RawAdapter::new(play.reader(), SpotifyPlay::SAMPLE_RATE, SpotifyPlay::CHANNELS).into();
                 let handle = driver.lock().await.play_input(input);
                 let _ = handle.set_volume(volume);
@@ -146,8 +150,9 @@ impl Connection for SongbirdConnection {
                     spotify_play.lock().unwrap().take();
                 }
                 return;
+                }
             }
-            // Without one, its songs play from YouTube.
+            // Without one, or when Spotify refuses, its songs play from YouTube.
             let spotify = match &source {
                 Source::Link(url) if crate::spotify::is_spotify(url) => match async { let song = crate::spotify::look_up(&http, url).await?; let video = crate::spotify::find_on_youtube(&song).await?; Ok::<_, String>((song, video)) }.await {
                     Ok(found) => Some(found),

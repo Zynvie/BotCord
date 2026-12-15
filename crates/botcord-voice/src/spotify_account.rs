@@ -66,6 +66,17 @@ fn account() -> Result<&'static Account, String> {
 }
 
 /// Whether a Spotify account is connected.
+/// What `play` answers when Spotify won't send a song's audio key, which it does
+/// for accounts it no longer lets librespot play on (librespot issue #1649).
+pub const REFUSED: &str = "Spotify refused to send this song's audio.";
+
+static WAS_REFUSED: AtomicBool = AtomicBool::new(false);
+
+/// Whether Spotify has refused a song since BotCord started, so its songs come from YouTube.
+pub fn refused() -> bool {
+    WAS_REFUSED.load(Ordering::Relaxed)
+}
+
 pub fn connected() -> bool {
     ACCOUNT.get().is_some_and(|account| account.saved.load(Ordering::Relaxed))
 }
@@ -154,7 +165,7 @@ pub async fn disconnect() {
 }
 
 /// The logged-in session, logging in again with the saved login if needed.
-async fn session() -> Result<Session, String> {
+pub(crate) async fn session() -> Result<Session, String> {
     let account = account()?;
     let mut slot = account.session.lock().await;
     if let Some(session) = &*slot
@@ -385,7 +396,10 @@ pub async fn play(url: &str) -> Result<(SpotifyPlay, TrackInfo), String> {
         while let Some(event) = events.recv().await {
             match event {
                 PlayerEvent::Playing { .. } => return Ok(()),
-                PlayerEvent::Unavailable { .. } => return Err("Spotify can't play that song here.".to_owned()),
+                PlayerEvent::Unavailable { .. } => {
+                    WAS_REFUSED.store(true, Ordering::Relaxed);
+                    return Err(REFUSED.to_owned());
+                }
                 PlayerEvent::EndOfTrack { .. } => return Err("Spotify stopped before the song started.".to_owned()),
                 _ => {}
             }

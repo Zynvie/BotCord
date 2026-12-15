@@ -56,15 +56,32 @@ pub struct Avatar {
     size: Pixels,
     /// A frame drawn over it, a little bigger than the picture.
     decoration: Option<SharedString>,
+    motion: Motion,
+}
+
+/// When an animated decoration moves. Like Discord, still unless you're
+/// looking at that person.
+#[derive(Clone, Default)]
+pub enum Motion {
+    #[default]
+    Still,
+    Always,
+    /// While the element in this hover group is hovered.
+    OnHover(SharedString),
 }
 
 impl Avatar {
     pub fn new(url: impl Into<SharedString>, name: impl Into<SharedString>, seed: u64) -> Self {
-        Self { url: url.into(), name: name.into(), seed, size: px(40.), decoration: None }
+        Self { url: url.into(), name: name.into(), seed, size: px(40.), decoration: None, motion: Motion::Still }
     }
 
     pub fn decoration(mut self, url: Option<impl Into<SharedString>>) -> Self {
         self.decoration = url.map(Into::into);
+        self
+    }
+
+    pub fn motion(mut self, motion: Motion) -> Self {
+        self.motion = motion;
         self
     }
 
@@ -103,13 +120,26 @@ impl RenderOnce for Avatar {
             .with_loading(fallback.clone())
             .with_fallback(fallback);
         let Some(decoration) = self.decoration else { return picture.into_any_element() };
-        div()
-            .relative()
-            .flex_none()
-            .size(size)
-            .child(picture)
+        let place = |image: Img| image.absolute().left(size * -0.1).top(size * -0.1).size(size * 1.2).object_fit(ObjectFit::Contain);
+        // Discord's plain link is the first frame; the moving one is fetched
+        // only once it's wanted.
+        let moving = |cx: &mut App| animated(&decoration, cx).map(|frames| place(img(ImageSource::Render(frames))).id(ElementId::Name(format!("decoration-{}", self.seed).into())));
+        let still = place(img(decoration.clone()));
+        let base = div().relative().flex_none().size(size).child(picture);
+        match self.motion {
+            Motion::Still => base.child(still).into_any_element(),
             // An id keeps its place in the animation between frames.
-            .child(img(animated(&decoration, cx).map_or_else(|| ImageSource::from(decoration), ImageSource::Render)).id(ElementId::Name(format!("decoration-{}", self.seed).into())).absolute().left(size * -0.1).top(size * -0.1).size(size * 1.2).object_fit(ObjectFit::Contain))
-            .into_any_element()
+            Motion::Always => match moving(cx) {
+                Some(moving) => base.child(moving).into_any_element(),
+                None => base.child(still).into_any_element(),
+            },
+            Motion::OnHover(group) => match moving(cx) {
+                Some(moving) => base
+                    .child(div().absolute().inset_0().group_hover(group.clone(), |style| style.invisible()).child(still))
+                    .child(div().absolute().inset_0().invisible().group_hover(group, |style| style.visible()).child(moving))
+                    .into_any_element(),
+                None => base.child(still).into_any_element(),
+            },
+        }
     }
 }

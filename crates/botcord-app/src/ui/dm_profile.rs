@@ -116,6 +116,7 @@ impl Render for DmProfile {
             self.session.read(cx).cache().and_then(|cache| cache.user(user).and_then(|cached| cached.public_flags))
         });
         let badges = members::badges(flags);
+        let decoration = self.session.read(cx).cache().and_then(|cache| botcord_core::names::cached_flair(cache, user)).and_then(|flair| flair.decoration);
         let created = messages::format_date(snowflake_micros(dm.user), &self.tz);
 
         div()
@@ -131,7 +132,7 @@ impl Render for DmProfile {
                 "dm-profile",
                 div()
                     .child(banner)
-                    .child(header(&dm, presence, &badges, cx))
+                    .child(header(&dm, presence, &badges, decoration, cx))
                     .child(
                         div()
                             .mx_4()
@@ -172,7 +173,7 @@ fn banner(dm: &DmChannel, account: Option<&User>, loading: bool, cx: &App) -> im
         .when_some(url, |this, url| this.child(img(url).absolute().inset_0().size_full().object_fit(ObjectFit::Cover)))
 }
 
-fn header(dm: &DmChannel, presence: Option<Presence>, badges: &[members::Badge], cx: &App) -> impl IntoElement + use<> {
+fn header(dm: &DmChannel, presence: Option<Presence>, badges: &[members::Badge], decoration: Option<String>, cx: &App) -> impl IntoElement + use<> {
     let c = cx.colors();
     let status = presence.and_then(profile::status_color);
     div()
@@ -191,7 +192,7 @@ fn header(dm: &DmChannel, presence: Option<Presence>, badges: &[members::Badge],
                     div()
                         .relative()
                         .size(px(AVATAR_SIZE))
-                        .child(Avatar::new(dm.avatar_url(160), dm.name.clone(), dm.user).size(px(AVATAR_SIZE)))
+                        .child(Avatar::new(dm.avatar_url(160), dm.name.clone(), dm.user).size(px(AVATAR_SIZE)).decoration(decoration).motion(super::avatar::Motion::Always))
                         .when_some(status, |this, color| {
                             this.child(
                                 div()

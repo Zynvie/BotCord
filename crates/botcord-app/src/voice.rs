@@ -565,6 +565,30 @@ impl VoiceModel {
         self.play(now, cx);
     }
 
+    /// Plays these songs, in order, in place of everything lined up.
+    pub fn play_all(&mut self, songs: Vec<(Source, Option<String>)>, cx: &mut Context<Self>) {
+        if songs.is_empty() {
+            return;
+        }
+        if let Some(connection) = &mut self.connection {
+            connection.stop();
+        }
+        self.queue.clear();
+        self.error = None;
+        let mut first = None;
+        for (source, name) in songs {
+            let now = self.queue.add_named(source, name);
+            first = first.or(now);
+        }
+        self.play(first, cx);
+    }
+
+    /// Adds one song to the end, named until it plays.
+    pub fn queue_named(&mut self, source: Source, name: Option<String>, cx: &mut Context<Self>) {
+        let now = self.queue.add_named(source, name);
+        self.play(now, cx);
+    }
+
     pub fn add_files(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
         for path in paths {
             self.add(Source::File(path), cx);

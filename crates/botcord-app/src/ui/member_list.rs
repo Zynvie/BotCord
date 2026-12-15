@@ -233,6 +233,7 @@ fn member_row(
         .child(
             div()
                 .id(("member-inner", member.id.get()))
+                .group("member")
                 .relative()
                 .size_full()
                 .flex()
@@ -319,7 +320,7 @@ fn avatar_with_status(member: &MemberEntry, decoration: Option<String>, cx: &App
         .relative()
         .flex_none()
         .size(px(32.))
-        .child(Avatar::new(member.avatar_url.clone(), member.name.clone(), member.id.get()).size(px(32.)).decoration(decoration))
+        .child(Avatar::new(member.avatar_url.clone(), member.name.clone(), member.id.get()).size(px(32.)).decoration(decoration).motion(super::avatar::Motion::OnHover("member".into())))
         .when_some(status, |this, color| {
             this.child(
                 div()
