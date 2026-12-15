@@ -49,6 +49,9 @@ pub fn run(options: RunOptions) {
             theme::apply_to_components(&colors, cx);
             cx.set_global(colors);
             settings::AppSettings::load(cx);
+            if let Some(dir) = botcord_core::config_dir() {
+                botcord_voice::spotify_account::init(dir.join("spotify"));
+            }
             cx.set_global(voice_engine.clone().map_or_else(voice::VoiceEngine::songbird, voice::VoiceEngine));
             ui::devtools::init(cx);
 

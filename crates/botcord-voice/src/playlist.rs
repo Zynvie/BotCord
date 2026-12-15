@@ -1,5 +1,5 @@
 //! Links to many songs: YouTube and SoundCloud playlists through yt-dlp,
-//! Spotify albums and playlists through their pages.
+//! Spotify albums and playlists through the connected Spotify account.
 
 use crate::{Source, spotify};
 
@@ -60,8 +60,8 @@ fn read_ytdlp(json: &str, url: &str) -> Result<Vec<Entry>, String> {
 }
 
 async fn spotify_list(url: &str) -> Result<Vec<Entry>, String> {
-    let songs = spotify::list(&reqwest::Client::new(), url).await?;
-    Ok(songs.into_iter().map(|(link, name)| Entry { source: Source::Link(link), name: Some(name) }).collect())
+    let songs = crate::spotify_account::list(url).await?;
+    Ok(songs.into_iter().map(|(link, name)| Entry { source: Source::Link(link), name }).collect())
 }
 
 #[cfg(test)]

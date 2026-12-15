@@ -253,5 +253,5 @@ fn icon_button(id: &'static str, icon: IconName, hover: Hsla, color: Hsla) -> St
 /// Hovering in the panel darkens, since the panel is lighter than the
 /// sidebars around it and their hover color barely shows on it.
 fn panel_hover(c: &crate::theme::Colors) -> Hsla {
-    c.base.opacity(0.55)
+    c.base.opacity(0.25)
 }

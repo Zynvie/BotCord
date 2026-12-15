@@ -20,7 +20,7 @@ use songbird::{
 };
 use tokio::{runtime::Handle, sync::{Mutex, mpsc::UnboundedSender}};
 
-use crate::{Connection, ConnectionInfo, Engine, MicFeed, Playback, Source, TrackInfo, VoiceEvent};
+use crate::{spotify_account::SpotifyPlay, Connection, ConnectionInfo, Engine, MicFeed, Playback, Source, TrackInfo, VoiceEvent};
 
 /// How many 20ms ticks of silence before someone stops showing as talking,
 /// so a lost packet or a short breath doesn't make the ring flicker.
@@ -52,6 +52,7 @@ impl Engine for SongbirdEngine {
             driver,
             events,
             track: Arc::default(),
+            spotify: Arc::default(),
             generation: Arc::default(),
             volume: 1.0,
             mic: None,
@@ -72,6 +73,8 @@ struct SongbirdConnection {
     driver: Arc<Mutex<Driver>>,
     events: UnboundedSender<VoiceEvent>,
     track: Arc<StdMutex<Option<TrackHandle>>>,
+    /// The Spotify song playing, when it's one.
+    spotify: Arc<StdMutex<Option<SpotifyPlay>>>,
     /// Counts plays and stops, so a stopped track's events are dropped.
     generation: Arc<AtomicU64>,
     volume: f32,
@@ -111,9 +114,40 @@ impl Connection for SongbirdConnection {
         if let Some(old) = self.track.lock().unwrap().take() {
             let _ = old.stop();
         }
-        let (driver, events, track, current, http, volume) = (self.driver.clone(), self.events.clone(), self.track.clone(), self.generation.clone(), self.http.clone(), self.volume);
+        self.spotify.lock().unwrap().take();
+        let (driver, events, track, current, http, volume, spotify_play) = (self.driver.clone(), self.events.clone(), self.track.clone(), self.generation.clone(), self.http.clone(), self.volume, self.spotify.clone());
         self.runtime.spawn(async move {
-            // Spotify's audio is locked, so its songs play from YouTube.
+            // With a Spotify account connected, Spotify plays its own songs.
+            if let Source::Link(url) = &source
+                && crate::spotify::is_spotify(url)
+                && crate::spotify_account::connected()
+            {
+                let started = crate::spotify_account::play(url).await;
+                if current.load(Ordering::SeqCst) != generation {
+                    return;
+                }
+                let (play, info) = match started {
+                    Ok(started) => started,
+                    Err(message) => {
+                        let _ = events.send(VoiceEvent::TrackFailed(message));
+                        return;
+                    }
+                };
+                let input: Input = RawAdapter::new(play.reader(), SpotifyPlay::SAMPLE_RATE, SpotifyPlay::CHANNELS).into();
+                let handle = driver.lock().await.play_input(input);
+                let _ = handle.set_volume(volume);
+                for (event, kind) in [(TrackEvent::Playable, TrackKind::Started(info.clone())), (TrackEvent::End, TrackKind::Ended), (TrackEvent::Error, TrackKind::Failed)] {
+                    let _ = handle.add_event(Event::Track(event), TrackHandler { events: events.clone(), generation, current: current.clone(), kind });
+                }
+                *track.lock().unwrap() = Some(handle);
+                *spotify_play.lock().unwrap() = Some(play);
+                // Stopped while it was being put in place.
+                if current.load(Ordering::SeqCst) != generation {
+                    spotify_play.lock().unwrap().take();
+                }
+                return;
+            }
+            // Without one, its songs play from YouTube.
             let spotify = match &source {
                 Source::Link(url) if crate::spotify::is_spotify(url) => match async { let song = crate::spotify::look_up(&http, url).await?; let video = crate::spotify::find_on_youtube(&song).await?; Ok::<_, String>((song, video)) }.await {
                     Ok(found) => Some(found),
@@ -163,12 +197,18 @@ impl Connection for SongbirdConnection {
     }
 
     fn pause(&mut self) {
+        if let Some(play) = &*self.spotify.lock().unwrap() {
+            play.pause();
+        }
         if let Some(track) = &*self.track.lock().unwrap() {
             let _ = track.pause();
         }
     }
 
     fn resume(&mut self) {
+        if let Some(play) = &*self.spotify.lock().unwrap() {
+            play.resume();
+        }
         if let Some(track) = &*self.track.lock().unwrap() {
             let _ = track.play();
         }
@@ -179,9 +219,16 @@ impl Connection for SongbirdConnection {
         if let Some(track) = self.track.lock().unwrap().take() {
             let _ = track.stop();
         }
+        self.spotify.lock().unwrap().take();
     }
 
     fn seek(&mut self, to: std::time::Duration) {
+        // Spotify's songs seek in Spotify; the call just plays on.
+        if let Some(play) = &*self.spotify.lock().unwrap() {
+            play.seek(to);
+            let _ = self.events.send(VoiceEvent::Seeked(to));
+            return;
+        }
         let Some(track) = self.track.lock().unwrap().clone() else { return };
         let (events, generation, current) = (self.events.clone(), self.generation.load(Ordering::SeqCst), self.generation.clone());
         self.runtime.spawn(async move {

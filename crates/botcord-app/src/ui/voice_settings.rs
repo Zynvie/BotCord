@@ -310,5 +310,64 @@ pub fn render(recording: bool, record: impl Fn(bool, &mut App) + 'static, cx: &A
                             .child("Speak to see the level: green sends, yellow stays quiet. Move the knob to where only your voice goes past it."),
                     ),
             )
-        })
+        })        .child(div().h(px(1.)).bg(c.border))
+        .child(spotify(cx))
+}
+
+/// Connecting a Spotify Premium account, so Spotify links play Spotify's own
+/// audio, albums and playlists included.
+fn spotify(cx: &App) -> impl IntoElement {
+    let c = cx.colors();
+    let voice = cx.try_global::<AppVoice>().map(|voice| voice.0.clone());
+    let (connecting, error) = voice.as_ref().map(|voice| { let voice = voice.read(cx); (voice.spotify_connecting, voice.spotify_error.clone()) }).unwrap_or_default();
+    let connected = botcord_voice::spotify_account::connected();
+    let (label, about) = if connected {
+        ("Disconnect", "Connected. Spotify links play from Spotify itself, albums and playlists too.")
+    } else if connecting {
+        ("Connecting…", "Log in on the page that opened in your browser, then come back.")
+    } else {
+        ("Connect", "Without it, Spotify songs are matched on YouTube, which can pick the wrong one, and albums and playlists can't play.")
+    };
+    div()
+        .child(heading("SPOTIFY", cx))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(16.))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .child(div().text_size(px(16.)).text_color(c.text).child("Spotify Premium"))
+                        .child(div().mt(px(4.)).text_size(px(14.)).text_color(c.text_muted).child(about)),
+                )
+                .child(
+                    div()
+                        .id("spotify-connect")
+                        .flex_none()
+                        .h(px(38.))
+                        .px(px(16.))
+                        .flex()
+                        .items_center()
+                        .rounded(px(8.))
+                        .bg(if connected { c.selected } else { rgb(0x1db954).into() })
+                        .text_color(if connected { c.text } else { white() })
+                        .text_size(px(14.))
+                        .font_weight(FontWeight::MEDIUM)
+                        .when(!connecting, |this| this.cursor_pointer().hover(|style| style.opacity(0.85)))
+                        .when(connecting, |this| this.opacity(0.6))
+                        .on_click(move |_, _, cx| {
+                            let Some(voice) = &voice else { return };
+                            if connected {
+                                voice.update(cx, |voice, cx| voice.disconnect_spotify(cx));
+                            } else if !connecting {
+                                voice.update(cx, |voice, cx| voice.connect_spotify(cx));
+                            }
+                        })
+                        .child(label),
+                ),
+        )
+        .when_some(error, |this, error| this.child(div().mt(px(8.)).text_size(px(13.)).text_color(c.danger).child(error)))
+        .child(div().mt(px(8.)).text_size(px(12.)).text_color(c.text_muted).child("BotCord logs in like Spotify's desktop app does, through librespot. This isn't approved by Spotify."))
 }

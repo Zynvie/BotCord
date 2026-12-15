@@ -58,8 +58,10 @@ impl VoicePlayer {
         let jump = cx.new(|cx| InputState::new(window, cx).placeholder("1:23"));
         let subscriptions = vec![
             cx.subscribe_in(&link, window, |this, _, event: &InputEvent, window, cx| {
-                if let InputEvent::PressEnter { .. } = event {
-                    this.add_link(window, cx);
+                match event {
+                    InputEvent::PressEnter { .. } => this.add_link(window, cx),
+                    InputEvent::Change => cx.notify(),
+                    _ => {}
                 }
             }),
             cx.subscribe_in(&jump, window, |this, _, event: &InputEvent, window, cx| match event {
@@ -325,6 +327,10 @@ impl Render for VoicePlayer {
         let error = voice.error.clone();
         let opening = voice.opening_lists > 0;
         let link_empty = self.link.read(cx).value().trim().is_empty();
+        // Without a Spotify account, Spotify songs are a guess from YouTube.
+        let spotify_link = |source: &Source| matches!(source, Source::Link(url) if botcord_voice::spotify::is_spotify(url));
+        let guessing = !botcord_voice::spotify_account::connected()
+            && (botcord_voice::spotify::is_spotify(self.link.read(cx).value().trim()) || voice.queue.current.as_ref().is_some_and(|track| spotify_link(&track.source)));
         let room = window.viewport_size().height - px(super::left_column_bottom_space(cx)) - px(48.);
 
         let popout = div()
@@ -369,6 +375,22 @@ impl Render for VoicePlayer {
             .child(div().px_3().pt_2().child(controls))
             .when(opening, |this| this.child(div().px_4().pt_2().text_size(px(12.)).text_color(c.text_muted).child("Reading the playlist…")))
             .when_some(error, |this, error| this.child(div().px_4().pt_2().text_size(px(12.)).text_color(c.danger).child(error)))
+            .when(guessing, |this| {
+                this.child(
+                    div()
+                        .mx_4()
+                        .mt_2()
+                        .p_2()
+                        .flex()
+                        .gap_2()
+                        .rounded(px(6.))
+                        .bg(c.warning.opacity(0.12))
+                        .text_size(px(12.))
+                        .text_color(c.warning)
+                        .child(Icon::new(IconName::TriangleAlert).size(px(14.)).flex_none().mt(px(1.)))
+                        .child(div().flex_1().min_w_0().child("Without Spotify connected, Spotify songs are found on YouTube and might be the wrong one. Connect Spotify Premium in Settings → Voice & Audio to play the real song, and albums and playlists.")),
+                )
+            })
             .when(!upcoming.is_empty(), |this| {
                 this.child(div().px_4().pt_3().pb_1().text_size(px(12.)).font_weight(FontWeight::SEMIBOLD).text_color(c.text_muted).child(format!("UP NEXT — {}", upcoming.len())))
                     .child(div().id("player-queue").px_2().max_h(px(200.)).overflow_y_scroll().children(upcoming))

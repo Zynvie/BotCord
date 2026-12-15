@@ -1,7 +1,7 @@
-//! Spotify links. Spotify's audio is locked (DRM), so nothing outside its
-//! own apps can play it; like music bots, BotCord reads the song from
-//! Spotify's embed page and plays the same song from YouTube, picking the
-//! video whose length matches.
+//! Spotify links. With a Spotify Premium account connected, songs play from
+//! Spotify itself (see [`crate::spotify_account`]). Without one, BotCord
+//! reads the song from Spotify's embed page and plays the same song from
+//! YouTube, picking the video whose length matches, which can be wrong.
 
 use std::time::Duration;
 
@@ -42,21 +42,32 @@ pub fn is_spotify(url: &str) -> bool {
 }
 
 /// What a link is of, and its id: `("track", "4cOd…")`.
-fn kind_and_id(url: &str) -> Option<(String, String)> {
+pub(crate) fn kind_and_id(url: &str) -> Option<(String, String)> {
     let path = url.split("open.spotify.com/").nth(1)?;
     let path = path.split(['?', '#']).next()?;
     let mut parts = path.split('/').filter(|part| !part.is_empty() && !part.starts_with("intl-") && *part != "embed");
     Some((parts.next()?.to_owned(), parts.next()?.to_owned()))
 }
 
+/// Where a short link (spotify.link) goes; other links as they are.
+pub(crate) async fn follow(url: &str) -> Result<String, String> {
+    follow_with(&reqwest::Client::new(), url).await
+}
+
+async fn follow_with(http: &reqwest::Client, url: &str) -> Result<String, String> {
+    let url = url.trim();
+    if url.contains("open.spotify.com/") {
+        return Ok(url.to_owned());
+    }
+    let response = http.get(url).header("User-Agent", USER_AGENT).send().await.map_err(|error| format!("Couldn't reach Spotify: {error}"))?;
+    Ok(response.url().to_string())
+}
+
 /// The embed page's data about what a link is of. Short links are followed
 /// to the page they stand for first.
 async fn entity(http: &reqwest::Client, url: &str) -> Result<(String, Value), String> {
     let unreachable = |error: reqwest::Error| format!("Couldn't reach Spotify: {error}");
-    let mut url = url.trim().to_owned();
-    if !url.contains("open.spotify.com/") {
-        url = http.get(&url).header("User-Agent", USER_AGENT).send().await.map_err(unreachable)?.url().to_string();
-    }
+    let url = follow_with(http, url).await?;
     let (kind, id) = kind_and_id(&url).ok_or("That Spotify link isn't a song, album or playlist.")?;
     let page = async { http.get(format!("https://open.spotify.com/embed/{kind}/{id}")).header("User-Agent", USER_AGENT).send().await?.error_for_status()?.text().await };
     let page = page.await.map_err(unreachable)?;
@@ -83,28 +94,6 @@ pub async fn look_up(http: &reqwest::Client, url: &str) -> Result<Song, String> 
         },
         artist: artists.into_iter().next(),
     })
-}
-
-/// The songs of an album or playlist: links to them, and their names.
-/// Spotify's embed page lists up to the first 100.
-pub async fn list(http: &reqwest::Client, url: &str) -> Result<Vec<(String, String)>, String> {
-    let (_, entity) = entity(http, url).await?;
-    let songs: Vec<(String, String)> = entity["trackList"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter(|track| track["isPlayable"].as_bool() != Some(false))
-        .filter_map(|track| {
-            let id = track["uri"].as_str()?.strip_prefix("spotify:track:")?;
-            let title = track["title"].as_str()?;
-            let name = match track["subtitle"].as_str().map(|artists| artists.replace('\u{a0}', " ")) {
-                Some(artists) if !artists.is_empty() => format!("{title} · {artists}"),
-                _ => title.to_owned(),
-            };
-            Some((format!("https://open.spotify.com/track/{id}"), name))
-        })
-        .collect();
-    if songs.is_empty() { Err("Couldn't find any songs there on Spotify.".into()) } else { Ok(songs) }
 }
 
 /// One YouTube search result.

@@ -41,6 +41,10 @@ pub struct VoiceModel {
     pub volume: f32,
     /// Why the last track or connection failed, until the next one works.
     pub error: Option<SharedString>,
+    /// Logging in to Spotify in the browser.
+    pub spotify_connecting: bool,
+    /// Why connecting Spotify failed.
+    pub spotify_error: Option<SharedString>,
     muted: bool,
     events: Option<Task<()>>,
     ticker: Option<Task<()>>,
@@ -116,6 +120,8 @@ impl VoiceModel {
             opening_lists: 0,
             volume: 1.0,
             error: None,
+            spotify_connecting: false,
+            spotify_error: None,
             muted: false,
             events: None,
             ticker: None,
@@ -495,6 +501,35 @@ impl VoiceModel {
             connection.play(source);
         }
         cx.notify();
+    }
+
+    /// Connects a Spotify Premium account by logging in in the browser.
+    pub fn connect_spotify(&mut self, cx: &mut Context<Self>) {
+        self.spotify_connecting = true;
+        self.spotify_error = None;
+        cx.notify();
+        let login = session::runtime().spawn(botcord_voice::spotify_account::connect());
+        cx.spawn(async move |this, cx| {
+            let login = login.await.unwrap_or_else(|_| Err("The Spotify login stopped.".into()));
+            let _ = this.update(cx, |this, cx| {
+                this.spotify_connecting = false;
+                this.spotify_error = login.err().map(Into::into);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn disconnect_spotify(&mut self, cx: &mut Context<Self>) {
+        let forget = session::runtime().spawn(botcord_voice::spotify_account::disconnect());
+        cx.spawn(async move |this, cx| {
+            let _ = forget.await;
+            let _ = this.update(cx, |this, cx| {
+                this.spotify_error = None;
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     /// Adds to the queue, playing it if nothing is.
