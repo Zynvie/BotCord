@@ -31,6 +31,8 @@ pub struct Author {
     pub bot: bool,
     /// A bot Discord has verified, shown with a check in its APP tag.
     pub verified: bool,
+    /// Their server tag and picture frame, as sent with the message.
+    pub flair: Option<Box<crate::names::Flair>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -198,7 +200,8 @@ fn author(message: &Message) -> Author {
         (Some(hash), Some(guild)) => member_avatar_url(guild, user.id, hash, 128),
         _ => avatar_url(user.id, user.avatar, 128),
     };
-    Author { id: user.id, name, avatar_url, bot: user.bot, verified: crate::members::verified_bot(user) }
+    let flair = crate::names::Flair::of(user, member.and_then(|member| member.avatar_decoration_data.as_ref())).boxed();
+    Author { id: user.id, name, avatar_url, bot: user.bot, verified: crate::members::verified_bot(user), flair }
 }
 
 /// An emoji a message was reacted with.
@@ -966,7 +969,7 @@ mod tests {
         ChatMessage {
             id: Id::new(1),
             channel_id: Id::new(1),
-            author: Author { id: Id::new(author), name: "someone".into(), avatar_url: String::new(), bot: false, verified: false },
+            author: Author { id: Id::new(author), name: "someone".into(), avatar_url: String::new(), bot: false, verified: false, flair: Default::default() },
             body: Body::Text("hi".into()),
             timestamp,
             edited: false,

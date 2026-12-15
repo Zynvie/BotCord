@@ -788,7 +788,7 @@ impl SessionModel {
                 if !new.forum && !content.trim().is_empty()
                     && let Status::Ready(user) = &this.status
                 {
-                    let author = Author { id: Id::new(user.id), name: user.name.clone(), avatar_url: user.avatar_url(64), bot: true, verified: user.verified };
+                    let author = Author { id: Id::new(user.id), name: user.name.clone(), avatar_url: user.avatar_url(64), bot: true, verified: user.verified, flair: Default::default() };
                     let outgoing = Outgoing { content, reply: None, uploads: Vec::new(), stickers: Vec::new() };
                     this.messages.update(cx, |messages, cx| {
                         messages.start_empty(thread.id);

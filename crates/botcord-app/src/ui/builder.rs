@@ -211,6 +211,7 @@ impl MessageBuilder {
                         avatar_url: botcord_core::messages::avatar_url(message.author.id, message.author.avatar, 128),
                         bot: true,
                         verified: false,
+                        flair: Default::default(),
                     };
                     Some((id.to_string(), author))
                 });
@@ -652,7 +653,7 @@ impl MessageBuilder {
     fn preview_message(&self, cx: &App) -> Option<Rc<ChatMessage>> {
         let channel = self.channel?;
         let Status::Ready(user) = &self.session.read(cx).status else { return None };
-        let author = self.hook_author().unwrap_or_else(|| Author { id: Id::new(user.id), name: user.name.clone(), avatar_url: user.avatar_url(128), bot: true, verified: user.verified });
+        let author = self.hook_author().unwrap_or_else(|| Author { id: Id::new(user.id), name: user.name.clone(), avatar_url: user.avatar_url(128), bot: true, verified: user.verified, flair: Default::default() });
         let (embeds, components) = self.draft.preview();
         Some(Rc::new(ChatMessage {
             id: self.editing.unwrap_or(Id::new(1)),

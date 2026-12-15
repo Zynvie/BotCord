@@ -31,6 +31,7 @@ pub mod members;
 pub mod message_actions;
 pub mod messages;
 pub mod mutes;
+pub mod names;
 pub mod notices;
 pub mod places;
 pub mod polls;

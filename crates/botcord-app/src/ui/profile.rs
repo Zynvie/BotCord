@@ -544,6 +544,7 @@ impl ProfilePopout {
 
     fn render_body(&self, profile: &Profile, opened: &Opened, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let c = cx.colors();
+        let flair = self.session.read(cx).cache().and_then(|cache| botcord_core::names::cached_flair(cache, profile.id)).unwrap_or_default();
 
         // Offline is a hollow gray ring, like Discord's.
         let status = profile.presence.map(|presence| match status_color(presence) {
@@ -559,7 +560,7 @@ impl ProfilePopout {
             .flex()
             .items_center()
             .justify_center()
-            .child(Avatar::new(profile.avatar_url.clone(), profile.name.clone(), profile.id.get()).size(px(AVATAR_SIZE)))
+            .child(Avatar::new(profile.avatar_url.clone(), profile.name.clone(), profile.id.get()).size(px(AVATAR_SIZE)).decoration(flair.decoration.clone()))
             .when_some(status, |this, dot| {
                 this.child(
                     div()
@@ -603,7 +604,8 @@ impl ProfilePopout {
             .items_center()
             .gap(px(6.))
             .child(div().min_w_0().truncate().text_size(px(20.)).line_height(px(24.)).font_weight(FontWeight::BOLD).child(profile.name.clone()))
-            .when(profile.bot, |this| this.child(super::member_list::app_tag(profile.verified, ("profile-app-tag", profile.id.get()))));
+            .when(profile.bot, |this| this.child(super::member_list::app_tag(profile.verified, ("profile-app-tag", profile.id.get()))))
+            .when_some(flair.tag.as_ref(), |this, tag| this.child(super::names::server_tag(tag, ("profile-server-tag", profile.id.get()), cx)));
 
         div()
             .relative()

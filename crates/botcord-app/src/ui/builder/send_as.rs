@@ -176,7 +176,7 @@ impl MessageBuilder {
             .map(str::to_owned)
             .or_else(|| hook.avatar_url())
             .unwrap_or_else(|| "https://cdn.discordapp.com/embed/avatars/0.png".to_owned());
-        Some(Author { id: Id::new(hook.id.parse().unwrap_or(1)), name, avatar_url: avatar, bot: true, verified: false })
+        Some(Author { id: Id::new(hook.id.parse().unwrap_or(1)), name, avatar_url: avatar, bot: true, verified: false, flair: Default::default() })
     }
 
     pub(super) fn render_send_as(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {

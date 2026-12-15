@@ -19,11 +19,18 @@ pub struct Avatar {
     /// Picks the fallback color, so one person always gets the same one.
     seed: u64,
     size: Pixels,
+    /// A frame drawn over it, a little bigger than the picture.
+    decoration: Option<SharedString>,
 }
 
 impl Avatar {
     pub fn new(url: impl Into<SharedString>, name: impl Into<SharedString>, seed: u64) -> Self {
-        Self { url: url.into(), name: name.into(), seed, size: px(40.) }
+        Self { url: url.into(), name: name.into(), seed, size: px(40.), decoration: None }
+    }
+
+    pub fn decoration(mut self, url: Option<impl Into<SharedString>>) -> Self {
+        self.decoration = url.map(Into::into);
+        self
     }
 
     pub fn size(mut self, size: Pixels) -> Self {
@@ -52,13 +59,21 @@ impl RenderOnce for Avatar {
                 .into_any_element()
         };
 
-        img(self.url)
+        let picture = img(self.url)
             .size(size)
             .flex_none()
             .rounded_full()
             .overflow_hidden()
             .object_fit(ObjectFit::Cover)
             .with_loading(fallback.clone())
-            .with_fallback(fallback)
+            .with_fallback(fallback);
+        let Some(decoration) = self.decoration else { return picture.into_any_element() };
+        div()
+            .relative()
+            .flex_none()
+            .size(size)
+            .child(picture)
+            .child(img(decoration).absolute().left(size * -0.1).top(size * -0.1).size(size * 1.2).object_fit(ObjectFit::Contain))
+            .into_any_element()
     }
 }

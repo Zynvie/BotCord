@@ -1453,6 +1453,7 @@ fn voice_token(json: &str) -> Option<String> {
 }
 
 pub fn parse_event(json: String) -> Result<Option<Event>, twilight_gateway::error::ReceiveMessageError> {
+    crate::names::scan(&json);
     let stickers = json.contains("\"GUILD_STICKERS_UPDATE\"").then(|| json.clone());
     match twilight_gateway::parse(json, EventTypeFlags::all())? {
         Some(event) => Ok(Some(event.into())),

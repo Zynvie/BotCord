@@ -605,7 +605,7 @@ impl ChatView {
         // key should start it again.
         self.typing_sent = None;
         let Status::Ready(user) = &self.session.read(cx).status else { return };
-        let author = Author { id: Id::new(user.id), name: user.name.clone(), avatar_url: user.avatar_url(128), bot: true, verified: user.verified };
+        let author = Author { id: Id::new(user.id), name: user.name.clone(), avatar_url: user.avatar_url(128), bot: true, verified: user.verified, flair: Default::default() };
         let content = self.with_emoji(content, cx);
         let reply = self.replying.take().map(|replying| {
             let original = &replying.message;
@@ -1703,7 +1703,7 @@ impl MessagesView {
             let owner = thread.as_ref().and_then(|thread| thread.owner).map(|owner| {
                 let cached = model.cache().and_then(|cache| cache.user(owner).map(|user| (user.name.clone(), user.global_name.clone(), user.avatar, user.bot, members::verified_bot(&user))));
                 let (name, global, avatar, bot, verified) = cached.unwrap_or_else(|| ("Someone".into(), None, None, false, false));
-                let author = Author { id: owner, name: global.unwrap_or(name), avatar_url: messages::avatar_url(owner, avatar, 64), bot, verified };
+                let author = Author { id: owner, name: global.unwrap_or(name), avatar_url: messages::avatar_url(owner, avatar, 64), bot, verified, flair: Default::default() };
                 look(&author, self.guild, &self.session, cx)
             });
             ThreadIntro { name: channel.name.clone().into(), parent: parent_channel.map(|(name, _)| name.into()), forum, tags, owner }
@@ -2530,7 +2530,7 @@ fn message_row(
     let avatar_top = if reply.is_some() { px(4.) + px(REPLY_HEIGHT) } else { px(4.) };
     div().pt_4().child(
         row.child(open_profile(div().id(("author-avatar", id)).absolute().left_4().top(avatar_top)).child(
-            Avatar::new(author_look.avatar_url.clone(), author_look.name.clone(), author.id.get()),
+            Avatar::new(author_look.avatar_url.clone(), author_look.name.clone(), author.id.get()).decoration(author_look.flair.decoration.clone()),
         ))
         .children(reply)
         .child(
@@ -2544,8 +2544,10 @@ fn message_row(
                         .font_weight(FontWeight::MEDIUM)
                         .when_some(author_look.color, |this, color| this.text_color(color))
                         .hover(|this| this.underline())
-                        .child(author_look.name.clone()),
+                        .child(super::names::name_text(author_look.name.clone(), author_look.colors)),
                 )
+                .when_some(author_look.icon.as_ref(), |this, icon| this.child(super::names::role_icon(icon, px(20.), ("message-role-icon", id))))
+                .when_some(author_look.flair.tag.as_ref(), |this, tag| this.child(super::names::server_tag(tag, ("message-server-tag", id), cx)))
                 .when(author.bot, |this| this.child(super::member_list::app_tag(author.verified, ("message-app-tag", message.id.get()))))
                 .child(timestamp(messages::format_timestamp(message.timestamp, now, tz), cx)),
         )
@@ -2929,18 +2931,31 @@ pub struct Look {
     pub name: SharedString,
     pub avatar_url: SharedString,
     pub color: Option<Hsla>,
+    /// Their role's colors, for a gradient.
+    pub colors: Option<botcord_core::names::NameColors>,
+    pub icon: Option<botcord_core::names::RoleIcon>,
+    pub flair: botcord_core::names::Flair,
 }
 
 /// The author's nickname, server picture and role color from the cache,
 /// falling back to what came with the message: fetched history doesn't say
 /// who's a member of what.
 pub fn look(author: &Author, guild: Option<Id<GuildMarker>>, session: &Entity<SessionModel>, cx: &App) -> Look {
-    let cached = guild.zip(session.read(cx).cache()).and_then(|(guild, cache)| members::author_look(cache, guild, author.id, 128));
+    let model = session.read(cx);
+    let cached = guild.zip(model.cache()).and_then(|(guild, cache)| members::author_look(cache, guild, author.id, 128));
     let cached = cached.as_ref();
     Look {
         name: cached.and_then(|look| look.name.clone()).unwrap_or_else(|| author.name.clone()).into(),
         avatar_url: cached.and_then(|look| look.avatar_url.clone()).unwrap_or_else(|| author.avatar_url.clone()).into(),
         color: cached.and_then(|look| look.color).map(|color| rgb(color).into()),
+        colors: guild.zip(model.cache()).and_then(|(guild, cache)| botcord_core::names::name_colors(cache, guild, author.id)),
+        icon: guild.zip(model.cache()).and_then(|(guild, cache)| botcord_core::names::role_icon(cache, guild, author.id)),
+        flair: author
+            .flair
+            .as_deref()
+            .cloned()
+            .or_else(|| model.cache().and_then(|cache| botcord_core::names::cached_flair(cache, author.id)))
+            .unwrap_or_default(),
     }
 }
 
@@ -3423,7 +3438,7 @@ fn command_line(command: &UsedCommand, message: &ChatMessage, context: &RowConte
         .border_t_2()
         .rounded_tl(px(6.))
         .border_color(c.text_muted.opacity(0.4));
-    let author = Author { id: command.user, name: command.user_name.clone(), avatar_url: command.avatar_url.clone(), bot: false, verified: false };
+    let author = Author { id: command.user, name: command.user_name.clone(), avatar_url: command.avatar_url.clone(), bot: false, verified: false, flair: Default::default() };
     let user_look = look(&author, context.guild, &context.session, cx);
     let name = if command.slash { format!("/{}", command.name) } else { command.name.clone() };
     div()

@@ -219,6 +219,12 @@ fn member_row(
     let user = member.id;
     let offline = member.presence == Some(Presence::Offline);
     let name_color = member.color.map_or(c.text_muted, |color| rgb(color).into());
+    let model = session.read(cx);
+    let cache = model.cache();
+    let colors = guild.zip(cache).and_then(|(guild, cache)| botcord_core::names::name_colors(cache, guild, user));
+    let icon = guild.zip(cache).and_then(|(guild, cache)| botcord_core::names::role_icon(cache, guild, user));
+    let flair = cache.and_then(|cache| botcord_core::names::cached_flair(cache, user)).unwrap_or_default();
+    let plate = botcord_core::names::nameplate(user);
 
     div()
         .id(("member", index))
@@ -227,6 +233,7 @@ fn member_row(
         .child(
             div()
                 .id(("member-inner", member.id.get()))
+                .relative()
                 .size_full()
                 .flex()
                 .items_center()
@@ -252,7 +259,8 @@ fn member_row(
                         context_menu::open(menu.items(Vec::new(), cx), event.position, window, cx);
                     })
                 })
-                .child(avatar_with_status(member, cx))
+                .when_some(plate.as_ref(), |this, plate| this.child(super::names::nameplate(plate)))
+                .child(avatar_with_status(member, flair.decoration.clone(), cx))
                 .child(
                     div()
                         .flex_1()
@@ -273,8 +281,10 @@ fn member_row(
                                         .text_size(px(15.))
                                         .line_height(px(20.))
                                         .text_color(name_color)
-                                        .child(member.name.clone()),
+                                        .child(super::names::name_text(member.name.clone().into(), colors)),
                                 )
+                                .when_some(icon.as_ref(), |this, icon| this.child(super::names::role_icon(icon, px(16.), ("member-role-icon", user.get()))))
+                                .when_some(flair.tag.as_ref(), |this, tag| this.child(super::names::server_tag(tag, ("member-server-tag", user.get()), cx)))
                                 .when(member.bot, |this| this.child(app_tag(member.verified, ("member-app-tag", member.id.get())))),
                         )
                         .when_some(member.activity.as_ref(), |this, activity| this.child(activity_line(activity, cx))),
@@ -302,14 +312,14 @@ fn activity_line(activity: &members::ActivityLine, cx: &App) -> impl IntoElement
 }
 
 /// Their picture with a status dot cut into its bottom-right corner.
-fn avatar_with_status(member: &MemberEntry, cx: &App) -> impl IntoElement {
+fn avatar_with_status(member: &MemberEntry, decoration: Option<String>, cx: &App) -> impl IntoElement {
     let c = cx.colors();
     let status = member.presence.and_then(profile::status_color);
     div()
         .relative()
         .flex_none()
         .size(px(32.))
-        .child(Avatar::new(member.avatar_url.clone(), member.name.clone(), member.id.get()).size(px(32.)))
+        .child(Avatar::new(member.avatar_url.clone(), member.name.clone(), member.id.get()).size(px(32.)).decoration(decoration))
         .when_some(status, |this, color| {
             this.child(
                 div()

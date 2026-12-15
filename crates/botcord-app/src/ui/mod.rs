@@ -23,6 +23,7 @@ mod manage_accounts;
 mod member_list;
 mod menus;
 mod moderation_modal;
+mod names;
 mod polls;
 mod reactions_modal;
 mod dm_profile;
