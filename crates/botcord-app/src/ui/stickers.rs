@@ -245,7 +245,7 @@ fn decode_gif(bytes: &[u8]) -> Option<Arc<RenderImage>> {
 
 /// An animated PNG's frames, or its one picture if it isn't animated, as
 /// BGRA for GPUI.
-fn decode_apng(bytes: &[u8]) -> Option<Arc<RenderImage>> {
+pub(crate) fn decode_apng(bytes: &[u8]) -> Option<Arc<RenderImage>> {
     let decoder = PngDecoder::new(Cursor::new(bytes)).ok()?;
     let frames = if decoder.is_apng().ok()? {
         decoder.apng().ok()?.into_frames().collect_frames().ok()?

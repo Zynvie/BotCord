@@ -21,6 +21,12 @@ pub const GAMEPAD: &str = "botcord/gamepad.svg";
 /// depending on whatever sans-serif font the system has.
 pub const UI_FONT: &str = "Inter";
 
+/// Inter turns `->`, `<=` and the like into single symbols; text shows as
+/// typed instead.
+pub fn ui_font_features() -> gpui_kit::FontFeatures {
+    gpui_kit::FontFeatures(std::sync::Arc::new(vec![("calt".into(), 0), ("liga".into(), 0)]))
+}
+
 /// The font of the gap left in text where an emoji's picture goes: one
 /// empty character, U+E000, as wide as an emoji. `scripts/emoji-gap-font.py`
 /// makes it.

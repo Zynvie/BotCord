@@ -289,7 +289,7 @@ impl MessageBuilder {
         let id = uid(path, None);
         let color_text = color.map(core::format_color).unwrap_or_default();
         let color_input = self.line(id, "color", &color_text, "None", window, cx);
-        let swatch = div().size(px(18.)).flex_none().rounded(px(4.)).border_1().border_color(c.border).when_some(color, |this, color| this.bg(rgb(color)));
+        let swatch = self.color_swatch(id, color, &color_input, cx);
         let children: Vec<AnyElement> = (0..inside).map(|i| self.render_part((path.0, Some(i)), inside, window, cx)).collect();
         let this = cx.weak_entity();
         let container = path.0;
@@ -319,7 +319,7 @@ impl MessageBuilder {
             .bg(c.sidebar)
             .border_1()
             .border_color(c.border)
-            .child(div().w(px(4.)).flex_none().bg(color.map_or(c.border, |color| rgb(color).into())))
+            .child(div().w(px(4.)).flex_none().rounded_l(px(7.)).bg(color.map_or(c.border, |color| rgb(color).into())))
             .child(div().flex_1().min_w_0().p(px(12.)).flex().flex_col().gap(px(10.)).child(header).child(settings).children(children).child(div().flex().child(add)))
             .into_any_element()
     }

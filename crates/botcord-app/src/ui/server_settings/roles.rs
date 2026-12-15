@@ -765,7 +765,26 @@ impl ServerSettings {
                             .flex()
                             .flex_col()
                             .gap(px(4.))
-                            .child(div().h(px(66.)).rounded(px(6.)).bg(if draft.color == 0 { rgb(0x99aab5) } else { rgb(draft.color) }))
+                            .child({
+                                // Opens a picker, like Discord's custom color.
+                                let (entity, hex, color) = (entity.clone(), self.roles.hex.clone(), draft.color);
+                                div()
+                                    .id("role-custom-color")
+                                    .relative()
+                                    .h(px(66.))
+                                    .rounded(px(6.))
+                                    .bg(if draft.color == 0 { rgb(0x99aab5) } else { rgb(draft.color) })
+                                    .child(div().absolute().top(px(4.)).right(px(4.)).child(Icon::new(IconName::Pipette).size(px(14.)).text_color(white())))
+                                    .when(editable, |this| {
+                                        this.cursor_pointer().on_click(move |event, window, cx| {
+                                            let (entity, hex) = (entity.clone(), hex.clone());
+                                            crate::ui::color_picker::open(event.position() + point(px(0.), px(12.)), (color != 0).then_some(color), move |color, window, cx| {
+                                                hex.update(cx, |hex, cx| hex.set_value(format!("#{color:06X}"), window, cx));
+                                                entity.update(cx, |this, cx| this.change_draft(cx, |draft| draft.color = color)).ok();
+                                            }, window, cx);
+                                        })
+                                    })
+                            })
                             .child(Input::new(&self.roles.hex).h(px(28.)).disabled(!editable).aria_label("Custom color")),
                     )
                     .child(

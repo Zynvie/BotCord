@@ -222,6 +222,7 @@ impl Render for DevTools {
                 .rounded_bl(radii.bottom_left)
                 .rounded_br(radii.bottom_right)
                 .font_family(crate::assets::UI_FONT)
+                .font_features(crate::assets::ui_font_features())
                 .text_color(c.text)
                 .text_size(px(14.))
                 .child(super::title_bar::TitleBar::new("BotCord DevTools"))

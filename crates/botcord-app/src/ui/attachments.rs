@@ -588,7 +588,7 @@ fn card(
         .bg(c.card)
         .border_1()
         .border_color(c.border)
-        .child(div().flex_none().w(px(4.)).bg(bar))
+        .child(div().flex_none().w(px(4.)).rounded_l(px(3.)).bg(bar))
         .child(
             div()
                 .flex_1()

@@ -45,6 +45,7 @@ pub mod settings;
 mod title_bar;
 mod user_panel;
 mod voice_player;
+pub mod color_picker;
 mod soundboard;
 mod switcher;
 mod slider;
@@ -100,6 +101,7 @@ pub struct AppShell {
     polls: Entity<polls::PollModal>,
     builder: Entity<builder::MessageBuilder>,
     voice_player: Entity<voice_player::VoicePlayer>,
+    color_picker: Entity<color_picker::ColorPicker>,
     soundboard: Entity<soundboard::SoundboardPopover>,
     reactions: Entity<reactions_modal::ReactionsModal>,
     viewer: Entity<image_viewer::ImageViewer>,
@@ -180,6 +182,7 @@ impl AppShell {
         devtools::set_session(session.clone(), cx);
         cx.set_global(crate::session::AppSession(session.clone()));
         let voice_player = cx.new(|cx| voice_player::VoicePlayer::new(window, cx));
+        let color_picker = cx.new(color_picker::ColorPicker::new);
         let soundboard = cx.new(|cx| soundboard::SoundboardPopover::new(window, cx));
         crate::notifications::init(session.clone(), window.window_handle(), cx);
         cx.subscribe(&settings, |_, _, _: &settings::OpenDevTools, cx| devtools::open(cx)).detach();
@@ -188,7 +191,7 @@ impl AppShell {
             this.chat.update(cx, |chat, cx| chat.insert_mention(*user, window, cx));
         })
         .detach();
-        Self { session, login, chat, thread, members, dm_profile, profile, bot_profile, menu, settings, server_settings, delete, moderation, events, stage, polls, builder, voice_player, soundboard, reactions, viewer, links, new_dm, forward, switcher, channel_admin, add_account, manage_accounts, resize: None, last_press: None, title_mentions: 0, focus: cx.focus_handle() }
+        Self { session, login, chat, thread, members, dm_profile, profile, bot_profile, menu, settings, server_settings, delete, moderation, events, stage, polls, builder, voice_player, color_picker, soundboard, reactions, viewer, links, new_dm, forward, switcher, channel_admin, add_account, manage_accounts, resize: None, last_press: None, title_mentions: 0, focus: cx.focus_handle() }
     }
 }
 
@@ -251,6 +254,7 @@ impl Render for AppShell {
                 .rounded_br(radii.bottom_right)
                 .track_focus(&self.focus)
                 .font_family(crate::assets::UI_FONT)
+                .font_features(crate::assets::ui_font_features())
                 .text_color(c.text)
                 .text_size(px(14.))
                 // Ctrl +/-/0 zoom from anywhere, before a text box gets them.
@@ -299,7 +303,8 @@ impl Render for AppShell {
                 )
                 .child(self.profile.clone())
                 .child(self.bot_profile.clone())
-                .child(self.menu.clone()),
+                .child(self.menu.clone())
+                .child(self.color_picker.clone()),
         )
     }
 }

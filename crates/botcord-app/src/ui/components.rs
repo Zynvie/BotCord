@@ -100,7 +100,8 @@ fn block_element(block: &Block, message: &ChatMessage, context: &RowContext, cou
             let ix = BOXES + counter.boxes;
             let covered = *spoiler && !context.revealed.contains(&(id, ix));
             let inner = column(blocks, message, context, counter, cx);
-            let bar = color.map(|color| div().flex_none().w(px(4.)).bg(rgb(color)));
+            // Rounded itself: the box's clip is square, so its corners would stick out.
+            let bar = color.map(|color| div().flex_none().w(px(4.)).rounded_l(px(7.)).bg(rgb(color)));
             let body = div().flex_1().min_w_0().p_4().child(inner);
             let mut boxed = div()
                 .id(SharedString::from(format!("component-box-{id}-{ix}")))

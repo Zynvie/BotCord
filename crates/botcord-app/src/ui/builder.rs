@@ -379,6 +379,16 @@ impl MessageBuilder {
         input
     }
 
+    /// A color's swatch, opening a picker that fills in the hex box beside it.
+    fn color_swatch(&self, uid: u64, color: Option<u32>, input: &Entity<InputState>, cx: &mut Context<Self>) -> Stateful<Div> {
+        let (this, input) = (cx.weak_entity(), input.clone());
+        super::color_picker::swatch(ElementId::Name(format!("color-swatch-{uid}").into()), color, true, move |color, window, cx| {
+            let hex = core::format_color(color);
+            input.update(cx, |input, cx| input.set_value(hex.clone(), window, cx));
+            this.update(cx, |this, cx| this.set_text(uid, "color", hex, cx)).ok();
+        }, cx)
+    }
+
     /// Like [`Self::line`], for text that can run over several lines.
     fn area(&mut self, uid: u64, key: &'static str, value: &str, placeholder: &'static str, window: &mut Window, cx: &mut Context<Self>) -> Entity<TextareaState> {
         if let Some((input, _)) = self.areas.get(&(uid, key)) {
@@ -936,7 +946,7 @@ impl MessageBuilder {
             let thumbnail = self.line(uid, "thumbnail", &embed.thumbnail, "Picture link", window, cx);
             let footer = self.line(uid, "footer", &embed.footer, "Footer text", window, cx);
             let footer_icon = self.line(uid, "footer_icon", &embed.footer_icon, "Picture link", window, cx);
-            let swatch = div().size(px(18.)).flex_none().rounded(px(4.)).border_1().border_color(c.border).when_some(embed.color, |this, color| this.bg(rgb(color)));
+            let swatch = self.color_swatch(uid, embed.color, &color, cx);
             let fields: Vec<AnyElement> = (0..embed.fields.len()).map(|f| self.render_field(e, f, window, cx)).collect();
             let field_count = embed.fields.len();
             body = body
@@ -974,7 +984,7 @@ impl MessageBuilder {
             .bg(c.chat)
             .border_1()
             .border_color(c.border)
-            .child(div().w(px(4.)).flex_none().bg(bar))
+            .child(div().w(px(4.)).flex_none().rounded_l(px(7.)).bg(bar))
             .child(div().flex_1().min_w_0().p(px(12.)).flex().flex_col().gap(px(10.)).child(header).when(!collapsed, |this| this.child(body)))
             .into_any_element()
     }
