@@ -2,7 +2,11 @@
 //! a token librespot asks for: playlists, liked songs, saved albums, and
 //! search.
 
-use std::time::Duration;
+use std::{
+    collections::HashMap,
+    sync::{LazyLock, Mutex},
+    time::{Duration, Instant},
+};
 
 use serde_json::Value;
 
@@ -63,14 +67,63 @@ async fn token() -> Result<String, String> {
     spotify_account::web_token().await
 }
 
+/// How long the library and opened lists are kept before asking Spotify again.
+const KEEP: Duration = Duration::from_secs(10 * 60);
+
+static LIBRARY: Mutex<Option<(Instant, Vec<Collection>)>> = Mutex::new(None);
+/// Each opened list's songs, by its link, with when they were read.
+type Read = HashMap<String, (Instant, Vec<Song>)>;
+
+static SONGS: LazyLock<Mutex<Read>> = LazyLock::new(Mutex::default);
+
+fn remembered<T: Clone>(slot: &Mutex<Option<(Instant, T)>>) -> Option<T> {
+    slot.lock().unwrap().as_ref().filter(|(when, _)| when.elapsed() < KEEP).map(|(_, found)| found.clone())
+}
+
+fn remember<T>(slot: &Mutex<Option<(Instant, T)>>, found: T) {
+    *slot.lock().unwrap() = Some((Instant::now(), found));
+}
+
+/// Forgets what was read, for when the account changes.
+pub(crate) fn forget() {
+    LIBRARY.lock().unwrap().take();
+    SONGS.lock().unwrap().clear();
+}
+
+/// Waits Spotify asks for that are this short are waited out; longer ones fail.
+const LONGEST_WAIT: Duration = Duration::from_secs(30);
+
 async fn get(http: &reqwest::Client, token: &str, url: &str) -> Result<Value, String> {
-    let response = http.get(url).bearer_auth(token).send().await.map_err(|error| format!("Couldn't reach Spotify: {error}"))?;
+    let mut tries = 0;
+    let response = loop {
+        let response = http.get(url).bearer_auth(token).send().await.map_err(|error| format!("Couldn't reach Spotify: {error}"))?;
+        // BotCord shares its Spotify app with every librespot app, so Spotify
+        // often asks it to slow down for a few seconds.
+        if response.status() == reqwest::StatusCode::TOO_MANY_REQUESTS {
+            let wait = response.headers().get(reqwest::header::RETRY_AFTER).and_then(|value| value.to_str().ok()?.trim().parse::<u64>().ok()).map_or(Duration::from_secs(5), Duration::from_secs);
+            tries += 1;
+            if tries > 4 || wait > LONGEST_WAIT {
+                return Err(format!("Spotify is getting too many requests from apps like BotCord. Try again in {}.", wait_text(wait)));
+            }
+            tokio::time::sleep(wait + Duration::from_millis(500)).await;
+            continue;
+        }
+        break response;
+    };
     let status = response.status();
     if !status.is_success() {
         return Err(format!("Spotify answered {status}."));
     }
     let body = response.text().await.map_err(|error| format!("Couldn't reach Spotify: {error}"))?;
     serde_json::from_str(&body).map_err(|_| "Couldn't read Spotify's answer.".to_owned())
+}
+
+fn wait_text(wait: Duration) -> String {
+    match wait.as_secs() {
+        0..=89 => format!("{} seconds", wait.as_secs().max(1)),
+        90..=5399 => format!("{} minutes", wait.as_secs().div_ceil(60)),
+        secs => format!("{} hours", secs.div_ceil(3600)),
+    }
 }
 
 /// Every page of a paged list, from `url` on.
@@ -127,6 +180,15 @@ fn read_playlist(playlist: &Value) -> Option<Collection> {
 
 /// The liked songs, the account's playlists, then its saved albums.
 pub async fn library() -> Result<Vec<Collection>, String> {
+    if let Some(found) = remembered(&LIBRARY) {
+        return Ok(found);
+    }
+    let found = read_library().await?;
+    remember(&LIBRARY, found.clone());
+    Ok(found)
+}
+
+async fn read_library() -> Result<Vec<Collection>, String> {
     let token = token().await?;
     let http = reqwest::Client::new();
     let liked = get(&http, &token, &format!("{API}/me/tracks?limit=1")).await?;
@@ -151,6 +213,16 @@ pub async fn library() -> Result<Vec<Collection>, String> {
 
 /// The songs of a playlist, album or the liked songs, in order.
 pub async fn songs(collection: &Collection) -> Result<Vec<Song>, String> {
+    let key = collection.link().unwrap_or_else(|| "liked".to_owned());
+    if let Some(found) = SONGS.lock().unwrap().get(&key).filter(|(when, _)| when.elapsed() < KEEP).map(|(_, songs)| songs.clone()) {
+        return Ok(found);
+    }
+    let found = read_songs(collection).await?;
+    SONGS.lock().unwrap().insert(key, (Instant::now(), found.clone()));
+    Ok(found)
+}
+
+async fn read_songs(collection: &Collection) -> Result<Vec<Song>, String> {
     let token = token().await?;
     let http = reqwest::Client::new();
     match collection.kind {
