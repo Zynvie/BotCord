@@ -32,18 +32,20 @@ const RADIUS: f32 = 12.;
 enum Section {
     MyBot,
     Appearance,
+    Voice,
     Notifications,
     Advanced,
     About,
 }
 
 impl Section {
-    const ALL: [Self; 5] = [Self::MyBot, Self::Appearance, Self::Notifications, Self::Advanced, Self::About];
+    const ALL: [Self; 6] = [Self::MyBot, Self::Appearance, Self::Voice, Self::Notifications, Self::Advanced, Self::About];
 
     fn title(self) -> &'static str {
         match self {
             Self::MyBot => "My Bot",
             Self::Appearance => "Appearance",
+            Self::Voice => "Voice & Audio",
             Self::Notifications => "Notifications",
             Self::Advanced => "Advanced",
             Self::About => "About BotCord",
@@ -54,6 +56,7 @@ impl Section {
         match self {
             Self::MyBot => IconName::Bot,
             Self::Appearance => IconName::Palette,
+            Self::Voice => IconName::Mic,
             Self::Notifications => IconName::Bell,
             Self::Advanced => IconName::CodeXml,
             Self::About => IconName::Info,
@@ -65,6 +68,7 @@ impl Section {
         match self {
             Self::MyBot => "account profile username user id intents presence members message content",
             Self::Appearance => "zoom scale size interface bigger smaller",
+            Self::Voice => "microphone mic speakers headphones input output device volume push talk ptt sensitivity voice activity",
             Self::Notifications => "desktop notification mention ping dm mute alert",
             Self::Advanced => "developer mode devtools console gateway api debug",
             Self::About => "version build platform github source",
@@ -97,6 +101,10 @@ pub struct SettingsModal {
     /// Where the slider's track was drawn, for working out the zoom under
     /// the pointer.
     zoom_track: Rc<Cell<Bounds<Pixels>>>,
+    /// The next key pressed becomes the push-to-talk shortcut.
+    recording_key: bool,
+    /// The microphone's level is showing, so it's open.
+    testing_mic: bool,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -105,7 +113,12 @@ impl EventEmitter<OpenDevTools> for SettingsModal {}
 impl SettingsModal {
     pub fn new(session: Entity<SessionModel>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let search = cx.new(|cx| InputState::new(window, cx).placeholder("Search"));
-        let subscriptions = vec![
+        let mut subscriptions = Vec::new();
+        // The microphone's level moves as it's heard.
+        if let Some(voice) = cx.try_global::<crate::voice::AppVoice>().map(|voice| voice.0.clone()) {
+            subscriptions.push(cx.observe(&voice, |_, _, cx| cx.notify()));
+        }
+        subscriptions.extend([
             cx.subscribe_in(&search, window, |this, _, event: &InputEvent, _, cx| {
                 if let InputEvent::Change = event {
                     this.show_first_match(cx);
@@ -119,7 +132,7 @@ impl SettingsModal {
                 }
                 cx.notify();
             }),
-        ];
+        ]);
         Self {
             session,
             open: false,
@@ -130,6 +143,8 @@ impl SettingsModal {
             copied: false,
             zoom_drag: None,
             zoom_track: Rc::default(),
+            recording_key: false,
+            testing_mic: false,
             _subscriptions: subscriptions,
         }
     }
@@ -183,6 +198,17 @@ impl SettingsModal {
 
 impl Render for SettingsModal {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // The microphone opens while its level shows.
+        let testing = self.open && self.section == Section::Voice;
+        if testing != self.testing_mic {
+            self.testing_mic = testing;
+            if !testing {
+                self.recording_key = false;
+            }
+            if let Some(voice) = cx.try_global::<crate::voice::AppVoice>().map(|voice| voice.0.clone()) {
+                cx.defer(move |cx| voice.update(cx, |voice, cx| voice.set_testing(testing, cx)));
+            }
+        }
         if !self.open {
             return div().into_any_element();
         }
@@ -213,6 +239,16 @@ impl Render for SettingsModal {
             .occlude()
             .track_focus(&self.focus)
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                if this.recording_key {
+                    this.recording_key = false;
+                    let key = event.keystroke.key.clone();
+                    if key != "escape" {
+                        AppSettings::set_voice(cx, move |voice| voice.push_to_talk_key = Some(key));
+                    }
+                    cx.notify();
+                    cx.stop_propagation();
+                    return;
+                }
                 if event.keystroke.key == "escape" {
                     this.close(cx);
                     cx.stop_propagation();
@@ -252,7 +288,7 @@ impl SettingsModal {
             items.push(label("Bot Settings").into_any_element());
             items.push(self.nav_item(Section::MyBot, cx).into_any_element());
         }
-        let app_sections = [Section::Appearance, Section::Notifications, Section::Advanced, Section::About];
+        let app_sections = [Section::Appearance, Section::Voice, Section::Notifications, Section::Advanced, Section::About];
         if app_sections.into_iter().any(shown) {
             items.push(label("App Settings").into_any_element());
         }
@@ -342,6 +378,17 @@ impl SettingsModal {
         let content = match self.section {
             Section::MyBot => self.render_my_bot(user, cx).into_any_element(),
             Section::Appearance => self.render_appearance(cx).into_any_element(),
+            Section::Voice => {
+                let this = cx.entity().downgrade();
+                let record = move |on: bool, cx: &mut App| {
+                    this.update(cx, |this, cx| {
+                        this.recording_key = on;
+                        cx.notify();
+                    })
+                    .ok();
+                };
+                super::voice_settings::render(self.recording_key, record, cx).into_any_element()
+            }
             Section::Notifications => render_notifications(cx).into_any_element(),
             Section::Advanced => self.render_advanced(cx).into_any_element(),
             Section::About => render_about(cx).into_any_element(),

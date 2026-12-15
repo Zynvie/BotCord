@@ -39,6 +39,7 @@ mod title_bar;
 mod user_panel;
 mod voice_player;
 mod slider;
+mod voice_settings;
 
 use botcord_core::session::BotUser;
 use gpui_kit::component::{ActiveTheme as _, window_border, window_corner_radii};
@@ -93,6 +94,9 @@ pub struct AppShell {
     last_press: Option<(Column, std::time::Instant)>,
     /// The mention count in the window's title.
     title_mentions: u32,
+    /// Holds focus when nothing else does, so keys like push to talk still
+    /// reach the window.
+    focus: FocusHandle,
 }
 
 /// A drag of a column's edge: which column, and where it started.
@@ -105,6 +109,16 @@ struct Resize {
 
 /// Room the chat keeps when the panels beside it grow.
 const MIN_CHAT_WIDTH: f32 = 400.;
+
+/// Holding the push-to-talk key while BotCord has focus sends the microphone.
+/// Other keys still do what they do, as in Discord.
+fn push_to_talk(keystroke: &Keystroke, pressed: bool, cx: &mut App) {
+    if crate::voice::push_to_talk_key(cx).as_deref() == Some(keystroke.key.as_str())
+        && let Some(voice) = cx.try_global::<crate::voice::AppVoice>().map(|voice| voice.0.clone())
+    {
+        voice.update(cx, |voice, _| voice.set_push_to_talk(pressed));
+    }
+}
 
 impl AppShell {
     pub fn new(source: Option<SessionSource>, window: &mut Window, cx: &mut Context<Self>) -> Self {
@@ -128,13 +142,13 @@ impl AppShell {
         let thread = cx.new(|cx| chat::ChatView::new(chat::Pane::Side, session.clone(), profile.clone(), delete.clone(), viewer.clone(), window, cx));
         let members = cx.new(|cx| member_list::MemberList::new(session.clone(), profile.clone(), cx));
         let dm_profile = cx.new(|cx| dm_profile::DmProfile::new(session.clone(), cx));
+        let voice = cx.new(|cx| crate::voice::VoiceModel::new(&session, cx));
+        cx.observe(&voice, |_, _, cx| cx.notify()).detach();
+        cx.set_global(crate::voice::AppVoice(voice));
         let settings = cx.new(|cx| settings::SettingsModal::new(session.clone(), window, cx));
         let server_settings = cx.new(|cx| server_settings::ServerSettings::new(session.clone(), window, cx));
         devtools::set_session(session.clone(), cx);
         cx.set_global(crate::session::AppSession(session.clone()));
-        let voice = cx.new(|cx| crate::voice::VoiceModel::new(&session, cx));
-        cx.observe(&voice, |_, _, cx| cx.notify()).detach();
-        cx.set_global(crate::voice::AppVoice(voice));
         let voice_player = cx.new(|cx| voice_player::VoicePlayer::new(window, cx));
         crate::notifications::init(session.clone(), window.window_handle(), cx);
         cx.subscribe(&settings, |_, _, _: &settings::OpenDevTools, cx| devtools::open(cx)).detach();
@@ -143,13 +157,16 @@ impl AppShell {
             this.chat.update(cx, |chat, cx| chat.insert_mention(*user, window, cx));
         })
         .detach();
-        Self { session, login, chat, thread, members, dm_profile, profile, bot_profile, menu, settings, server_settings, delete, moderation, polls, builder, voice_player, reactions, viewer, links, new_dm, add_account, manage_accounts, resize: None, last_press: None, title_mentions: 0 }
+        Self { session, login, chat, thread, members, dm_profile, profile, bot_profile, menu, settings, server_settings, delete, moderation, polls, builder, voice_player, reactions, viewer, links, new_dm, add_account, manage_accounts, resize: None, last_press: None, title_mentions: 0, focus: cx.focus_handle() }
     }
 }
 
 impl Render for AppShell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let c = cx.colors();
+        if window.focused(cx).is_none() {
+            window.focus(&self.focus, cx);
+        }
         let radii = window_corner_radii(window, cx);
         // Normally done by GPUI Kit's Root, which this window doesn't use.
         window.set_rem_size(cx.theme().font_size * crate::zoom::factor());
@@ -198,16 +215,19 @@ impl Render for AppShell {
                 .rounded_tr(radii.top_right)
                 .rounded_bl(radii.bottom_left)
                 .rounded_br(radii.bottom_right)
+                .track_focus(&self.focus)
                 .font_family(crate::assets::UI_FONT)
                 .text_color(c.text)
                 .text_size(px(14.))
                 // Ctrl +/-/0 zoom from anywhere, before a text box gets them.
                 .capture_key_down(|event: &KeyDownEvent, _, cx| {
+                    push_to_talk(&event.keystroke, true, cx);
                     if let Some(level) = crate::zoom::from_keystroke(&event.keystroke) {
                         AppSettings::set_zoom(level, cx);
                         cx.stop_propagation();
                     }
                 })
+                .capture_key_up(|event: &KeyUpEvent, _, cx| push_to_talk(&event.keystroke, false, cx))
                 .child(title_bar::TitleBar::new(botcord_core::APP_NAME))
                 .child(
                     div()

@@ -8,6 +8,7 @@ repository.workspace = true
 
 [dependencies]
 async-trait = "0.1"
+cpal = "0.16"
 reqwest = { version = "0.12", default-features = false }
 songbird = { version = "0.6.1", default-features = false, features = ["driver", "gateway", "tws", "rustls", "receive", "builtin-queue"] }
 symphonia = { version = "0.5", features = ["all"] }

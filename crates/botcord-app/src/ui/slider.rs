@@ -3,6 +3,7 @@
 
 use std::rc::Rc;
 
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use crate::zoom::px;
 
@@ -16,6 +17,9 @@ pub struct Slider {
     /// From 0 to 1.
     value: f32,
     on_change: OnChange,
+    /// Drawn inside the track, under the fill, like a live input level.
+    behind: Option<AnyElement>,
+    fill: bool,
 }
 
 #[derive(Default)]
@@ -26,7 +30,15 @@ struct SliderState {
 
 impl Slider {
     pub fn new(id: impl Into<ElementId>, value: f32, on_change: impl Fn(f32, &mut Window, &mut App) + 'static) -> Self {
-        Self { id: id.into(), value: value.clamp(0., 1.), on_change: Rc::new(on_change) }
+        Self { id: id.into(), value: value.clamp(0., 1.), on_change: Rc::new(on_change), behind: None, fill: true }
+    }
+
+    /// Draws `element` inside the track, in place of the fill: the knob
+    /// then marks a point on it, like a threshold over a live level.
+    pub fn behind(mut self, element: impl IntoElement) -> Self {
+        self.behind = Some(element.into_any_element());
+        self.fill = false;
+        self
     }
 }
 
@@ -86,8 +98,8 @@ impl RenderOnce for Slider {
                 .absolute()
                 .inset_0(),
             )
-            .child(div().absolute().left_0().right_0().top(px(7.)).h(px(6.)).rounded_full().bg(c.selected))
-            .child(div().absolute().left_0().top(px(7.)).h(px(6.)).w(relative(self.value)).rounded_full().bg(c.accent))
+            .child(div().absolute().left_0().right_0().top(px(7.)).h(px(6.)).rounded_full().bg(c.selected).overflow_hidden().children(self.behind))
+            .when(self.fill, |this| this.child(div().absolute().left_0().top(px(7.)).h(px(6.)).w(relative(self.value)).rounded_full().bg(c.accent)))
             .child(div().absolute().top(px(2.)).left(relative(self.value)).ml(px(-8.)).size(px(16.)).rounded_full().bg(white()).shadow_md())
     }
 }

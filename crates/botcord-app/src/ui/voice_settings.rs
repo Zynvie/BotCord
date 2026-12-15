@@ -1,0 +1,284 @@
+//! Settings > Voice & Audio: devices, volumes, and when the microphone
+//! sends.
+
+use gpui_kit::assets::IconName;
+use gpui_kit::component::Icon;
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::*;
+use crate::zoom::px;
+
+use botcord_voice::SILENCE_DB;
+
+use super::{context_menu::{self, MenuItem}, slider::Slider};
+use crate::{settings::AppSettings, theme::ActiveColors, voice::AppVoice};
+
+/// Which device list a dropdown shows.
+#[derive(Clone, Copy)]
+enum Device {
+    Input,
+    Output,
+}
+
+fn heading(text: &'static str, cx: &App) -> Div {
+    let c = cx.colors();
+    div().mb(px(8.)).text_size(px(12.)).font_weight(FontWeight::SEMIBOLD).text_color(c.text_muted).child(text)
+}
+
+fn device_picker(kind: Device, cx: &App) -> impl IntoElement {
+    let c = cx.colors();
+    let voice = AppSettings::voice(cx);
+    let current = match kind {
+        Device::Input => voice.input_device.clone(),
+        Device::Output => voice.output_device.clone(),
+    };
+    let id = match kind {
+        Device::Input => "input-device",
+        Device::Output => "output-device",
+    };
+    div()
+        .id(id)
+        .h(px(40.))
+        .px(px(12.))
+        .flex()
+        .items_center()
+        .gap_2()
+        .rounded(px(8.))
+        .bg(c.input)
+        .border_1()
+        .border_color(c.border)
+        .cursor_pointer()
+        .hover(|style| style.border_color(c.text_muted))
+        .on_click(move |event, window, cx| {
+            // Asked for each time, so a device plugged in since shows up.
+            let names = match kind {
+                Device::Input => botcord_voice::input_devices(),
+                Device::Output => botcord_voice::output_devices(),
+            };
+            let choose = move |name: Option<String>| {
+                move |_: &mut Window, cx: &mut App| {
+                    let name = name.clone();
+                    AppSettings::set_voice(cx, move |voice| match kind {
+                        Device::Input => voice.input_device = name,
+                        Device::Output => voice.output_device = name,
+                    });
+                }
+            };
+            let mut items = vec![MenuItem::action("Default", choose(None))];
+            items.extend(names.into_iter().map(|name| MenuItem::action(name.clone(), choose(Some(name)))));
+            context_menu::open(items, event.position(), window, cx);
+        })
+        .child(div().flex_1().truncate().text_size(px(14.)).child(current.unwrap_or_else(|| "Default".into())))
+        .child(Icon::new(IconName::ChevronDown).size(px(16.)).text_color(c.text_muted))
+}
+
+fn volume_slider(kind: Device, cx: &App) -> impl IntoElement {
+    let c = cx.colors();
+    let voice = AppSettings::voice(cx);
+    let percent = match kind {
+        Device::Input => voice.input_volume,
+        Device::Output => voice.output_volume,
+    };
+    let id = match kind {
+        Device::Input => "input-volume",
+        Device::Output => "output-volume",
+    };
+    div()
+        .flex()
+        .items_center()
+        .gap_3()
+        .child(Slider::new(id, percent as f32 / 200., move |value, _, cx| {
+            let percent = (value * 200.).round() as u32;
+            // Snaps to 100% near the middle.
+            let percent = if percent.abs_diff(100) <= 4 { 100 } else { percent };
+            AppSettings::set_voice(cx, move |voice| match kind {
+                Device::Input => voice.input_volume = percent,
+                Device::Output => voice.output_volume = percent,
+            });
+        }))
+        .child(div().w(px(44.)).text_right().text_size(px(13.)).text_color(c.text_muted).child(format!("{percent}%")))
+}
+
+fn mode_row(push_to_talk: bool, cx: &App) -> impl IntoElement {
+    let c = cx.colors();
+    let picked = AppSettings::voice(cx).push_to_talk == push_to_talk;
+    let (title, about) = if push_to_talk {
+        ("Push to Talk", "Sends only while you hold the shortcut, and only while BotCord is focused.")
+    } else {
+        ("Voice Activity", "Sends whenever the microphone hears something louder than the sensitivity below.")
+    };
+    div()
+        .id(if push_to_talk { "mode-ptt" } else { "mode-vad" })
+        .p(px(12.))
+        .flex()
+        .items_center()
+        .gap_3()
+        .rounded(px(8.))
+        .bg(if picked { c.selected } else { c.card })
+        .cursor_pointer()
+        .hover(|style| style.bg(c.selected))
+        .on_click(move |_, _, cx| AppSettings::set_voice(cx, move |voice| voice.push_to_talk = push_to_talk))
+        .child(
+            div()
+                .size(px(20.))
+                .flex_none()
+                .rounded_full()
+                .border_2()
+                .border_color(if picked { c.accent } else { c.text_muted })
+                .flex()
+                .items_center()
+                .justify_center()
+                .when(picked, |this| this.child(div().size(px(10.)).rounded_full().bg(c.accent))),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .child(div().text_size(px(15.)).font_weight(FontWeight::MEDIUM).child(title))
+                .child(div().text_size(px(13.)).text_color(c.text_muted).child(about)),
+        )
+}
+
+/// Shows a key the way it's printed on keyboards.
+fn key_label(key: &str) -> String {
+    match key {
+        "space" => "Space".into(),
+        "`" => "`".into(),
+        key if key.len() == 1 => key.to_uppercase(),
+        key => {
+            let mut chars = key.chars();
+            chars.next().map(|first| first.to_uppercase().chain(chars).collect()).unwrap_or_default()
+        }
+    }
+}
+
+/// The page. `recording` is whether the next key pressed becomes the
+/// push-to-talk shortcut; `record` starts or stops that.
+pub fn render(recording: bool, record: impl Fn(bool, &mut App) + 'static, cx: &App) -> impl IntoElement {
+    let c = cx.colors();
+    let settings = AppSettings::voice(cx).clone();
+    let voice = cx.try_global::<AppVoice>().map(|voice| voice.0.read(cx));
+    let level = voice.and_then(|voice| voice.mic_level()).unwrap_or(SILENCE_DB);
+    let transmitting = voice.is_some_and(|voice| voice.mic_transmitting());
+    let mic_error = voice.and_then(|voice| voice.mic_error.clone());
+    let fraction = |db: f32| ((db - SILENCE_DB) / -SILENCE_DB).clamp(0., 1.);
+
+    let sensitivity = settings.sensitivity;
+    let meter = move || div().h_full().w(relative(fraction(level))).bg(if transmitting { c.success } else { c.warning });
+
+    let two = |left: AnyElement, right: AnyElement| div().flex().gap(px(16.)).child(div().flex_1().min_w_0().child(left)).child(div().flex_1().min_w_0().child(right));
+
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(24.))
+        .child(two(
+            div().child(heading("INPUT DEVICE", cx)).child(device_picker(Device::Input, cx)).into_any_element(),
+            div().child(heading("OUTPUT DEVICE", cx)).child(device_picker(Device::Output, cx)).into_any_element(),
+        ))
+        .child(two(
+            div().child(heading("INPUT VOLUME", cx)).child(volume_slider(Device::Input, cx)).into_any_element(),
+            div().child(heading("OUTPUT VOLUME", cx)).child(volume_slider(Device::Output, cx)).into_any_element(),
+        ))
+        .when_some(mic_error, |this, error| {
+            this.child(
+                div()
+                    .p(px(12.))
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .rounded(px(8.))
+                    .bg(c.danger.opacity(0.12))
+                    .text_size(px(14.))
+                    .text_color(c.danger)
+                    .child(Icon::new(IconName::CircleAlert).size(px(16.)).flex_none())
+                    .child(div().flex_1().min_w_0().child(error)),
+            )
+        })
+        .child(div().h(px(1.)).bg(c.border))
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .child(heading("INPUT MODE", cx).mb(px(0.)))
+                .child(mode_row(false, cx))
+                .child(mode_row(true, cx)),
+        )
+        .when(settings.push_to_talk, |this| {
+            let key = settings.push_to_talk_key.clone();
+            this.child(
+                div()
+                    .child(heading("SHORTCUT", cx))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_3()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .h(px(40.))
+                                    .px(px(12.))
+                                    .flex()
+                                    .items_center()
+                                    .rounded(px(8.))
+                                    .bg(c.input)
+                                    .border_1()
+                                    .border_color(if recording { c.danger } else { c.border })
+                                    .text_size(px(14.))
+                                    .when(recording, |this| this.text_color(c.danger).child("Press a key…"))
+                                    .when(!recording, |this| match &key {
+                                        Some(key) => this.font_weight(FontWeight::SEMIBOLD).child(key_label(key)),
+                                        None => this.text_color(c.text_muted).child("No shortcut yet"),
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .id("record-shortcut")
+                                    .h(px(40.))
+                                    .px(px(16.))
+                                    .flex()
+                                    .items_center()
+                                    .rounded(px(8.))
+                                    .bg(if recording { c.danger } else { c.selected })
+                                    .text_color(if recording { white() } else { c.text })
+                                    .cursor_pointer()
+                                    .hover(|style| style.opacity(0.85))
+                                    .text_size(px(14.))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .on_click(move |_, _, cx| record(!recording, cx))
+                                    .child(if recording { "Stop Recording" } else if key.is_some() { "Edit Keybind" } else { "Record Keybind" }),
+                            ),
+                    ),
+            )
+            .child(
+                div()
+                    .child(heading("INPUT LEVEL", cx))
+                    .child(div().h(px(6.)).rounded_full().bg(c.selected).overflow_hidden().child(meter()))
+                    .child(div().mt(px(8.)).text_size(px(13.)).text_color(c.text_muted).child("Hold the shortcut and speak: the bar turns green while it sends.")),
+            )
+        })
+        .when(!settings.push_to_talk, |this| {
+            this.child(
+                div()
+                    .child(heading("INPUT SENSITIVITY", cx))
+                    .child(
+                        div().flex().items_center().gap_3().child(
+                            Slider::new("input-sensitivity", fraction(sensitivity as f32), |value, _, cx| {
+                                let db = (SILENCE_DB + value * -SILENCE_DB).round() as i32;
+                                AppSettings::set_voice(cx, move |voice| voice.sensitivity = db);
+                            })
+                            .behind(meter()),
+                        )
+                        .child(div().w(px(64.)).text_right().text_size(px(13.)).text_color(c.text_muted).child(format!("{sensitivity} dB"))),
+                    )
+                    .child(
+                        div()
+                            .mt(px(8.))
+                            .text_size(px(13.))
+                            .text_color(c.text_muted)
+                            .child("Speak to see the level: green sends, yellow stays quiet. Move the knob to where only your voice goes past it."),
+                    ),
+            )
+        })
+}

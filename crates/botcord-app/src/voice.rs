@@ -4,11 +4,11 @@
 use std::{collections::HashSet, path::PathBuf, sync::Arc, time::{Duration, Instant}};
 
 use botcord_core::session;
-use botcord_voice::{Connection, ConnectionInfo, Queue, SharedEngine, Source, SongbirdEngine, VoiceEvent};
+use botcord_voice::{Connection, ConnectionInfo, MicSettings, Microphone, Queue, SharedEngine, Source, SongbirdEngine, VoiceEvent};
 use gpui_kit::*;
 use twilight_model::id::{Id, marker::UserMarker};
 
-use crate::session::{CallEvent, SessionModel};
+use crate::{session::{CallEvent, SessionModel}, settings::AppSettings};
 
 /// The call's audio, for anywhere in the app that shows it.
 pub struct AppVoice(pub Entity<VoiceModel>);
@@ -42,6 +42,16 @@ pub struct VoiceModel {
     muted: bool,
     events: Option<Task<()>>,
     ticker: Option<Task<()>>,
+    mic: Option<Microphone>,
+    /// The device `mic` was opened with, or is opening with.
+    mic_device: Option<Option<String>>,
+    opening_mic: Option<Task<()>>,
+    /// Why the microphone can't be used.
+    pub mic_error: Option<SharedString>,
+    /// The Voice & Audio settings are showing the input level.
+    testing: bool,
+    mic_poll: Option<Task<()>>,
+    transmitting: bool,
 }
 
 impl VoiceModel {
@@ -59,7 +69,133 @@ impl VoiceModel {
             }
         })
         .detach();
-        Self { connection: None, me: None, connected: false, speaking: HashSet::new(), queue: Queue::default(), volume: 1.0, error: None, muted: false, events: None, ticker: None }
+        cx.observe_global::<AppSettings>(|this, cx| {
+            if let Some(mic) = &this.mic {
+                mic.apply(&mic_settings(cx));
+            }
+            this.sync_mic(cx);
+        })
+        .detach();
+        Self {
+            connection: None,
+            me: None,
+            connected: false,
+            speaking: HashSet::new(),
+            queue: Queue::default(),
+            volume: 1.0,
+            error: None,
+            muted: false,
+            events: None,
+            ticker: None,
+            mic: None,
+            mic_device: None,
+            opening_mic: None,
+            mic_error: None,
+            testing: false,
+            mic_poll: None,
+            transmitting: false,
+        }
+    }
+
+    /// Opens or closes the microphone: open in a call, or while its level
+    /// shows in settings, and opened again on another device.
+    fn sync_mic(&mut self, cx: &mut Context<Self>) {
+        let want = self.connection.is_some() || self.testing;
+        let settings = mic_settings(cx);
+        if !want {
+            self.close_mic(cx);
+            return;
+        }
+        if self.mic_device.as_ref() == Some(&settings.device) {
+            return;
+        }
+        self.close_mic(cx);
+        self.mic_device = Some(settings.device.clone());
+        let opening = cx.background_spawn(async move { Microphone::open(&settings) });
+        self.opening_mic = Some(cx.spawn(async move |this, cx| {
+            let opened = opening.await;
+            this.update(cx, |this, cx| {
+                this.opening_mic = None;
+                match opened {
+                    Ok(mic) => {
+                        this.mic_error = None;
+                        if let Some(connection) = &mut this.connection {
+                            connection.set_mic(Some(mic.feed()));
+                        }
+                        this.mic = Some(mic);
+                        this.poll_mic(cx);
+                    }
+                    Err(error) => {
+                        tracing::warn!(%error, "could not open the microphone");
+                        this.mic_error = Some(error.into());
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        }));
+    }
+
+    fn close_mic(&mut self, cx: &mut Context<Self>) {
+        if self.mic.take().is_some()
+            && let Some(connection) = &mut self.connection
+        {
+            connection.set_mic(None);
+        }
+        self.mic_device = None;
+        self.opening_mic = None;
+        self.mic_poll = None;
+        self.transmitting = false;
+        cx.notify();
+    }
+
+    /// Watches the microphone's gate, and its level while it shows.
+    fn poll_mic(&mut self, cx: &mut Context<Self>) {
+        self.mic_poll = Some(cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(Duration::from_millis(50)).await;
+                let alive = this.update(cx, |this, cx| {
+                    let Some(mic) = &this.mic else { return false };
+                    let transmitting = mic.transmitting();
+                    if transmitting != this.transmitting || this.testing {
+                        this.transmitting = transmitting;
+                        cx.notify();
+                    }
+                    true
+                });
+                if !matches!(alive, Ok(true)) {
+                    break;
+                }
+            }
+        }));
+    }
+
+    /// Shows the microphone's level, opening it if it isn't.
+    pub fn set_testing(&mut self, testing: bool, cx: &mut Context<Self>) {
+        if self.testing != testing {
+            self.testing = testing;
+            self.sync_mic(cx);
+            if testing && self.mic.is_some() {
+                self.poll_mic(cx);
+            }
+        }
+    }
+
+    /// How loud the microphone is, in dBFS, if it's open.
+    pub fn mic_level(&self) -> Option<f32> {
+        self.mic.as_ref().map(Microphone::level)
+    }
+
+    /// Whether the microphone would send now.
+    pub fn mic_transmitting(&self) -> bool {
+        self.transmitting
+    }
+
+    /// The push-to-talk key went down or up.
+    pub fn set_push_to_talk(&mut self, pressed: bool) {
+        if let Some(mic) = &self.mic {
+            mic.set_pressed(pressed);
+        }
     }
 
     fn handle_call(&mut self, event: &CallEvent, cx: &mut Context<Self>) {
@@ -84,6 +220,11 @@ impl VoiceModel {
                     connection.set_mute(self.muted);
                     connection.set_volume(self.volume);
                     self.connection = Some(connection);
+                    // Opened before the call, for settings: it joins in.
+                    if let (Some(mic), Some(connection)) = (&self.mic, &mut self.connection) {
+                        connection.set_mic(Some(mic.feed()));
+                    }
+                    self.sync_mic(cx);
                     self.events = Some(cx.spawn(async move |this, cx| {
                         while let Some(event) = receiver.recv().await {
                             if this.update(cx, |this, cx| this.handle_voice(event, cx)).is_err() {
@@ -103,6 +244,7 @@ impl VoiceModel {
                 self.speaking.clear();
                 self.queue.clear();
                 self.error = None;
+                self.sync_mic(cx);
             }
         }
         cx.notify();
@@ -225,12 +367,28 @@ impl VoiceModel {
 
     /// Whether the bot itself is sending audio.
     pub fn sending(&self) -> bool {
-        self.connected && !self.muted && self.queue.is_playing()
+        self.connected && (self.queue.is_playing() || (self.transmitting && !self.muted))
     }
 
     pub fn is_speaking(&self, user: Id<UserMarker>) -> bool {
         self.speaking.contains(&user) || (Some(user) == self.me && self.sending())
     }
+}
+
+fn mic_settings(cx: &App) -> MicSettings {
+    let voice = AppSettings::voice(cx);
+    MicSettings {
+        device: voice.input_device.clone(),
+        volume: voice.input_volume as f32 / 100.,
+        push_to_talk: voice.push_to_talk,
+        threshold_db: voice.sensitivity as f32,
+    }
+}
+
+/// The push-to-talk key, if it's in use.
+pub fn push_to_talk_key(cx: &App) -> Option<String> {
+    let voice = AppSettings::voice(cx);
+    voice.push_to_talk.then(|| voice.push_to_talk_key.clone()).flatten()
 }
 
 /// Whether `user` is talking in the bot's call.

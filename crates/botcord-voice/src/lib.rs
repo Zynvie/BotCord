@@ -6,6 +6,7 @@
 //! [`Connection`] to control the call. [`SongbirdEngine`] talks to Discord;
 //! anything else, like a test double, can stand in for it.
 
+mod mic;
 mod queue;
 mod songbird_engine;
 
@@ -13,6 +14,7 @@ use std::{fmt, path::PathBuf, sync::Arc, time::Duration};
 
 use tokio::sync::mpsc::UnboundedSender;
 
+pub use mic::{MicFeed, MicSettings, Microphone, SILENCE_DB, input_devices, output_devices};
 pub use queue::{Queue, QueuedTrack};
 pub use songbird_engine::SongbirdEngine;
 
@@ -102,7 +104,9 @@ pub trait Connection: Send {
     fn stop(&mut self);
     /// From 0 to 2, where 1 is as loud as the source.
     fn set_volume(&mut self, volume: f32);
-    /// Sends nothing while muted.
+    /// Sends the microphone, whenever it says to, or stops with none.
+    fn set_mic(&mut self, mic: Option<MicFeed>);
+    /// Keeps the microphone quiet; what's played still goes out.
     fn set_mute(&mut self, mute: bool);
     /// Hangs up. The connection does nothing after this.
     fn leave(&mut self);

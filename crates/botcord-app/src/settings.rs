@@ -179,6 +179,19 @@ impl AppSettings {
         }
     }
 
+    pub fn voice(cx: &App) -> &botcord_core::settings::VoiceSettings {
+        &cx.global::<Self>().saved.voice
+    }
+
+    /// Changes the Voice & Audio settings; the call picks them up.
+    pub fn set_voice(cx: &mut App, change: impl FnOnce(&mut botcord_core::settings::VoiceSettings)) {
+        let before = Self::voice(cx).clone();
+        change(&mut cx.global_mut::<Self>().saved.voice);
+        if *Self::voice(cx) != before {
+            Self::save(cx);
+        }
+    }
+
     fn save(cx: &App) {
         let saved = cx.global::<Self>().saved.clone();
         session::runtime().spawn_blocking(move || {

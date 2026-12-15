@@ -6,7 +6,7 @@ use std::{
     num::NonZeroU64,
     sync::{
         Arc, Mutex as StdMutex,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
 };
 
@@ -15,12 +15,12 @@ use songbird::{
     Config, CoreEvent, Driver, Event, EventContext, EventHandler, TrackEvent,
     driver::{DecodeConfig, DecodeMode},
     id::{ChannelId, GuildId, UserId},
-    input::{File, Input, YoutubeDl},
+    input::{File, Input, RawAdapter, YoutubeDl},
     tracks::{PlayMode, TrackHandle},
 };
 use tokio::{runtime::Handle, sync::{Mutex, mpsc::UnboundedSender}};
 
-use crate::{Connection, ConnectionInfo, Engine, Source, TrackInfo, VoiceEvent};
+use crate::{Connection, ConnectionInfo, Engine, MicFeed, Source, TrackInfo, VoiceEvent};
 
 /// How many 20ms ticks of silence before someone stops showing as talking,
 /// so a lost packet or a short breath doesn't make the ring flicker.
@@ -46,11 +46,24 @@ impl Engine for SongbirdEngine {
             Driver::new(config)
         };
         let driver = Arc::new(Mutex::new(driver));
-        let connection = SongbirdConnection { runtime: self.runtime.clone(), http: self.http.clone(), driver, events, track: Arc::default(), generation: Arc::default(), volume: 1.0 };
+        let connection = SongbirdConnection {
+            runtime: self.runtime.clone(),
+            http: self.http.clone(),
+            driver,
+            events,
+            track: Arc::default(),
+            generation: Arc::default(),
+            volume: 1.0,
+            mic: None,
+            muted: Arc::default(),
+        };
         connection.start(info);
         Box::new(connection)
     }
 }
+
+/// The microphone's track, once made, and what stops its gate following it.
+type MicTrack = (Arc<StdMutex<Option<TrackHandle>>>, Arc<AtomicBool>);
 
 struct SongbirdConnection {
     runtime: Handle,
@@ -61,6 +74,8 @@ struct SongbirdConnection {
     /// Counts plays and stops, so a stopped track's events are dropped.
     generation: Arc<AtomicU64>,
     volume: f32,
+    mic: Option<MicTrack>,
+    muted: Arc<AtomicBool>,
 }
 
 impl SongbirdConnection {
@@ -91,6 +106,9 @@ impl Connection for SongbirdConnection {
 
     fn play(&mut self, source: Source) {
         let generation = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
+        if let Some(old) = self.track.lock().unwrap().take() {
+            let _ = old.stop();
+        }
         let (driver, events, track, current, http, volume) = (self.driver.clone(), self.events.clone(), self.track.clone(), self.generation.clone(), self.http.clone(), self.volume);
         self.runtime.spawn(async move {
             let mut input: Input = match &source {
@@ -115,7 +133,7 @@ impl Connection for SongbirdConnection {
             if current.load(Ordering::SeqCst) != generation {
                 return;
             }
-            let handle = driver.lock().await.play_only_input(input);
+            let handle = driver.lock().await.play_input(input);
             let _ = handle.set_volume(volume);
             for (event, kind) in [(TrackEvent::Playable, TrackKind::Started(info.clone())), (TrackEvent::End, TrackKind::Ended), (TrackEvent::Error, TrackKind::Failed)] {
                 let _ = handle.add_event(Event::Track(event), TrackHandler { events: events.clone(), generation, current: current.clone(), kind });
@@ -150,13 +168,44 @@ impl Connection for SongbirdConnection {
         }
     }
 
+    fn set_mic(&mut self, mic: Option<MicFeed>) {
+        if let Some((track, done)) = self.mic.take() {
+            done.store(true, Ordering::Relaxed);
+            if let Some(track) = track.lock().unwrap().take() {
+                let _ = track.stop();
+            }
+        }
+        let Some(feed) = mic else { return };
+        let (track, done) = (Arc::new(StdMutex::new(None)), Arc::new(AtomicBool::new(false)));
+        self.mic = Some((track.clone(), done.clone()));
+        let (driver, muted) = (self.driver.clone(), self.muted.clone());
+        self.runtime.spawn(async move {
+            let input: Input = RawAdapter::new(feed.reader(), feed.sample_rate(), feed.channels()).into();
+            let handle = driver.lock().await.play_input(input);
+            let _ = handle.pause();
+            *track.lock().unwrap() = Some(handle.clone());
+            // Follows the gate: paused, nothing goes out, not even silence,
+            // so others don't see the bot talking.
+            let mut sending = false;
+            let mut tick = tokio::time::interval(std::time::Duration::from_millis(10));
+            while !done.load(Ordering::Relaxed) && !feed.is_closed() {
+                tick.tick().await;
+                let send = feed.transmitting() && !muted.load(Ordering::Relaxed);
+                if send != sending {
+                    sending = send;
+                    let _ = if send { handle.play() } else { handle.pause() };
+                }
+            }
+        });
+    }
+
     fn set_mute(&mut self, mute: bool) {
-        let driver = self.driver.clone();
-        self.runtime.spawn(async move { driver.lock().await.mute(mute) });
+        self.muted.store(mute, Ordering::Relaxed);
     }
 
     fn leave(&mut self) {
         self.stop();
+        self.set_mic(None);
         let driver = self.driver.clone();
         self.runtime.spawn(async move {
             let mut driver = driver.lock().await;
