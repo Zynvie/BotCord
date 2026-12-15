@@ -1,14 +1,20 @@
-//! The connected Spotify account's library, read from Spotify's Web API with
-//! a token librespot asks for: playlists, liked songs, saved albums, and
-//! search.
+//! The connected Spotify account's library: playlists, liked songs, saved
+//! albums, and search. Most of it is read over Spotify's own connection (see
+//! `spotify_desktop`), the rest from the Web API.
+//!
+//! What was read is kept in `library.json` in the Spotify folder, readable
+//! only by this user, so the player opens with it at once and refreshes it
+//! quietly. It holds names of playlists and songs, never the login.
 
 use std::{
     collections::HashMap,
     sync::{LazyLock, Mutex},
-    time::{Duration, Instant},
+    time::Duration,
 };
 
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use tokio::sync::mpsc::UnboundedSender;
 
 use crate::spotify_account;
 
@@ -16,7 +22,7 @@ const API: &str = "https://api.spotify.com/v1";
 /// Past this many songs a list stops loading, so a huge one stays quick.
 const MOST_SONGS: usize = 2000;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Kind {
     Liked,
     Playlist,
@@ -24,7 +30,7 @@ pub enum Kind {
 }
 
 /// A playlist, album or the liked songs.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Collection {
     pub kind: Kind,
     /// Spotify's id; empty for the liked songs.
@@ -34,9 +40,21 @@ pub struct Collection {
     pub by: Option<String>,
     pub songs: Option<u32>,
     pub image: Option<String>,
+    /// Changes whenever a playlist does, so unchanged ones aren't read again.
+    #[serde(default)]
+    pub revision: Option<String>,
 }
 
 impl Collection {
+    /// Whether `other` is the same list, perhaps as it was before a change.
+    pub fn same(&self, other: &Collection) -> bool {
+        self.kind == other.kind && self.id == other.id
+    }
+
+    fn key(&self) -> String {
+        self.link().unwrap_or_else(|| "liked".to_owned())
+    }
+
     pub fn link(&self) -> Option<String> {
         match self.kind {
             Kind::Liked => None,
@@ -46,7 +64,7 @@ impl Collection {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Song {
     pub link: String,
     pub title: String,
@@ -67,27 +85,66 @@ async fn token() -> Result<String, String> {
     spotify_account::web_token().await
 }
 
-/// How long the library and opened lists are kept before asking Spotify again.
-const KEEP: Duration = Duration::from_secs(10 * 60);
-
-static LIBRARY: Mutex<Option<(Instant, Vec<Collection>)>> = Mutex::new(None);
-/// Each opened list's songs, by its link, with when they were read.
-type Read = HashMap<String, (Instant, Vec<Song>)>;
-
-static SONGS: LazyLock<Mutex<Read>> = LazyLock::new(Mutex::default);
-
-fn remembered<T: Clone>(slot: &Mutex<Option<(Instant, T)>>) -> Option<T> {
-    slot.lock().unwrap().as_ref().filter(|(when, _)| when.elapsed() < KEEP).map(|(_, found)| found.clone())
+/// What was read last, as kept on disk.
+#[derive(Default, Serialize, Deserialize)]
+struct Saved {
+    library: Vec<Collection>,
+    songs: HashMap<String, SavedSongs>,
 }
 
-fn remember<T>(slot: &Mutex<Option<(Instant, T)>>, found: T) {
-    *slot.lock().unwrap() = Some((Instant::now(), found));
+#[derive(Serialize, Deserialize)]
+struct SavedSongs {
+    revision: Option<String>,
+    songs: Vec<Song>,
+}
+
+/// Read from disk the first time it's wanted.
+static SAVED: LazyLock<Mutex<Option<Saved>>> = LazyLock::new(Mutex::default);
+
+const SAVED_FILE: &str = "library.json";
+
+fn with_saved<T>(f: impl FnOnce(&mut Saved) -> T) -> T {
+    let mut slot = SAVED.lock().unwrap();
+    let saved = slot.get_or_insert_with(|| {
+        spotify_account::folder().and_then(|dir| std::fs::read(dir.join(SAVED_FILE)).ok()).and_then(|bytes| serde_json::from_slice(&bytes).ok()).unwrap_or_default()
+    });
+    f(saved)
+}
+
+fn store() {
+    let Some(dir) = spotify_account::folder() else { return };
+    if let Some(bytes) = with_saved(|saved| serde_json::to_vec(saved).ok()) {
+        spotify_account::write_private(&dir.join(SAVED_FILE), &bytes);
+    }
 }
 
 /// Forgets what was read, for when the account changes.
 pub(crate) fn forget() {
-    LIBRARY.lock().unwrap().take();
-    SONGS.lock().unwrap().clear();
+    *SAVED.lock().unwrap() = Some(Saved::default());
+    if let Some(dir) = spotify_account::folder() {
+        let _ = std::fs::remove_file(dir.join(SAVED_FILE));
+    }
+}
+
+/// The library as last read, to show while it's read again.
+pub fn saved_library() -> Option<Vec<Collection>> {
+    if !spotify_account::connected() {
+        return None;
+    }
+    with_saved(|saved| (!saved.library.is_empty()).then(|| saved.library.clone()))
+}
+
+/// A list's songs as last read, and whether they're surely still right:
+/// a playlist whose revision hasn't changed since.
+pub fn saved_songs(collection: &Collection) -> Option<(Vec<Song>, bool)> {
+    if !spotify_account::connected() {
+        return None;
+    }
+    with_saved(|saved| {
+        let kept = saved.songs.get(&collection.key())?;
+        let current = collection.revision.is_some() && kept.revision == collection.revision;
+        Some((kept.songs.clone(), current))
+    })
 }
 
 /// Waits Spotify asks for that are this short are waited out; longer ones fail.
@@ -184,22 +241,23 @@ fn read_playlist(playlist: &Value) -> Option<Collection> {
         by: playlist.pointer("/owner/display_name").and_then(Value::as_str).map(str::to_owned),
         songs: playlist.pointer("/tracks/total").or(playlist.pointer("/items/total")).and_then(Value::as_u64).map(|total| total as u32),
         image: image(&playlist["images"]),
+        // The Web API's snapshot ids aren't the revisions read elsewhere.
+        revision: None,
     })
 }
 
-/// The liked songs, the account's playlists, then its saved albums.
+/// Reads the library from Spotify, and keeps it: the liked songs, the
+/// account's playlists, then its saved albums.
 pub async fn library() -> Result<Vec<Collection>, String> {
-    if let Some(found) = remembered(&LIBRARY) {
-        return Ok(found);
-    }
     let found = read_library().await?;
-    remember(&LIBRARY, found.clone());
+    with_saved(|saved| saved.library = found.clone());
+    store();
     Ok(found)
 }
 
 async fn read_library() -> Result<Vec<Collection>, String> {
     let session = spotify_account::session().await?;
-    let mut found = vec![Collection { kind: Kind::Liked, id: String::new(), name: "Liked Songs".into(), by: None, songs: None, image: None }];
+    let mut found = vec![Collection { kind: Kind::Liked, id: String::new(), name: "Liked Songs".into(), by: None, songs: None, image: None, revision: None }];
     found.extend(crate::spotify_desktop::playlists(&session).await?);
     // Saved albums only come from the Web API; when it's busy they're left out
     // rather than holding up the rest.
@@ -215,29 +273,64 @@ async fn read_library() -> Result<Vec<Collection>, String> {
                 by: Some(artists(&album["artists"])),
                 songs: album["total_tracks"].as_u64().map(|total| total as u32),
                 image: image(&album["images"]),
+                revision: None,
             })
         }));
     }
     Ok(found)
 }
 
-/// The songs of a playlist, album or the liked songs, in order.
-pub async fn songs(collection: &Collection) -> Result<Vec<Song>, String> {
-    let key = collection.link().unwrap_or_else(|| "liked".to_owned());
-    if let Some(found) = SONGS.lock().unwrap().get(&key).filter(|(when, _)| when.elapsed() < KEEP).map(|(_, songs)| songs.clone()) {
-        return Ok(found);
-    }
-    let found = read_songs(collection).await?;
-    SONGS.lock().unwrap().insert(key, (Instant::now(), found.clone()));
-    Ok(found)
+/// What reading a list's songs sends as it goes.
+pub enum Update {
+    /// The next songs, in order.
+    More(Vec<Song>),
+    /// All of them are in.
+    Done,
+    Failed(String),
 }
 
-async fn read_songs(collection: &Collection) -> Result<Vec<Song>, String> {
-    let session = spotify_account::session().await?;
-    match crate::spotify_desktop::songs(&session, collection).await {
-        Ok(songs) => Ok(songs),
-        // Spotify's own connection said no; the Web API may still answer.
-        Err(why) => web_songs(collection).await.map_err(|_| why),
+/// Reads a list's songs, sending them as they come: the first hundred as soon
+/// as they're in, then the rest. Kept once they're all in.
+pub async fn songs(collection: Collection, send: UnboundedSender<Update>) {
+    let read = async {
+        let session = spotify_account::session().await?;
+        let (uris, revision) = match crate::spotify_desktop::uris(&session, &collection).await {
+            Ok(found) => found,
+            // Spotify's own connection said no; the Web API may still answer.
+            Err(why) => {
+                let songs = web_songs(&collection).await.map_err(|_| why)?;
+                let _ = send.send(Update::More(songs.clone()));
+                return Ok((songs, None));
+            }
+        };
+        let mut all = Vec::with_capacity(uris.len());
+        // A small first step so the first rows show quickly, then bigger ones.
+        let mut rest = uris.as_slice();
+        let mut step = crate::spotify_desktop::BATCH;
+        while !rest.is_empty() {
+            let (now, later) = rest.split_at(step.min(rest.len()));
+            let songs = crate::spotify_desktop::details(&session, now).await?;
+            all.extend(songs.iter().cloned());
+            if send.send(Update::More(songs)).is_err() {
+                // Nobody's looking any more.
+                return Err(String::new());
+            }
+            rest = later;
+            step = crate::spotify_desktop::BATCH * crate::spotify_desktop::AT_ONCE;
+        }
+        Ok::<_, String>((all, revision))
+    };
+    match read.await {
+        Ok((songs, revision)) => {
+            let revision = revision.or(collection.revision.clone());
+            with_saved(|saved| saved.songs.insert(collection.key(), SavedSongs { revision, songs }));
+            store();
+            let _ = send.send(Update::Done);
+        }
+        Err(why) if why.is_empty() => {}
+        Err(why) => {
+            let _ = send.send(Update::Failed(why));
+        }
     }
 }
 

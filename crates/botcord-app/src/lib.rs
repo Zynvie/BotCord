@@ -51,6 +51,7 @@ pub fn run(options: RunOptions) {
             settings::AppSettings::load(cx);
             if let Some(dir) = botcord_core::config_dir() {
                 botcord_voice::spotify_account::init(dir.join("spotify"));
+                botcord_core::session::runtime().spawn(botcord_voice::spotify_account::warm());
             }
             cx.set_global(voice_engine.clone().map_or_else(voice::VoiceEngine::songbird, voice::VoiceEngine));
             ui::devtools::init(cx);

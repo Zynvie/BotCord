@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use botcord_core::APP_ID;
 use botcord_voice::{
     Source,
-    spotify_library::{self, Collection, Kind, Song},
+    spotify_library::{self, Collection, Kind, Song, Update},
 };
 use gpui_kit::assets::IconName;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
@@ -114,6 +114,8 @@ pub struct PlayerWindow {
     /// once it is.
     connected: bool,
     scrub: Option<f32>,
+    /// The shown list's songs are still coming in.
+    more_songs: bool,
     songs_scroll: UniformListScrollHandle,
     _subscriptions: Vec<Subscription>,
 }
@@ -166,6 +168,7 @@ impl PlayerWindow {
             shown: Shown::Nothing,
             connected: false,
             scrub: None,
+            more_songs: false,
             songs_scroll: UniformListScrollHandle::new(),
             _subscriptions: subscriptions,
         };
@@ -192,15 +195,20 @@ impl PlayerWindow {
     }
 
     fn load_library(&mut self, cx: &mut Context<Self>) {
-        self.library = Load::Loading;
+        // The library as last read shows at once while it's read again.
+        if !matches!(self.library, Load::Ready(_)) {
+            self.library = spotify_library::saved_library().map_or(Load::Loading, Load::Ready);
+        }
         let task = botcord_core::session::runtime().spawn(spotify_library::library());
         cx.spawn(async move |this, cx| {
             let found = task.await.unwrap_or_else(|_| Err("Couldn't read your library.".into()));
             let _ = this.update(cx, |this, cx| {
-                this.library = match found {
-                    Ok(found) => Load::Ready(found),
-                    Err(why) => Load::Failed(why.into()),
-                };
+                match found {
+                    Ok(found) => this.library = Load::Ready(found),
+                    // What's shown stays when reading it again fails.
+                    Err(_) if matches!(this.library, Load::Ready(_)) => {}
+                    Err(why) => this.library = Load::Failed(why.into()),
+                }
                 cx.notify();
             });
         })
@@ -209,23 +217,63 @@ impl PlayerWindow {
     }
 
     fn open_collection(&mut self, collection: Collection, cx: &mut Context<Self>) {
-        if matches!(&self.shown, Shown::Collection(shown, _) if *shown == collection) {
+        if matches!(&self.shown, Shown::Collection(shown, _) if shown.same(&collection)) {
             return;
         }
-        self.shown = Shown::Collection(collection.clone(), Load::Loading);
         self.songs_scroll.scroll_to_item(0, ScrollStrategy::Top);
-        let task = botcord_core::session::runtime().spawn(async move { spotify_library::songs(&collection).await.map(|songs| (collection, songs)) });
+        let saved = spotify_library::saved_songs(&collection);
+        // Songs read before, from an unchanged playlist: nothing to ask.
+        if let Some((songs, true)) = saved {
+            self.shown = Shown::Collection(collection, Load::Ready(songs));
+            self.more_songs = false;
+            cx.notify();
+            return;
+        }
+        // Without an earlier copy songs show as they come; with one, it shows
+        // until the new list is all in.
+        let streaming = saved.is_none();
+        self.shown = Shown::Collection(collection.clone(), saved.map_or(Load::Loading, |(songs, _)| Load::Ready(songs)));
+        self.more_songs = streaming;
+        let (send, mut updates) = tokio::sync::mpsc::unbounded_channel();
+        botcord_core::session::runtime().spawn(spotify_library::songs(collection.clone(), send));
         cx.spawn(async move |this, cx| {
-            let found = task.await.unwrap_or_else(|_| Err("Couldn't read those songs.".into()));
-            let _ = this.update(cx, |this, cx| {
-                let Shown::Collection(shown, load) = &mut this.shown else { return };
-                match found {
-                    Ok((collection, songs)) if *shown == collection => *load = Load::Ready(songs),
-                    Ok(_) => {}
-                    Err(why) => *load = Load::Failed(why.into()),
+            let mut fresh = Vec::new();
+            while let Some(update) = updates.recv().await {
+                let finished = !matches!(update, Update::More(_));
+                let gone = this
+                    .update(cx, |this, cx| {
+                        let Shown::Collection(shown, load) = &mut this.shown else { return true };
+                        if !shown.same(&collection) {
+                            return true;
+                        }
+                        match update {
+                            Update::More(songs) if streaming => match load {
+                                Load::Ready(shown) => shown.extend(songs),
+                                _ => *load = Load::Ready(songs),
+                            },
+                            Update::More(songs) => fresh.extend(songs),
+                            Update::Done => {
+                                if !streaming {
+                                    *load = Load::Ready(std::mem::take(&mut fresh));
+                                }
+                                this.more_songs = false;
+                            }
+                            Update::Failed(why) => {
+                                // Songs already shown stay.
+                                if !matches!(load, Load::Ready(_)) {
+                                    *load = Load::Failed(why.into());
+                                }
+                                this.more_songs = false;
+                            }
+                        }
+                        cx.notify();
+                        false
+                    })
+                    .unwrap_or(true);
+                if gone || finished {
+                    break;
                 }
-                cx.notify();
-            });
+            }
         })
         .detach();
         cx.notify();
@@ -515,7 +563,7 @@ impl PlayerWindow {
                 .iter()
                 .enumerate()
                 .map(|(ix, collection)| {
-                    let current = selected.as_ref() == Some(collection);
+                    let current = selected.as_ref().is_some_and(|selected| selected.same(collection));
                     let kind = match collection.kind {
                         Kind::Liked => "Playlist",
                         Kind::Playlist => "Playlist",
@@ -842,7 +890,14 @@ impl PlayerWindow {
                         }
                     }));
                 let body = match load {
-                    Load::Ready(songs) => self.song_rows("player-songs", songs.clone(), true, playing, cx).into_any_element(),
+                    Load::Ready(songs) => div()
+                        .flex_1()
+                        .min_h_0()
+                        .flex()
+                        .flex_col()
+                        .child(self.song_rows("player-songs", songs.clone(), true, playing, cx))
+                        .when(self.more_songs, |this| this.child(div().px(px(24.)).py(px(8.)).text_size(px(12.)).text_color(c.text_muted).child("Loading more songs…")))
+                        .into_any_element(),
                     Load::Failed(why) => note(why.clone(), c.danger),
                     _ => note("Loading songs…".into(), c.text_muted),
                 };
@@ -1130,7 +1185,8 @@ impl PlayerWindow {
                             let volume = if (value - 0.5).abs() < 0.02 { 1. } else { value * 2. };
                             voice.update(cx, |voice, cx| voice.set_volume(volume, cx));
                         })
-                    })),
+                    }))
+                    .child(div().w(px(40.)).text_size(px(12.)).text_color(c.text_muted).text_right().child(format!("{}%", (volume * 100.).round()))),
             )
     }
 }

@@ -10,7 +10,7 @@ use librespot_protocol::{
     extended_metadata::{BatchedEntityRequest, EntityRequest, ExtensionQuery},
     extension_kind::ExtensionKind,
     metadata::Track as TrackMessage,
-    playlist4_external::SelectedListContent,
+    playlist4_external::{MetaItem, SelectedListContent},
 };
 use protobuf::{EnumOrUnknown, Message};
 use serde_json::Value;
@@ -18,9 +18,9 @@ use serde_json::Value;
 use crate::spotify_library::{Collection, Kind, Song};
 
 /// Songs asked about in one request, as the desktop app does.
-const BATCH: usize = 100;
+pub(crate) const BATCH: usize = 100;
 /// Playlists or batches asked for at the same time.
-const AT_ONCE: usize = 6;
+pub(crate) const AT_ONCE: usize = 6;
 /// Past this many songs a list stops loading, so a huge one stays quick.
 const MOST_SONGS: usize = 2000;
 
@@ -28,24 +28,65 @@ fn failed(error: librespot_core::Error) -> String {
     format!("Spotify said no: {error}")
 }
 
-/// Your playlists, in the order of Spotify's sidebar, folders left out.
+/// Your playlists, in the order of Spotify's sidebar, folders left out. The
+/// list carries each playlist's name, cover and length, so this is one request.
 pub(crate) async fn playlists(session: &Session) -> Result<Vec<Collection>, String> {
+    let me = session.username();
     let bytes = session.spclient().get_rootlist(0, Some(500)).await.map_err(failed)?;
     let list = SelectedListContent::parse_from_bytes(&bytes).map_err(|_| "Couldn't read your playlists.".to_owned())?;
-    let me = session.username();
-    let uris: Vec<SpotifyUri> = list.contents.items.iter().filter_map(|item| item.uri.as_deref()).filter(|uri| uri.starts_with("spotify:playlist:")).filter_map(|uri| SpotifyUri::from_uri(uri).ok()).collect();
-    let mut found = vec![None; uris.len()];
-    for (chunk_at, chunk) in uris.chunks(AT_ONCE).enumerate() {
-        let mut reads = tokio::task::JoinSet::new();
-        for (at, uri) in chunk.iter().enumerate() {
-            let (session, uri, me) = (session.clone(), uri.clone(), me.clone());
-            reads.spawn(async move { (at, Playlist::get(&session, &uri).await.ok().and_then(|playlist| collection(&playlist, &me))) });
+    let contents = &list.contents;
+    let mut found = Vec::new();
+    let mut missing = Vec::new();
+    for (at, item) in contents.items.iter().enumerate() {
+        let Some(uri) = item.uri.as_deref().filter(|uri| uri.starts_with("spotify:playlist:")) else { continue };
+        let Some(id) = uri.strip_prefix("spotify:playlist:") else { continue };
+        // The details for each item stand at the same place in `meta_items`.
+        match contents.meta_items.get(at).and_then(|meta| from_meta(id, meta, &me)) {
+            Some(playlist) => found.push(Some(playlist)),
+            None => {
+                missing.push((found.len(), uri.to_owned()));
+                found.push(None);
+            }
         }
-        while let Some(Ok((at, playlist))) = reads.join_next().await {
-            found[chunk_at * AT_ONCE + at] = playlist;
+    }
+    // Any the list left bare are asked for one by one.
+    for chunk in missing.chunks(AT_ONCE) {
+        let mut reads = tokio::task::JoinSet::new();
+        for (at, uri) in chunk {
+            let (session, uri, me, at) = (session.clone(), uri.clone(), me.clone(), *at);
+            reads.spawn(async move {
+                let uri = SpotifyUri::from_uri(&uri).ok()?;
+                Some((at, collection(&Playlist::get(&session, &uri).await.ok()?, &me)?))
+            });
+        }
+        while let Some(read) = reads.join_next().await {
+            if let Ok(Some((at, playlist))) = read {
+                found[at] = Some(playlist);
+            }
         }
     }
     Ok(found.into_iter().flatten().collect())
+}
+
+fn from_meta(id: &str, meta: &MetaItem, me: &str) -> Option<Collection> {
+    let attributes = meta.attributes.as_ref()?;
+    let name = attributes.name.clone().filter(|name| !name.is_empty())?;
+    let image = attributes
+        .picture_size
+        .iter()
+        .find(|size| size.target_name() == "default")
+        .or(attributes.picture_size.first())
+        .map(|size| size.url().to_owned())
+        .or_else(|| attributes.picture.as_deref().filter(|picture| !picture.is_empty()).map(|picture| format!("https://i.scdn.co/image/{}", hex(picture))));
+    Some(Collection {
+        kind: Kind::Playlist,
+        id: id.to_owned(),
+        name,
+        by: meta.owner_username.as_deref().and_then(|user| owner(user, me)),
+        songs: meta.length.map(|length| length.max(0) as u32),
+        image,
+        revision: meta.revision.as_deref().map(hex),
+    })
 }
 
 /// `me`: your username, whose own playlists show their length instead.
@@ -60,7 +101,15 @@ fn collection(playlist: &Playlist, me: &str) -> Option<Collection> {
         .or(attributes.picture_sizes.first())
         .map(|size| size.url.clone())
         .or_else(|| (!attributes.picture.is_empty()).then(|| format!("https://i.scdn.co/image/{}", hex(&attributes.picture))));
-    Some(Collection { kind: Kind::Playlist, id: playlist.id.to_id().ok()?, name: playlist.name().to_owned(), by: user.as_deref().and_then(|user| owner(user, me)), songs: Some(playlist.length.max(0) as u32), image })
+    Some(Collection {
+        kind: Kind::Playlist,
+        id: playlist.id.to_id().ok()?,
+        name: playlist.name().to_owned(),
+        by: user.as_deref().and_then(|user| owner(user, me)),
+        songs: Some(playlist.length.max(0) as u32),
+        image,
+        revision: (!playlist.revision.is_empty()).then(|| hex(&playlist.revision)),
+    })
 }
 
 /// Who made a playlist, as shown. Only usernames come over this connection.
@@ -77,21 +126,22 @@ fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
-/// The songs of a playlist, album or the liked songs, in order.
-pub(crate) async fn songs(session: &Session, collection: &Collection) -> Result<Vec<Song>, String> {
-    let uris: Vec<SpotifyUri> = match collection.kind {
-        Kind::Liked => liked(session).await?,
+/// The songs of a playlist, album or the liked songs, in order, and the
+/// list's revision when it has one.
+pub(crate) async fn uris(session: &Session, collection: &Collection) -> Result<(Vec<SpotifyUri>, Option<String>), String> {
+    let (uris, revision): (Vec<SpotifyUri>, Option<String>) = match collection.kind {
+        Kind::Liked => (liked(session).await?, None),
         Kind::Playlist => {
             let uri = SpotifyUri::from_uri(&format!("spotify:playlist:{}", collection.id)).map_err(failed)?;
-            Playlist::get(session, &uri).await.map_err(failed)?.tracks().cloned().collect()
+            let playlist = Playlist::get(session, &uri).await.map_err(failed)?;
+            (playlist.tracks().cloned().collect(), (!playlist.revision.is_empty()).then(|| hex(&playlist.revision)))
         }
         Kind::Album => {
             let uri = SpotifyUri::from_uri(&format!("spotify:album:{}", collection.id)).map_err(failed)?;
-            Album::get(session, &uri).await.map_err(failed)?.tracks().cloned().collect()
+            (Album::get(session, &uri).await.map_err(failed)?.tracks().cloned().collect(), None)
         }
     };
-    let uris: Vec<SpotifyUri> = uris.into_iter().filter(|uri| matches!(uri, SpotifyUri::Track { .. })).take(MOST_SONGS).collect();
-    details(session, &uris).await
+    Ok((uris.into_iter().filter(|uri| matches!(uri, SpotifyUri::Track { .. })).take(MOST_SONGS).collect(), revision))
 }
 
 /// The liked songs, newest first, as Spotify lists them to play.
@@ -120,7 +170,7 @@ async fn liked(session: &Session) -> Result<Vec<SpotifyUri>, String> {
 }
 
 /// Names, artists, lengths and covers of `uris`, a hundred to a request.
-async fn details(session: &Session, uris: &[SpotifyUri]) -> Result<Vec<Song>, String> {
+pub(crate) async fn details(session: &Session, uris: &[SpotifyUri]) -> Result<Vec<Song>, String> {
     let mut known: HashMap<String, Song> = HashMap::new();
     let batches: Vec<Vec<SpotifyUri>> = uris.chunks(BATCH).map(<[SpotifyUri]>::to_vec).collect();
     for group in batches.chunks(AT_ONCE) {

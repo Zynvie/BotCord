@@ -188,9 +188,13 @@ async fn forget(account: &Account) {
 
 /// Saves the token that gets new library tokens, readable only by this user.
 fn keep_refresh(account: &Account, refresh: &str) {
-    if refresh.is_empty() {
-        return;
+    if !refresh.is_empty() {
+        write_private(&account.dir.join(WEB_TOKEN), refresh.as_bytes());
     }
+}
+
+/// Writes `bytes` to `path` in the Spotify folder, readable only by this user.
+pub(crate) fn write_private(path: &std::path::Path, bytes: &[u8]) {
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create(true).truncate(true);
     #[cfg(unix)]
@@ -198,10 +202,25 @@ fn keep_refresh(account: &Account, refresh: &str) {
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600);
     }
-    let _ = std::fs::create_dir_all(&account.dir);
-    if let Ok(mut file) = options.open(account.dir.join(WEB_TOKEN)) {
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    if let Ok(mut file) = options.open(path) {
         use std::io::Write;
-        let _ = file.write_all(refresh.as_bytes());
+        let _ = file.write_all(bytes);
+    }
+}
+
+/// The folder the Spotify login and library are kept in.
+pub(crate) fn folder() -> Option<PathBuf> {
+    ACCOUNT.get().map(|account| account.dir.clone())
+}
+
+/// Connects to Spotify and refreshes the library in the background, so the
+/// player opens with it ready. Does nothing without a connected account.
+pub async fn warm() {
+    if connected() && session().await.is_ok() {
+        let _ = crate::spotify_library::library().await;
     }
 }
 
