@@ -181,6 +181,7 @@ pub async fn disconnect() {
 
 async fn forget(account: &Account) {
     crate::spotify_library::forget();
+    crate::ready::forget_videos();
     let _ = std::fs::remove_file(account.dir.join("credentials.json"));
     let _ = std::fs::remove_file(account.dir.join(WEB_TOKEN));
     account.web.lock().await.take();

@@ -15,6 +15,7 @@ mod songbird_engine;
 mod speaker;
 pub mod spotify;
 pub mod spotify_account;
+mod ready;
 mod spotify_desktop;
 pub mod spotify_library;
 pub mod youtube;
@@ -124,6 +125,8 @@ pub trait Connection: Send {
     fn set_mic(&mut self, mic: Option<MicFeed>);
     /// Keeps the microphone quiet; what's played still goes out.
     fn set_mute(&mut self, mute: bool);
+    /// Gets `source` ready to play next, so it starts at once when it does.
+    fn prepare(&mut self, _source: &Source) {}
     /// Plays everyone else's voices there, or nowhere with none.
     fn set_playback(&mut self, playback: Option<Playback>);
     /// Hangs up. The connection does nothing after this.

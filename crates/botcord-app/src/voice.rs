@@ -500,6 +500,10 @@ impl VoiceModel {
         if let (Some(source), Some(connection)) = (source, &mut self.connection) {
             connection.play(source);
         }
+        // What's next gets ready while this plays, so it starts at once.
+        if let (Some(next), Some(connection)) = (self.queue.upcoming.front(), &mut self.connection) {
+            connection.prepare(&next.source);
+        }
         cx.notify();
     }
 

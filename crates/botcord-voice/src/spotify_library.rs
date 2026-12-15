@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::sync::mpsc::UnboundedSender;
 
-use crate::spotify_account;
+use crate::{spotify_account, TrackInfo};
 
 const API: &str = "https://api.spotify.com/v1";
 /// Past this many songs a list stops loading, so a huge one stays quick.
@@ -144,6 +144,17 @@ pub fn saved_songs(collection: &Collection) -> Option<(Vec<Song>, bool)> {
         let kept = saved.songs.get(&collection.key())?;
         let current = collection.revision.is_some() && kept.revision == collection.revision;
         Some((kept.songs.clone(), current))
+    })
+}
+
+/// A song from a list read before, so playing it needn't ask Spotify what it is.
+pub(crate) fn known(link: &str) -> Option<crate::spotify::Song> {
+    let (_, id) = crate::spotify::kind_and_id(link)?;
+    let song = with_saved(|saved| saved.songs.values().flat_map(|kept| &kept.songs).find(|song| crate::spotify::kind_and_id(&song.link).is_some_and(|(_, other)| other == id)).cloned())?;
+    let first = song.artist.split(", ").next().filter(|artist| !artist.is_empty()).map(str::to_owned);
+    Some(crate::spotify::Song {
+        info: TrackInfo { title: Some(song.title), artist: (!song.artist.is_empty()).then_some(song.artist), duration: song.duration, thumbnail: song.image },
+        artist: first,
     })
 }
 

@@ -15,7 +15,7 @@ use songbird::{
     Config, CoreEvent, Driver, Event, EventContext, EventHandler, TrackEvent,
     driver::{DecodeConfig, DecodeMode},
     id::{ChannelId, GuildId, UserId},
-    input::{File, Input, RawAdapter, YoutubeDl},
+    input::{File, Input, LiveInput, RawAdapter, YoutubeDl},
     tracks::{PlayMode, TrackHandle},
 };
 use tokio::{runtime::Handle, sync::{Mutex, mpsc::UnboundedSender}};
@@ -153,40 +153,29 @@ impl Connection for SongbirdConnection {
                 }
             }
             // Without one, or when Spotify refuses, its songs play from YouTube.
-            let spotify = match &source {
-                Source::Link(url) if crate::spotify::is_spotify(url) => match async { let song = crate::spotify::look_up(&http, url).await?; let video = crate::spotify::find_on_youtube(&song).await?; Ok::<_, String>((song, video)) }.await {
-                    Ok(found) => Some(found),
-                    Err(message) => {
-                        if current.load(Ordering::SeqCst) == generation {
-                            let _ = events.send(VoiceEvent::TrackFailed(message));
+            // Links were usually got ready while the one before played.
+            let (input, info): (Input, TrackInfo) = match &source {
+                Source::File(path) => {
+                    let mut input: Input = File::new(path.clone()).into();
+                    let info = input.aux_metadata().await.map(|meta| TrackInfo { title: meta.title.or(meta.track), artist: meta.artist.or(meta.channel), duration: meta.duration, thumbnail: meta.thumbnail }).unwrap_or_default();
+                    (input, info)
+                }
+                Source::Link(url) => {
+                    let started = async {
+                        let ready = crate::ready::get(&http, url).await?;
+                        let ytdl = YoutubeDl::new(http.clone(), ready.page.clone());
+                        let stream = ytdl.get_stream(&ready.output).await.map_err(|error| format!("Couldn't play that link: {error}"))?;
+                        Ok::<_, String>((Input::Live(LiveInput::Raw(stream), Some(Box::new(ytdl))), ready.info.clone()))
+                    };
+                    match started.await {
+                        Ok(started) => started,
+                        Err(message) => {
+                            if current.load(Ordering::SeqCst) == generation {
+                                let _ = events.send(VoiceEvent::TrackFailed(message));
+                            }
+                            return;
                         }
-                        return;
                     }
-                },
-                _ => None,
-            };
-            let mut input: Input = match (&source, &spotify) {
-                (_, Some((_, video))) => YoutubeDl::new(http, video.clone()).into(),
-                (Source::File(path), _) => File::new(path.clone()).into(),
-                (Source::Link(url), _) => YoutubeDl::new(http, url.clone()).into(),
-            };
-            // For links this runs yt-dlp, which says what it is or why not.
-            let info = match input.aux_metadata().await {
-                Ok(meta) => match &spotify {
-                    // Spotify's names, with the length of what really plays.
-                    Some((song, _)) => TrackInfo { duration: meta.duration.or(song.info.duration), ..song.info.clone() },
-                    None => TrackInfo { title: meta.title.or(meta.track), artist: meta.artist.or(meta.channel), duration: meta.duration, thumbnail: meta.thumbnail },
-                },
-                Err(error) => {
-                    if let Source::Link(_) = source {
-                        let error = error.to_string();
-                        let message = if error.contains("No such file") || error.contains("not found") { "yt-dlp isn't installed, so links can't play.".to_owned() } else { format!("Couldn't play that link: {error}") };
-                        if current.load(Ordering::SeqCst) == generation {
-                            let _ = events.send(VoiceEvent::TrackFailed(message));
-                        }
-                        return;
-                    }
-                    TrackInfo::default()
                 }
             };
             if current.load(Ordering::SeqCst) != generation {
@@ -287,6 +276,18 @@ impl Connection for SongbirdConnection {
 
     fn set_mute(&mut self, mute: bool) {
         self.muted.store(mute, Ordering::Relaxed);
+    }
+
+    fn prepare(&mut self, source: &Source) {
+        let Source::Link(url) = source else { return };
+        // Spotify plays its own songs while it lets this account.
+        if crate::spotify::is_spotify(url) && crate::spotify_account::connected() && !crate::spotify_account::refused() {
+            return;
+        }
+        let (http, url) = (self.http.clone(), url.clone());
+        self.runtime.spawn(async move {
+            let _ = crate::ready::get(&http, &url).await;
+        });
     }
 
     fn set_playback(&mut self, playback: Option<Playback>) {
