@@ -3117,7 +3117,9 @@ fn message_menu(message: &Rc<ChatMessage>, context: &MenuContext, at: Point<Pixe
         }).icon(IconName::FaceSlightlySmilingPlus));
     }
     items.push(MenuItem::Separator);
-    if own && is_text {
+    // Laid-out messages have no text to edit, only their components.
+    let laid_out = message.components.iter().any(|block| !matches!(block, botcord_core::components::Block::Row(_)));
+    if own && is_text && !laid_out {
         let (view, message) = (view.clone(), message.clone());
         items.push(MenuItem::action("Edit Message", move |window, cx| {
             view.update(cx, |view, cx| view.start_edit(&message, window, cx)).ok();

@@ -11,6 +11,10 @@ use twilight_model::{
 };
 
 use crate::components::{self, Block};
+
+mod layout;
+
+pub use layout::{Accessory, Kind, MAX_COMPONENTS, MAX_GALLERY, MAX_SECTION_TEXTS, MAX_TEXT, Media, Part, components as layout_components, text_length as layout_text_length};
 use crate::embeds::{self, Embed};
 use crate::server_settings::send_json;
 use crate::session::{Api, ApiFuture, RawMethod};
@@ -41,6 +45,9 @@ pub struct Draft {
     pub content: String,
     pub embeds: Vec<EmbedDraft>,
     pub rows: Vec<Row>,
+    /// Laid out with the newer components instead of text, embeds and
+    /// rows, which are then not sent.
+    pub layout: Option<Vec<Part>>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -147,12 +154,15 @@ pub struct OptionDraft {
 impl Draft {
     /// What a new builder starts with: one empty embed.
     pub fn starter() -> Self {
-        Self { content: String::new(), embeds: vec![EmbedDraft { color: Some(0x5865f2), ..EmbedDraft::default() }], rows: Vec::new() }
+        Self { embeds: vec![EmbedDraft { color: Some(0x5865f2), ..EmbedDraft::default() }], ..Self::default() }
     }
 
     /// The body Discord takes for sending or editing it. Every part is
     /// there, empty or not, so an edit also takes away what was removed.
     pub fn to_json(&self) -> Value {
+        if let Some(parts) = &self.layout {
+            return json!({"flags": LAYOUT_FLAG, "components": parts.iter().map(Part::to_json).collect::<Vec<_>>()});
+        }
         json!({
             "content": self.content,
             "embeds": self.embeds.iter().map(EmbedDraft::to_json).collect::<Vec<_>>(),
@@ -167,8 +177,10 @@ impl Draft {
         let Some(object) = value.as_object() else {
             return Err("That isn't a message: expected a JSON object.".into());
         };
-        if object.get("flags").and_then(Value::as_u64).is_some_and(|flags| flags & LAYOUT_FLAG != 0) {
-            return Err("This message uses Discord's newer layout components, which the builder can't edit yet.".into());
+        let components = array(object.get("components"));
+        let flagged = object.get("flags").and_then(Value::as_u64).is_some_and(|flags| flags & LAYOUT_FLAG != 0);
+        if flagged || components.iter().any(|component| component.get("type").and_then(Value::as_u64) != Some(1)) {
+            return Ok(Draft { layout: Some(components.iter().map(Part::from_json).collect()), ..Draft::default() });
         }
         let bare_embed = ["title", "description", "fields", "author", "footer", "image"].iter().any(|key| object.contains_key(*key))
             && !object.contains_key("embeds");
@@ -176,15 +188,57 @@ impl Draft {
         let mut draft = Draft {
             content: text(object.get("content")),
             embeds: embeds.iter().filter(|embed| embed.get("type").and_then(Value::as_str).is_none_or(|kind| kind == "rich")).map(EmbedDraft::from_json).collect(),
-            rows: Vec::new(),
+            ..Draft::default()
         };
-        for row in array(object.get("components")) {
-            if row.get("type").and_then(Value::as_u64) != Some(1) {
-                return Err("This message uses Discord's newer layout components, which the builder can't edit yet.".into());
-            }
-            draft.rows.push(Row::from_json(&row));
-        }
+        draft.rows = components.iter().map(Row::from_json).collect();
         Ok(draft)
+    }
+
+    /// The same message laid out with the newer components: the text on
+    /// top, each embed as a container, then the rows.
+    pub fn to_layout(&self) -> Vec<Part> {
+        let mut parts = Vec::new();
+        if !self.content.trim().is_empty() {
+            parts.push(Part::Text(self.content.clone()));
+        }
+        for embed in self.embeds.iter().filter(|embed| !embed.is_empty()) {
+            let mut inside = Vec::new();
+            let mut lines = Vec::new();
+            if !embed.author.trim().is_empty() {
+                lines.push(format!("-# {}", embed.author.trim()));
+            }
+            match (embed.title.trim(), embed.url.trim()) {
+                ("", _) => {}
+                (title, "") => lines.push(format!("## {title}")),
+                (title, url) => lines.push(format!("## [{title}]({url})")),
+            }
+            if !embed.description.trim().is_empty() {
+                lines.push(embed.description.clone());
+            }
+            for field in &embed.fields {
+                lines.push(format!("**{}**\n{}", field.name, field.value));
+            }
+            let text = lines.join("\n");
+            if !text.is_empty() {
+                inside.push(match embed.thumbnail.trim() {
+                    "" => Part::Text(text),
+                    url => Part::Section { texts: vec![text], accessory: Accessory::Thumbnail(Media { url: url.to_owned(), ..Media::default() }) },
+                });
+            }
+            if !embed.image.trim().is_empty() {
+                inside.push(Part::Gallery(vec![Media { url: embed.image.trim().to_owned(), ..Media::default() }]));
+            }
+            if !embed.footer.trim().is_empty() {
+                inside.push(Part::Separator { divider: true, large: false });
+                inside.push(Part::Text(format!("-# {}", embed.footer.trim())));
+            }
+            parts.push(Part::Container { color: embed.color, spoiler: false, parts: inside });
+        }
+        parts.extend(self.rows.iter().map(|row| match row {
+            Row::Kept(value) => Part::Kept(value.clone()),
+            row => Part::Row(row.clone()),
+        }));
+        parts
     }
 
     /// A message the bot sent, for "Edit with Builder".
@@ -195,6 +249,9 @@ impl Draft {
 
     /// Everything Discord would refuse, in words, first problem first.
     pub fn problems(&self) -> Vec<String> {
+        if let Some(parts) = &self.layout {
+            return layout::problems(parts);
+        }
         let mut out = Vec::new();
         let mut too_long = |what: &str, text: &str, max: usize| {
             let length = text.chars().count();
@@ -254,71 +311,7 @@ impl Draft {
         }
         let mut ids = Vec::new();
         for (ix, row) in self.rows.iter().enumerate() {
-            let name = format!("Row {}", ix + 1);
-            match row {
-                Row::Buttons(buttons) => {
-                    if buttons.is_empty() {
-                        out.push(format!("{name} has no buttons. Add one or remove the row."));
-                    }
-                    if buttons.len() > MAX_BUTTONS {
-                        out.push(format!("{name} has more than {MAX_BUTTONS} buttons."));
-                    }
-                    for (n, button) in buttons.iter().enumerate() {
-                        let what = format!("{name}, button {}", n + 1);
-                        if button.label.trim().is_empty() && button.emoji.trim().is_empty() {
-                            out.push(format!("{what} needs a label or an emoji."));
-                        }
-                        if button.label.chars().count() > MAX_LABEL {
-                            out.push(format!("{what}'s label is longer than {MAX_LABEL} characters."));
-                        }
-                        if !button.emoji.trim().is_empty() && parse_emoji(&button.emoji).is_none() {
-                            out.push(format!("{what}'s emoji isn't one emoji or <:name:id>."));
-                        }
-                        let target = button.target.trim();
-                        if button.style == Style::Link {
-                            if !is_link(target) && !target.starts_with("discord://") {
-                                out.push(format!("{what} is a link, so it needs a URL starting with https://."));
-                            }
-                        } else {
-                            check_id(&mut out, &mut ids, &what, target);
-                        }
-                    }
-                }
-                Row::Select(select) => {
-                    check_id(&mut out, &mut ids, &format!("{name}'s menu"), select.custom_id.trim());
-                    if select.placeholder.chars().count() > MAX_PLACEHOLDER {
-                        out.push(format!("{name}'s placeholder is longer than {MAX_PLACEHOLDER} characters."));
-                    }
-                    if select.options.is_empty() {
-                        out.push(format!("{name}'s menu needs at least one option."));
-                    }
-                    if select.options.len() > MAX_OPTIONS {
-                        out.push(format!("{name}'s menu has more than {MAX_OPTIONS} options."));
-                    }
-                    let mut values = Vec::new();
-                    for (n, option) in select.options.iter().enumerate() {
-                        let what = format!("{name}, option {}", n + 1);
-                        if option.label.trim().is_empty() || option.value.trim().is_empty() {
-                            out.push(format!("{what} needs a label and a value."));
-                        }
-                        if [&option.label, &option.value, &option.description].iter().any(|text| text.chars().count() > MAX_OPTION_TEXT) {
-                            out.push(format!("{what} has text longer than {MAX_OPTION_TEXT} characters."));
-                        }
-                        if !option.emoji.trim().is_empty() && parse_emoji(&option.emoji).is_none() {
-                            out.push(format!("{what}'s emoji isn't one emoji or <:name:id>."));
-                        }
-                        if values.contains(&option.value.trim()) {
-                            out.push(format!("{what} has the same value as another option."));
-                        }
-                        values.push(option.value.trim());
-                    }
-                    let count = select.options.len().max(1) as u8;
-                    if select.min > select.max || select.max == 0 || select.max > count {
-                        out.push(format!("{name}'s menu: the most picks has to be between 1 and {count}, and not fewer than the least."));
-                    }
-                }
-                Row::Kept(_) => {}
-            }
+            row.problems(&format!("Row {}", ix + 1), &mut out, &mut ids);
         }
         if self.content.trim().is_empty() && self.embeds.is_empty() && self.rows.is_empty() {
             out.push("The message is empty. Write something or add an embed.".into());
@@ -340,6 +333,10 @@ impl Draft {
     /// The embeds and rows as a message shows them, through the same paths
     /// messages from Discord take.
     pub fn preview(&self) -> (Vec<Embed>, Vec<Block>) {
+        if let Some(parts) = &self.layout {
+            let parts: Vec<Component> = parts.iter().filter_map(Part::preview_json).filter_map(|part| serde_json::from_value(part).ok()).collect();
+            return (Vec::new(), components::blocks(&parts));
+        }
         let embeds: Vec<DiscordEmbed> = self
             .embeds
             .iter()
@@ -463,15 +460,110 @@ impl Row {
         let mut value = self.to_json();
         if let Some(items) = value.get_mut("components").and_then(Value::as_array_mut) {
             for (ix, item) in items.iter_mut().enumerate() {
-                if item.get("custom_id").is_some_and(|id| id.as_str().is_none_or(str::is_empty)) {
-                    item["custom_id"] = json!(format!("preview-{ix}"));
-                }
-                if item.get("url").is_some_and(|url| url.as_str().is_none_or(str::is_empty)) {
-                    item["url"] = json!("https://discord.com");
-                }
+                *item = Row::fill_in(item.take(), ix);
             }
         }
         value
+    }
+
+    /// A button or menu with an empty custom ID or link given one.
+    fn fill_in(mut item: Value, ix: usize) -> Value {
+        if item.get("custom_id").is_some_and(|id| id.as_str().is_none_or(str::is_empty)) {
+            item["custom_id"] = json!(format!("preview-{ix}"));
+        }
+        if item.get("url").is_some_and(|url| url.as_str().is_none_or(|url| !is_link(url))) {
+            item["url"] = json!("https://discord.com");
+        }
+        item
+    }
+
+    /// Changes the text in one of its boxes: the menu's own with no
+    /// `item`, else a button's or an option's.
+    pub fn set(&mut self, item: Option<usize>, key: &str, value: String) {
+        match (self, item) {
+            (Row::Select(select), None) => match key {
+                "custom_id" => select.custom_id = value,
+                "placeholder" => select.placeholder = value,
+                "min" => select.min = value.trim().parse().unwrap_or(select.min),
+                "max" => select.max = value.trim().parse().unwrap_or(select.max),
+                _ => {}
+            },
+            (Row::Select(select), Some(i)) => {
+                if let Some(option) = select.options.get_mut(i) {
+                    match key {
+                        "label" => option.label = value,
+                        "value" => option.value = value,
+                        "description" => option.description = value,
+                        "emoji" => option.emoji = value,
+                        _ => {}
+                    }
+                }
+            }
+            (Row::Buttons(buttons), Some(i)) => {
+                if let Some(button) = buttons.get_mut(i) {
+                    button.set(key, value);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn custom_ids(&self) -> Vec<String> {
+        match self {
+            Row::Buttons(buttons) => buttons.iter().map(|button| button.target.clone()).collect(),
+            Row::Select(select) => vec![select.custom_id.clone()],
+            Row::Kept(_) => Vec::new(),
+        }
+    }
+
+    fn problems(&self, name: &str, out: &mut Vec<String>, ids: &mut Vec<String>) {
+        match self {
+            Row::Buttons(buttons) => {
+                if buttons.is_empty() {
+                    out.push(format!("{name} has no buttons. Add one or remove the row."));
+                }
+                if buttons.len() > MAX_BUTTONS {
+                    out.push(format!("{name} has more than {MAX_BUTTONS} buttons."));
+                }
+                for (n, button) in buttons.iter().enumerate() {
+                    layout::button_problems(&format!("{name}, button {}", n + 1), button, out, ids);
+                }
+            }
+            Row::Select(select) => {
+                check_id(out, ids, &format!("{name}'s menu"), select.custom_id.trim());
+                if select.placeholder.chars().count() > MAX_PLACEHOLDER {
+                    out.push(format!("{name}'s placeholder is longer than {MAX_PLACEHOLDER} characters."));
+                }
+                if select.options.is_empty() {
+                    out.push(format!("{name}'s menu needs at least one option."));
+                }
+                if select.options.len() > MAX_OPTIONS {
+                    out.push(format!("{name}'s menu has more than {MAX_OPTIONS} options."));
+                }
+                let mut values = Vec::new();
+                for (n, option) in select.options.iter().enumerate() {
+                    let what = format!("{name}, option {}", n + 1);
+                    if option.label.trim().is_empty() || option.value.trim().is_empty() {
+                        out.push(format!("{what} needs a label and a value."));
+                    }
+                    if [&option.label, &option.value, &option.description].iter().any(|text| text.chars().count() > MAX_OPTION_TEXT) {
+                        out.push(format!("{what} has text longer than {MAX_OPTION_TEXT} characters."));
+                    }
+                    if !option.emoji.trim().is_empty() && parse_emoji(&option.emoji).is_none() {
+                        out.push(format!("{what}'s emoji isn't one emoji or <:name:id>."));
+                    }
+                    if values.contains(&option.value.trim()) {
+                        out.push(format!("{what} has the same value as another option."));
+                    }
+                    values.push(option.value.trim());
+                }
+                let count = select.options.len().max(1) as u8;
+                if select.min > select.max || select.max == 0 || select.max > count {
+                    out.push(format!("{name}'s menu: the most picks has to be between 1 and {count}, and not fewer than the least."));
+                }
+            }
+            Row::Kept(_) => {}
+        }
     }
 
     fn from_json(value: &Value) -> Self {
@@ -509,6 +601,15 @@ impl Row {
 }
 
 impl ButtonDraft {
+    pub fn set(&mut self, key: &str, value: String) {
+        match key {
+            "label" => self.label = value,
+            "emoji" => self.emoji = value,
+            "target" => self.target = value,
+            _ => {}
+        }
+    }
+
     fn to_json(&self) -> Value {
         let mut out = json!({"type": 2, "style": self.style.number()});
         if !self.label.trim().is_empty() {
@@ -595,23 +696,24 @@ pub fn send(api: &Arc<dyn Api>, channel: Id<ChannelMarker>, draft: &Draft) -> Ap
     send_json(api, RawMethod::Post, format!("channels/{channel}/messages"), Some(draft.to_json()), None)
 }
 
-/// Puts it in place of one of the bot's messages.
-pub fn edit(api: &Arc<dyn Api>, channel: Id<ChannelMarker>, message: Id<MessageMarker>, draft: &Draft) -> ApiFuture<Message> {
-    send_json(api, RawMethod::Patch, format!("channels/{channel}/messages/{message}"), Some(draft.to_json()), None)
+/// Puts it in place of one of the bot's messages. A message laid out
+/// for the first time loses its old text and embeds, which can't stay.
+pub fn edit(api: &Arc<dyn Api>, channel: Id<ChannelMarker>, message: Id<MessageMarker>, draft: &Draft, first_layout: bool) -> ApiFuture<Message> {
+    let mut body = draft.to_json();
+    if first_layout {
+        body["content"] = json!("");
+        body["embeds"] = json!([]);
+    }
+    send_json(api, RawMethod::Patch, format!("channels/{channel}/messages/{message}"), Some(body), None)
 }
 
 /// A custom ID the draft doesn't use yet, for a new button or menu.
 pub fn new_custom_id(draft: &Draft, base: &str) -> String {
-    let used: Vec<&str> = draft
-        .rows
-        .iter()
-        .flat_map(|row| match row {
-            Row::Buttons(buttons) => buttons.iter().map(|button| button.target.as_str()).collect(),
-            Row::Select(select) => vec![select.custom_id.as_str()],
-            Row::Kept(_) => Vec::new(),
-        })
-        .collect();
-    (1..).map(|n| format!("{base}_{n}")).find(|id| !used.contains(&id.as_str())).expect("there's always a free number")
+    let mut used: Vec<String> = draft.rows.iter().flat_map(Row::custom_ids).collect();
+    if let Some(parts) = &draft.layout {
+        used.extend(layout::custom_ids(parts));
+    }
+    (1..).map(|n| format!("{base}_{n}")).find(|id| !used.contains(id)).expect("there's always a free number")
 }
 
 /// The time now, as an embed's timestamp.
@@ -663,15 +765,15 @@ fn write_emoji(emoji: &Value) -> String {
     }
 }
 
-fn check_id<'a>(out: &mut Vec<String>, ids: &mut Vec<&'a str>, what: &str, id: &'a str) {
+fn check_id(out: &mut Vec<String>, ids: &mut Vec<String>, what: &str, id: &str) {
     if id.is_empty() {
         out.push(format!("{what} needs a custom ID, which is what the bot gets when it's used."));
     } else if id.chars().count() > MAX_CUSTOM_ID {
         out.push(format!("{what}'s custom ID is longer than {MAX_CUSTOM_ID} characters."));
-    } else if ids.contains(&id) {
+    } else if ids.iter().any(|used| used == id) {
         out.push(format!("{what} has the same custom ID as another button or menu."));
     }
-    ids.push(id);
+    ids.push(id.to_owned());
 }
 
 fn is_link(url: &str) -> bool {
@@ -737,8 +839,57 @@ mod tests {
         let draft = Draft::from_json(&bare).unwrap();
         assert_eq!((draft.embeds.len(), draft.embeds[0].color), (1, Some(255)));
         let layout = json!({"flags": 32768, "components": [{"type": 10, "content": "hi"}]});
-        assert!(Draft::from_json(&layout).is_err());
+        assert_eq!(Draft::from_json(&layout).unwrap().layout, Some(vec![Part::Text("hi".into())]));
         assert!(Draft::from_json(&json!([1, 2])).is_err());
+    }
+
+    #[test]
+    fn lays_out_with_the_newer_components() {
+        let value = json!({"flags": 32768, "components": [
+            {"type": 17, "accent_color": 0x5865f2, "components": [
+                {"type": 9, "components": [{"type": 10, "content": "## Season 4"}], "accessory": {"type": 11, "media": {"url": "https://example.com/a.png"}}},
+                {"type": 14, "divider": true, "spacing": 2},
+                {"type": 12, "items": [{"media": {"url": "https://example.com/b.png"}, "description": "Map", "spoiler": true}]},
+                {"type": 1, "components": [{"type": 2, "style": 1, "label": "Join", "custom_id": "join"}]},
+            ]},
+            {"type": 9, "components": [{"type": 10, "content": "Rules"}], "accessory": {"type": 2, "style": 5, "label": "Open", "url": "https://example.com"}},
+            {"type": 13, "file": {"url": "attachment://notes.txt"}},
+        ]});
+        let draft = Draft::from_json(&value).unwrap();
+        let parts = draft.layout.as_ref().unwrap();
+        assert!(matches!(&parts[0], Part::Container { color: Some(0x5865f2), parts, .. } if parts.len() == 4 && matches!(parts[1], Part::Separator { large: true, .. })));
+        assert!(matches!(&parts[1], Part::Section { accessory: Accessory::Button(button), .. } if button.style == Style::Link));
+        assert!(matches!(&parts[2], Part::Kept(_)));
+        assert!(draft.problems().is_empty(), "{:?}", draft.problems());
+        // Written out and read back, it's the same.
+        assert_eq!(Draft::from_json(&draft.to_json()).unwrap(), draft);
+        assert_eq!(draft.to_json()["flags"], json!(32768));
+        assert_eq!(layout::components(parts), 12);
+        let (embeds, blocks) = draft.preview();
+        assert!(embeds.is_empty());
+        assert_eq!(blocks.len(), 3);
+        assert_eq!(new_custom_id(&draft, "join"), "join_1");
+
+        let mut empty = Draft { layout: Some(vec![Part::new(Kind::Container, |_| "x".into()), Part::new(Kind::Gallery, |_| "x".into())]), ..Draft::default() };
+        let problems = empty.problems().join("\n");
+        assert!(problems.contains("Container 1, Text 1 is empty"), "{problems}");
+        assert!(problems.contains("picture 1 needs a link"), "{problems}");
+        empty.layout.as_mut().unwrap()[0].set(None, "color", "#00ff00".into());
+        assert!(matches!(empty.layout.as_ref().unwrap()[0], Part::Container { color: Some(0x00ff00), .. }));
+    }
+
+    #[test]
+    fn turns_embeds_into_containers() {
+        let draft = Draft::from_json(&sample()).unwrap();
+        let parts = draft.to_layout();
+        assert!(matches!(&parts[0], Part::Text(text) if text == "Season 4 starts Friday"));
+        let Part::Container { parts: inside, color, .. } = &parts[1] else { panic!("{parts:?}") };
+        assert_eq!(*color, Some(0x5865f2));
+        assert!(matches!(&inside[0], Part::Text(text) if text.contains("## [Season 4 is here](https://example.com/s4)") && text.contains("**Starts**")));
+        assert!(matches!(&parts[2], Part::Row(Row::Buttons(_))));
+        assert!(matches!(&parts[4], Part::Kept(_)));
+        let laid_out = Draft { layout: Some(parts), ..Draft::default() };
+        assert!(laid_out.problems().is_empty(), "{:?}", laid_out.problems());
     }
 
     #[test]

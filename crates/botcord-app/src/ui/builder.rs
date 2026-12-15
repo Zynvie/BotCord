@@ -34,6 +34,8 @@ use crate::{
     theme::ActiveColors,
 };
 
+mod layout;
+
 struct Modals(Entity<MessageBuilder>);
 
 impl Global for Modals {}
@@ -131,6 +133,9 @@ pub struct MessageBuilder {
     sending: bool,
     /// Counts loads, so an old one finishing late is dropped.
     loads: u64,
+    /// The message being edited has text and embeds, so laying it out
+    /// takes them away; once laid out it can't go back.
+    first_layout: bool,
     focus: FocusHandle,
 }
 
@@ -155,6 +160,7 @@ impl MessageBuilder {
             notice: None,
             sending: false,
             loads: 0,
+            first_layout: false,
             focus: cx.focus_handle(),
         }
     }
@@ -169,6 +175,7 @@ impl MessageBuilder {
         window.focus(&self.focus, cx);
         match message {
             None => {
+                self.first_layout = false;
                 self.load(Draft::starter());
                 self.mode = Mode::Open;
             }
@@ -192,6 +199,7 @@ impl MessageBuilder {
                 }
                 match result.map_err(|error| format!("Couldn't get the message: {error}")).and_then(|message| Draft::from_message(&message)) {
                     Ok(draft) => {
+                        this.first_layout = draft.layout.is_none();
                         this.load(draft);
                         this.mode = Mode::Open;
                     }
@@ -258,6 +266,9 @@ impl MessageBuilder {
 
     /// Takes in what was typed in a box.
     fn set_text(&mut self, uid: u64, key: &'static str, value: String, cx: &mut Context<Self>) {
+        if let Some((path, item)) = layout::place(uid) {
+            return self.set_layout_text(path, item, key, value, cx);
+        }
         let draft = &mut self.draft;
         if uid == CONTENT {
             draft.content = value;
@@ -543,7 +554,8 @@ impl MessageBuilder {
     }
 
     fn clear(&mut self, cx: &mut Context<Self>) {
-        self.load(Draft { content: String::new(), embeds: Vec::new(), rows: Vec::new() });
+        let layout = self.draft.layout.is_some().then(Vec::new);
+        self.load(Draft { layout, ..Draft::default() });
         cx.notify();
     }
 
@@ -578,7 +590,7 @@ impl MessageBuilder {
         }
         let (Some(api), Some(channel)) = (self.session.read(cx).api(), self.channel) else { return };
         let call = match self.editing {
-            Some(id) => core::edit(&api, channel, id, &self.draft),
+            Some(id) => core::edit(&api, channel, id, &self.draft, self.first_layout && self.draft.layout.is_some()),
             None => core::send(&api, channel, &self.draft),
         };
         let editing = self.editing.is_some();
@@ -737,8 +749,68 @@ fn style_color(style: Style) -> Rgba {
 }
 
 impl MessageBuilder {
+    /// Text and embeds, or the newer components.
+    fn render_mode(&self, cx: &mut Context<Self>) -> AnyElement {
+        let c = cx.colors();
+        let laid_out = self.draft.layout.is_some();
+        let locked = laid_out && self.editing.is_some() && !self.first_layout;
+        let tab = |id: &'static str, text: &'static str, on: bool| {
+            div()
+                .id(id)
+                .flex_1()
+                .h(px(30.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(px(4.))
+                .text_size(px(13.))
+                .font_weight(FontWeight::MEDIUM)
+                .when(on, |this| this.bg(c.selected).text_color(c.text))
+                .when(!on, |this| this.cursor_pointer().text_color(c.text_muted).hover(|style| style.text_color(c.text)))
+                .child(text)
+        };
+        let note = if locked {
+            "Discord can't take a message back out of components v2."
+        } else if laid_out && self.editing.is_some() {
+            "Saving lays the message out this way for good, and its text and embeds go."
+        } else if laid_out {
+            "Text, pictures and buttons in any order, in place of text and embeds."
+        } else {
+            ""
+        };
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(6.))
+            .child(
+                div()
+                    .p(px(3.))
+                    .flex()
+                    .gap(px(3.))
+                    .rounded(px(6.))
+                    .bg(c.input)
+                    .child(tab("builder-mode-classic", "Text & Embeds", !laid_out).when(!locked, |this| this.on_click(cx.listener(|this, _, _, cx| this.set_layout(false, cx)))).when(locked, |this| this.opacity(0.5)))
+                    .child(tab("builder-mode-layout", "Components V2", laid_out).on_click(cx.listener(|this, _, _, cx| this.set_layout(true, cx)))),
+            )
+            .when(!note.is_empty(), |this| this.child(div().text_size(px(12.)).text_color(c.text_muted).child(note)))
+            .into_any_element()
+    }
+
     fn render_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let c = cx.colors();
+        let mode = self.render_mode(cx);
+        if self.draft.layout.is_some() {
+            let parts = self.render_layout(window, cx);
+            return div()
+                .id("builder-editor")
+                .w(px(580.))
+                .flex_none()
+                .h_full()
+                .overflow_y_scroll()
+                .bg(c.sidebar)
+                .child(div().p(px(16.)).flex().flex_col().gap(px(14.)).child(mode).children(parts))
+                .into_any_element();
+        }
         let content = self.draft.content.clone();
         let length = content.chars().count();
         let text = self.area(CONTENT, "content", &content, "What the message says, with markdown", window, cx);
@@ -778,7 +850,7 @@ impl MessageBuilder {
             .h_full()
             .overflow_y_scroll()
             .bg(c.sidebar)
-            .child(div().p(px(16.)).flex().flex_col().gap(px(14.)).child(message).children(embeds).child(adds).children(rows))
+            .child(div().p(px(16.)).flex().flex_col().gap(px(14.)).child(mode).child(message).children(embeds).child(adds).children(rows))
             .into_any_element()
     }
 
@@ -1087,6 +1159,14 @@ impl MessageBuilder {
         } else if let Some(problem) = problems.first() {
             let more = if problems.len() > 1 { format!(" (and {} more)", problems.len() - 1) } else { String::new() };
             div().flex().items_center().gap(px(8.)).text_color(c.text_muted).child(Icon::new(IconName::CircleAlert).size(px(16.)).flex_none().text_color(rgb(0xf0b232))).child(div().min_w_0().child(format!("{problem}{more}")))
+        } else if let Some(parts) = &self.draft.layout {
+            div()
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .text_color(c.text_muted)
+                .child(Icon::new(IconName::Check).size(px(16.)).text_color(c.success))
+                .child(format!("Fits Discord's limits · {} / {} components", core::layout_components(parts), core::MAX_COMPONENTS))
         } else {
             let total = self.draft.embed_characters();
             div()
