@@ -3,6 +3,7 @@ pub mod avatar;
 mod bot_profile;
 mod builder;
 mod channel_admin;
+mod composer_format;
 mod channel_sidebar;
 mod chat;
 mod components;

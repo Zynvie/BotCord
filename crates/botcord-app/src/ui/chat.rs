@@ -19,8 +19,8 @@ use botcord_core::{
     session::{self, Cache, MAX_UPLOADS, ReplyTo},
 };
 use gpui_kit::assets::IconName;
-use gpui_kit::component::Icon;
-use gpui_kit::component::input::{Enter, Escape, IndentInline, Input, InputEvent, InputState, MoveDown, MoveUp, Paste, Textarea, TextareaState};
+use gpui_kit::component::{ActiveTheme as _, Icon};
+use gpui_kit::component::input::{Editor, EditorState, Enter, Escape, IndentInline, Input, InputEvent, InputState, MoveDown, MoveUp, Paste, Textarea, TextareaState};
 use gpui_kit::component::message_scroller::{MessageScroller, MessageScrollerState};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -161,7 +161,13 @@ impl Row {
 
 /// Fills a text box with the cursor after the text, where `set_value`
 /// leaves it at the start.
-fn set_value_at_end(input: &mut TextareaState, text: impl Into<SharedString>, window: &mut Window, cx: &mut Context<TextareaState>) {
+fn set_value_at_end(input: &mut EditorState, text: impl Into<SharedString>, window: &mut Window, cx: &mut Context<EditorState>) {
+    input.set_value(text.into(), window, cx);
+    let end = input.value().len();
+    input.set_selections(vec![(end..end, false)], cx);
+}
+
+fn set_textarea_at_end(input: &mut TextareaState, text: impl Into<SharedString>, window: &mut Window, cx: &mut Context<TextareaState>) {
     input.set_value(text.into(), window, cx);
     let end = input.value().len();
     input.set_selections(vec![(end..end, false)], cx);
@@ -180,7 +186,7 @@ pub struct ChatView {
     /// The open channel, if messages can be read and sent in it.
     channel: Option<Id<ChannelMarker>>,
     messages: Entity<MessagesView>,
-    composer: Entity<TextareaState>,
+    composer: Entity<EditorState>,
     /// What was typed in channels other than the open one.
     drafts: HashMap<Id<ChannelMarker>, String>,
     replying: Option<Replying>,
@@ -219,6 +225,10 @@ pub struct ChatView {
     /// Whether the list is away from the newest messages, for the bar on
     /// top of the message box.
     scrolled_up: bool,
+    /// How tall the message box was last drawn.
+    composer_height: Rc<Cell<Pixels>>,
+    /// Markdown and mentions drawn in the message box.
+    formatting: super::composer_format::Formatting,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -243,7 +253,8 @@ impl ChatView {
         let store = session.read(cx).messages.clone();
         let messages = cx.new(|cx| MessagesView::new(session.clone(), store.clone(), profile, viewer, cx));
         let composer = cx.new(|cx| {
-            TextareaState::new(window, cx).auto_grow(1, 12).submit_on_enter(true).placeholder("Message")
+            // An editor, not a textarea: only it can draw formatting as it's typed.
+            EditorState::new(window, cx).scroll_beyond_last_line(Some(0)).line_number(false).folding(false).indent_guides(false).auto_close(false).searchable(false).submit_on_enter(true).placeholder("Message")
         });
         let emoji_picker = cx.new(|cx| EmojiPicker::new(session.clone(), window, cx));
         let thread_name = cx.new(|cx| InputState::new(window, cx).placeholder("Thread name"));
@@ -298,6 +309,7 @@ impl ChatView {
                 InputEvent::PressEnter { shift: false, .. } => this.submit(window, cx),
                 // For the character counter.
                 InputEvent::Change => {
+                    this.format_composer(window, cx);
                     this.suggest(cx);
                     this.send_typing(window, cx);
                 }
@@ -333,6 +345,7 @@ impl ChatView {
                 }
             }),
         ];
+        let formatting = super::composer_format::Formatting::new(&composer, cx);
         let mut this = Self {
             pane,
             session,
@@ -362,6 +375,8 @@ impl ChatView {
             thread_list,
             pins,
             scrolled_up: false,
+            composer_height: Rc::default(),
+            formatting,
             _subscriptions: subscriptions,
         };
         this.follow_selection(window, cx);
@@ -377,6 +392,7 @@ impl ChatView {
             self.attached.clear();
             self.channel = None;
             self.replying = None;
+            self.formatting.forget(cx);
             self.composer.update(cx, |composer, cx| composer.set_value("", window, cx));
             self.messages.update(cx, |messages, cx| messages.reset(cx));
             return;
@@ -411,7 +427,7 @@ impl ChatView {
         self.emoji_picker.update(cx, |picker, cx| picker.close(cx));
         // Keep what was typed for when the person comes back.
         if let Some(previous) = self.channel {
-            let draft = self.composer.read(cx).value().to_string();
+            let draft = self.composer_text(cx);
             if draft.is_empty() {
                 self.drafts.remove(&previous);
             } else {
@@ -430,6 +446,7 @@ impl ChatView {
             Some(channel) => format!("Message #{}", channel.name),
             None => "Message".into(),
         };
+        self.formatting.forget(cx);
         self.composer.update(cx, |composer, cx| {
             set_value_at_end(composer, draft, window, cx);
             composer.set_placeholder(placeholder, window, cx);
@@ -489,6 +506,7 @@ impl ChatView {
             input.focus(window, cx);
         });
         let message = if new.forum { "Write the first message of your post" } else { "Start the conversation" };
+        self.formatting.forget(cx);
         self.composer.update(cx, |composer, cx| {
             composer.set_value("", window, cx);
             composer.set_placeholder(message, window, cx);
@@ -500,7 +518,7 @@ impl ChatView {
     fn create_thread(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(new) = self.composing(cx) else { return };
         let name = self.thread_name.read(cx).value().trim().to_owned();
-        let content = self.with_emoji(self.composer.read(cx).value().trim(), cx);
+        let content = self.with_emoji(self.composer_text(cx).trim(), cx);
         if self.creating {
             return;
         }
@@ -575,12 +593,19 @@ impl ChatView {
         if self.channel.is_none() {
             return;
         }
-        self.composer.update(cx, |composer, cx| {
+        let model = self.session.read(cx);
+        let guild = if model.home { None } else { model.selected_guild };
+        let label = super::composer_format::label(&Segment::User(user), model.cache().map(|cache| &**cache), guild).unwrap_or_default();
+        let end = self.composer.update(cx, |composer, cx| {
             let value = composer.value();
-            let space = if value.is_empty() || value.ends_with(char::is_whitespace) { "" } else { " " };
-            set_value_at_end(composer, format!("{value}{space}<@{user}> "), window, cx);
+            if !(value.is_empty() || value.ends_with(char::is_whitespace)) {
+                set_value_at_end(composer, format!("{value} "), window, cx);
+            }
             composer.focus(window, cx);
+            composer.value().len()
         });
+        let colors = cx.colors();
+        self.formatting.mention(&self.composer, end..end, (format!("<@{user}>"), label), &colors, window, cx);
     }
 
     fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -595,7 +620,7 @@ impl ChatView {
     /// Discord sends a sticker straight away, with whatever was typed.
     fn send(&mut self, stickers: Vec<Sticker>, window: &mut Window, cx: &mut Context<Self>) {
         let Some(channel) = self.channel else { return };
-        let text = self.composer.read(cx).value();
+        let text = self.composer_text(cx);
         let content = text.trim();
         let has_files = self.attached.get(&channel).is_some_and(|files| !files.is_empty()) || !stickers.is_empty();
         if (content.is_empty() && !has_files) || content.chars().count() > messages::MAX_LENGTH || !self.can_send(cx) {
@@ -817,12 +842,50 @@ impl ChatView {
     }
 
     /// Escape drops the reply.
-    fn composer_key(&mut self, event: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+    fn composer_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let keystroke = &event.keystroke;
         if keystroke.key == "escape" && !keystroke.modifiers.modified() && self.replying.is_some() {
             self.cancel_reply(cx);
             cx.stop_propagation();
         }
+        let m = &keystroke.modifiers;
+        if (m.control || m.platform) && !m.alt && !m.shift {
+            let mark = match keystroke.key.as_str() {
+                "b" => "**",
+                "i" => "*",
+                "u" => "__",
+                _ => return,
+            };
+            self.wrap_selection(mark, window, cx);
+            cx.stop_propagation();
+        }
+    }
+
+    /// Ctrl+B and the like: puts `mark` around the selected text, or takes
+    /// it away if it's already there.
+    fn wrap_selection(&mut self, mark: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.composer.update(cx, |composer, cx| {
+            let range = composer.selected_range();
+            let text = composer.value();
+            let n = mark.len();
+            let wrapped = range.start >= n && text.get(range.start - n..range.start) == Some(mark) && text.get(range.end..range.end + n) == Some(mark)
+                // `*` alone shouldn't take half of a `**`.
+                && !(n == 1 && text.get(range.end..range.end + 2) == Some("**") && text.get(range.start.saturating_sub(2)..range.start) == Some("**"));
+            // The marks go in on their own, so mentions inside are kept.
+            if wrapped {
+                composer.set_selections(vec![(range.end..range.end + n, false)], cx);
+                composer.replace("", window, cx);
+                composer.set_selections(vec![(range.start - n..range.start, false)], cx);
+                composer.replace("", window, cx);
+                composer.set_selections(vec![(range.start - n..range.end - n, false)], cx);
+            } else {
+                composer.set_selections(vec![(range.end..range.end, false)], cx);
+                composer.replace(mark.to_owned(), window, cx);
+                composer.set_selections(vec![(range.start..range.start, false)], cx);
+                composer.replace(mark.to_owned(), window, cx);
+                composer.set_selections(vec![(range.start + n..range.end + n, false)], cx);
+            }
+        });
     }
 
     /// Offers emoji for a `:name` typed just before the cursor.
@@ -878,13 +941,10 @@ impl ChatView {
         AppSettings::used_emoji(&item.key, cx);
         let inserted = format!("{} ", item.text);
         self.composer.update(cx, |composer, cx| {
-            let text = composer.value().to_string();
-            let cursor = composer.cursor().min(text.len());
+            let cursor = composer.cursor().min(composer.value().len());
             let start = suggesting.start.min(cursor);
-            let value = format!("{}{inserted}{}", &text[..start], &text[cursor..]);
-            composer.set_value(value, window, cx);
-            let end = start + inserted.len();
-            composer.set_selections(vec![(end..end, false)], cx);
+            composer.set_selections(vec![(start..cursor, false)], cx);
+            composer.replace(inserted, window, cx);
             composer.focus(window, cx);
         });
         self.suggesting = None;
@@ -1067,10 +1127,46 @@ impl ChatView {
         )
     }
 
-    fn render_composer(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    /// Draws the message box's markdown and mentions as they are now.
+    /// What's in the message box, mentions in Discord's `<…>` form.
+    fn composer_text(&self, cx: &App) -> String {
+        self.formatting.raw(&self.composer, cx)
+    }
+
+    fn format_composer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let model = self.session.read(cx);
+        let cache = model.cache().cloned();
+        let guild = if model.home { None } else { model.selected_guild };
+        let colors = cx.colors();
+        self.formatting.refresh(&self.composer, cache.as_deref(), guild, &colors, window, cx);
+    }
+
+    /// The message box: it grows with its text up to 12 lines, then scrolls.
+    fn composer_editor(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let state = self.composer.read(cx);
+        let line = state.line_height().unwrap_or(rems(1.25).to_pixels(window.rem_size()));
+        let content = px(state.content_height_f64() as f32);
+        let height = content.max(line).min(line * 12.);
+        let shown = self.composer_height.clone();
+        shown.set(height);
+        let composer = self.composer.clone();
+        div()
+            .relative()
+            .child(Editor::new(&self.composer).appearance(false).h(height).font_family(cx.theme().font_family.clone()).text_sm().line_height(rems(1.25)))
+            // Laid out at a new height: draw again to fit it.
+            .child(canvas(move |_, window, cx| {
+                let content = px(composer.read(cx).content_height_f64() as f32);
+                let wanted = content.max(line).min(line * 12.);
+                if (wanted - shown.get()).abs() > px(0.5) {
+                    window.refresh();
+                }
+            }, |_, _, _, _| {}).absolute().size_0())
+    }
+
+    fn render_composer(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let c = cx.colors();
         let can_send = (self.channel.is_some() && self.can_send(cx)) || self.composing(cx).is_some();
-        let length = self.composer.read(cx).value().chars().count();
+        let length = self.composer_text(cx).chars().count();
         // Like Discord, count down only near the limit.
         let remaining = messages::MAX_LENGTH as i64 - length as i64;
         let counter = (can_send && remaining < 200).then(|| {
@@ -1095,7 +1191,7 @@ impl ChatView {
                 .capture_action(cx.listener(Self::suggestion_tab))
                 .capture_action(cx.listener(Self::suggestion_escape))
                 .capture_action(cx.listener(Self::paste))
-                .child(Textarea::new(&self.composer).appearance(false))
+                .child(self.composer_editor(window, cx))
         } else {
             let text = if self.channel.is_some() {
                 "You do not have permission to send messages in this channel."
@@ -1133,7 +1229,7 @@ impl ChatView {
         });
         let plus = div()
             .h(px(COMPOSER_HEIGHT) - px(2.))
-            .w(px(52.))
+            .w(px(43.))
             .flex_none()
             .flex()
             .items_center()
@@ -1426,7 +1522,7 @@ impl MessagesView {
         let Body::Text(text) = &message.body else { return };
         let input = cx.new(|cx| TextareaState::new(window, cx).auto_grow(1, 12).submit_on_enter(true));
         input.update(cx, |input, cx| {
-            set_value_at_end(input, text.clone(), window, cx);
+            set_textarea_at_end(input, text.clone(), window, cx);
             input.focus(window, cx);
         });
         let subscription = cx.subscribe_in(&input, window, |this, _, event: &InputEvent, window, cx| match event {
@@ -1823,7 +1919,7 @@ impl Render for MessagesView {
 }
 
 impl Render for ChatView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let c = cx.colors();
         let model = self.session.read(cx);
         let channel = open_channel(model, self.pane);
@@ -1932,7 +2028,7 @@ impl Render for ChatView {
             )
             .when(content_notice && !is_forum, |this| this.child(content_intent_notice(cx)))
             .child(body)
-            .when(show_composer, |this| this.child(self.render_composer(cx)))
+            .when(show_composer, |this| this.child(self.render_composer(window, cx)))
             .child(self.emoji_picker.clone())
             .when_some(self.thread_list.clone(), |this, list| this.child(list))
             .child(self.pins.clone())

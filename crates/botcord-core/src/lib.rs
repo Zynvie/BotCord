@@ -17,6 +17,7 @@ pub mod automod;
 pub mod builder;
 pub mod channel_settings;
 pub mod community;
+pub mod composer;
 pub mod components;
 pub mod devtools;
 pub mod expressions;

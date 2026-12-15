@@ -336,6 +336,10 @@ impl ServerSettings {
 
     /// Moves to another section, unless changes would be lost.
     fn go(&mut self, section: Section, window: &mut Window, cx: &mut Context<Self>) {
+        // The open page stays as it is.
+        if section == self.section {
+            return;
+        }
         if self.dirty(cx) {
             self.nag = true;
             cx.notify();

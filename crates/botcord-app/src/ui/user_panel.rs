@@ -67,7 +67,7 @@ impl RenderOnce for UserPanel {
                     .gap_2()
                     .rounded(px(6.))
                     .cursor_pointer()
-                    .hover(|style| style.bg(c.hover))
+                    .hover(move |style| style.bg(panel_hover(&c)))
                     .on_click(move |_, window, cx| profile.update(cx, |profile, cx| profile.toggle(window, cx)))
                     .on_mouse_down(MouseButton::Right, move |event, window, cx| {
                         context_menu::open(panel_menu(&session, user_id, cx), event.position, window, cx);
@@ -90,17 +90,17 @@ impl RenderOnce for UserPanel {
                     ),
             )
             .child(
-                icon_button("mute", if self_mute { IconName::MicOff } else { IconName::Mic }, c.hover, if self_mute { c.danger } else { c.text_muted })
+                icon_button("mute", if self_mute { IconName::MicOff } else { IconName::Mic }, panel_hover(&c), if self_mute { c.danger } else { c.text_muted })
                     .on_click(move |_, _, cx| mute_session.update(cx, |session, cx| session.set_self_mute(!self_mute, cx)))
                     .with_tooltip("mute-tooltip", button_tooltip(if self_mute { "Unmute" } else { "Mute" })),
             )
             .child(
-                icon_button("deafen", if self_deaf { IconName::HeadphoneOff } else { IconName::Headphones }, c.hover, if self_deaf { c.danger } else { c.text_muted })
+                icon_button("deafen", if self_deaf { IconName::HeadphoneOff } else { IconName::Headphones }, panel_hover(&c), if self_deaf { c.danger } else { c.text_muted })
                     .on_click(move |_, _, cx| deaf_session.update(cx, |session, cx| session.set_self_deaf(!self_deaf, cx)))
                     .with_tooltip("deafen-tooltip", button_tooltip(if self_deaf { "Undeafen" } else { "Deafen" })),
             )
             .child(
-                icon_button("settings", IconName::Settings, c.hover, c.text_muted)
+                icon_button("settings", IconName::Settings, panel_hover(&c), c.text_muted)
                     .on_click(move |_, window, cx| settings.update(cx, |settings, cx| settings.show(window, cx)))
                     .with_tooltip("settings-tooltip", button_tooltip("User Settings")),
             );
@@ -176,20 +176,20 @@ fn voice_section(session: &Entity<SessionModel>, cx: &App) -> Option<AnyElement>
             .child({
                 let open = super::voice_player::is_open(cx);
                 let playing = cx.try_global::<crate::voice::AppVoice>().is_some_and(|voice| voice.0.read(cx).queue.current.is_some());
-                icon_button("play-audio", IconName::ListMusic, c.hover, if open || playing { c.text } else { c.text_muted })
+                icon_button("play-audio", IconName::ListMusic, panel_hover(&c), if open || playing { c.text } else { c.text_muted })
                     .when(open, |this| this.bg(c.selected))
                     .on_click(|_, window, cx| super::voice_player::toggle(window, cx))
                     .with_tooltip("play-audio-tooltip", button_tooltip("Play Audio"))
             })
             .child({
                 let open = super::soundboard::is_open(cx);
-                icon_button("soundboard", IconName::AudioLines, c.hover, if open { c.text } else { c.text_muted })
+                icon_button("soundboard", IconName::AudioLines, panel_hover(&c), if open { c.text } else { c.text_muted })
                     .when(open, |this| this.bg(c.selected))
                     .on_click(|_, window, cx| super::soundboard::toggle(window, cx))
                     .with_tooltip("soundboard-tooltip", button_tooltip("Soundboard"))
             })
             .child(
-                icon_button("disconnect", IconName::PhoneOff, c.hover, c.text_muted)
+                icon_button("disconnect", IconName::PhoneOff, panel_hover(&c), c.text_muted)
                     .on_click(move |_, _, cx| leave.update(cx, |session, cx| session.leave_voice(cx)))
                     .with_tooltip("disconnect-tooltip", button_tooltip("Disconnect")),
             )
@@ -248,4 +248,10 @@ fn icon_button(id: &'static str, icon: IconName, hover: Hsla, color: Hsla) -> St
         .cursor_pointer()
         .hover(move |style| style.bg(hover))
         .child(Icon::new(icon).size(px(18.)).text_color(color))
+}
+
+/// Hovering in the panel darkens, since the panel is lighter than the
+/// sidebars around it and their hover color barely shows on it.
+fn panel_hover(c: &crate::theme::Colors) -> Hsla {
+    c.base.opacity(0.55)
 }
