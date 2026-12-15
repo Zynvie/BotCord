@@ -23,6 +23,14 @@ pub struct UserPanel {
     pub profile: Entity<BotProfile>,
 }
 
+/// The panel's height: taller in a call, with the call on top.
+pub fn height(cx: &App) -> f32 {
+    let in_call = cx.try_global::<crate::session::AppSession>().is_some_and(|session| session.0.read(cx).call.is_some());
+    if in_call { 56. + VOICE_SECTION } else { 56. }
+}
+
+const VOICE_SECTION: f32 = 56.;
+
 impl RenderOnce for UserPanel {
     fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
         let c = cx.colors();
@@ -33,22 +41,18 @@ impl RenderOnce for UserPanel {
         let profile = self.profile.clone();
         let session = self.session.clone();
         let user_id = self.user.id;
+        let model = self.session.read(cx);
+        let (self_mute, self_deaf) = (model.self_mute, model.self_deaf);
+        let call = voice_section(&self.session, cx);
+        let (mute_session, deaf_session) = (self.session.clone(), self.session.clone());
 
-        div()
-            .absolute()
-            .left(px(8.))
-            .right(px(8.))
-            .bottom(px(8.))
+        let bar = div()
             .h(px(56.))
+            .flex_none()
             .px_2()
             .flex()
             .items_center()
-            .gap_2()
-            .rounded(px(10.))
-            .bg(c.card)
-            .border_1()
-            .border_color(c.border)
-            .shadow_lg()
+            .gap(px(2.))
             .child(
                 div()
                     .id("user-panel-profile")
@@ -85,11 +89,96 @@ impl RenderOnce for UserPanel {
                     ),
             )
             .child(
+                icon_button("mute", if self_mute { IconName::MicOff } else { IconName::Mic }, c.hover, if self_mute { c.danger } else { c.text_muted })
+                    .on_click(move |_, _, cx| mute_session.update(cx, |session, cx| session.set_self_mute(!self_mute, cx)))
+                    .with_tooltip("mute-tooltip", button_tooltip(if self_mute { "Unmute" } else { "Mute" })),
+            )
+            .child(
+                icon_button("deafen", if self_deaf { IconName::HeadphoneOff } else { IconName::Headphones }, c.hover, if self_deaf { c.danger } else { c.text_muted })
+                    .on_click(move |_, _, cx| deaf_session.update(cx, |session, cx| session.set_self_deaf(!self_deaf, cx)))
+                    .with_tooltip("deafen-tooltip", button_tooltip(if self_deaf { "Undeafen" } else { "Deafen" })),
+            )
+            .child(
                 icon_button("settings", IconName::Settings, c.hover, c.text_muted)
                     .on_click(move |_, window, cx| settings.update(cx, |settings, cx| settings.show(window, cx)))
                     .with_tooltip("settings-tooltip", button_tooltip("User Settings")),
-            )
+            );
+
+        div()
+            .absolute()
+            .left(px(8.))
+            .right(px(8.))
+            .bottom(px(8.))
+            .flex()
+            .flex_col()
+            .rounded(px(10.))
+            .bg(c.card)
+            .border_1()
+            .border_color(c.border)
+            .shadow_lg()
+            .children(call)
+            .child(bar)
     }
+}
+
+/// The call on top of the panel: whether it's connected, where, and hanging up.
+fn voice_section(session: &Entity<SessionModel>, cx: &App) -> Option<AnyElement> {
+    let c = cx.colors();
+    let model = session.read(cx);
+    let call = model.call.as_ref()?;
+    let cache = model.cache()?;
+    let channel = cache.channel(call.channel).and_then(|channel| channel.name.clone()).unwrap_or_else(|| "Voice".into());
+    let guild = cache.guild(call.guild).map(|guild| guild.name().to_owned()).unwrap_or_default();
+    let connected = call.ready && cx.try_global::<crate::voice::AppVoice>().is_some_and(|voice| voice.0.read(cx).connected);
+    let (status, color) = if connected { ("Voice Connected", c.success) } else { ("Connecting", c.warning) };
+    let (guild_id, channel_id) = (call.guild, call.channel);
+    let open = session.clone();
+    let leave = session.clone();
+    Some(
+        div()
+            .h(px(VOICE_SECTION))
+            .flex_none()
+            .px_2()
+            .flex()
+            .items_center()
+            .gap_2()
+            .border_b_1()
+            .border_color(c.border)
+            .child(
+                div()
+                    .id("voice-status")
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .text_color(color)
+                            .child(Icon::new(IconName::SignalHigh).size(px(16.)))
+                            .child(div().text_size(px(14.)).font_weight(FontWeight::SEMIBOLD).child(status)),
+                    )
+                    .child(
+                        div()
+                            .id("voice-where")
+                            .text_size(px(12.))
+                            .text_color(c.text_muted)
+                            .truncate()
+                            .cursor_pointer()
+                            .hover(|style| style.text_color(c.text).underline())
+                            .on_click(move |_, _, cx| open.update(cx, |session, cx| session.go_to(Some(guild_id), channel_id, None, cx)))
+                            .child(format!("{channel} / {guild}")),
+                    ),
+            )
+            .child(
+                icon_button("disconnect", IconName::PhoneOff, c.hover, c.text_muted)
+                    .on_click(move |_, _, cx| leave.update(cx, |session, cx| session.leave_voice(cx)))
+                    .with_tooltip("disconnect-tooltip", button_tooltip("Disconnect")),
+            )
+            .into_any_element(),
+    )
 }
 
 /// Right-clicking the panel: quick status and account changes.

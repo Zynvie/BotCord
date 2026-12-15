@@ -38,3 +38,4 @@ pub mod settings;
 pub mod threads;
 pub mod typing;
 pub mod unread;
+pub mod voice;

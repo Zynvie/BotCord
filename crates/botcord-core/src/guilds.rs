@@ -54,8 +54,8 @@ impl SidebarChannel {
         matches!(self.kind, ChannelType::GuildVoice | ChannelType::GuildStageVoice)
     }
 
-    /// Whether it has a chat to show: text channels, threads and DMs.
-    /// Voice channels don't yet; forums show their posts instead.
+    /// Whether it has a chat to show: text channels, threads, DMs and the
+    /// chat beside voice channels. Forums show their posts instead.
     pub fn can_open(&self) -> bool {
         matches!(
             self.kind,
@@ -65,6 +65,8 @@ impl SidebarChannel {
                 | ChannelType::PublicThread
                 | ChannelType::PrivateThread
                 | ChannelType::AnnouncementThread
+                | ChannelType::GuildVoice
+                | ChannelType::GuildStageVoice
         )
     }
 

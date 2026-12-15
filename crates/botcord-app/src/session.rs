@@ -21,6 +21,7 @@ use botcord_core::{
     session::{self, Api, BotUser, Cache, EventReceiver, LoginError, PrivilegedIntents, Session, SessionEvent},
     typing::TYPING_FOR,
     unread::{self, Unreads},
+    voice::{Handshake, HandshakeStep, VoiceServer},
 };
 use gpui_kit::*;
 
@@ -56,6 +57,24 @@ impl Global for AppSession {}
 /// Someone joined, left, changed or went on- or offline in a server.
 pub struct MembersChanged(pub Id<GuildMarker>);
 
+/// The voice channel the bot is in, or is joining. Like Discord, one at a
+/// time.
+pub struct Call {
+    pub guild: Id<GuildMarker>,
+    pub channel: Id<ChannelMarker>,
+    /// Discord gave the voice server to connect to.
+    pub ready: bool,
+    handshake: Handshake,
+}
+
+/// For the audio side, which connects and hangs up.
+pub enum CallEvent {
+    /// Connect to this voice server, or reconnect if already connected.
+    Connect(VoiceServer),
+    /// Hang up.
+    Ended,
+}
+
 pub struct SessionModel {
     pub status: Status,
     session: Option<Session>,
@@ -78,6 +97,10 @@ pub struct SessionModel {
     pub intents: PrivilegedIntents,
     /// Servers whose full member list was asked for on this connection.
     requested_members: HashSet<Id<GuildMarker>>,
+    pub call: Option<Call>,
+    /// Muted and deafened from the user panel, kept between calls.
+    pub self_mute: bool,
+    pub self_deaf: bool,
     /// Which channels have something new, kept per bot.
     pub unread: Unreads,
     /// Servers and channels that don't notify, kept per bot.
@@ -133,6 +156,7 @@ pub struct Typist {
 }
 
 impl EventEmitter<MembersChanged> for SessionModel {}
+impl EventEmitter<CallEvent> for SessionModel {}
 
 impl SessionModel {
     /// Connects with `source` if given, else with the saved account if there
@@ -152,6 +176,9 @@ impl SessionModel {
             messages: cx.new(|_| MessageStore::default()),
             intents: PrivilegedIntents::ALL,
             requested_members: HashSet::new(),
+            call: None,
+            self_mute: false,
+            self_deaf: false,
             unread: Unreads::default(),
             mutes: Mutes::default(),
             jump_to: None,
@@ -434,7 +461,7 @@ impl SessionModel {
         guilds::sidebar(cache, guild, Id::new(user.id))
             .into_iter()
             .flat_map(|group| group.channels)
-            .find(|channel| channel.can_open())
+            .find(|channel| channel.can_open() && !channel.is_voice())
             .map(|channel| channel.id)
     }
 
@@ -539,6 +566,83 @@ impl SessionModel {
             self.read_open(cx);
             self.save_later(cx);
             cx.notify();
+        }
+    }
+
+    /// Joins a voice channel and opens its chat, leaving any other call.
+    pub fn join_voice(&mut self, channel: Id<ChannelMarker>, cx: &mut Context<Self>) {
+        let (Some(guild), Some(me)) = (self.selected_guild, self.viewer()) else { return };
+        self.select_channel(channel, cx);
+        if self.call.as_ref().is_some_and(|call| call.channel == channel) {
+            return;
+        }
+        let Some(session) = &self.session else { return };
+        if let Some(call) = self.call.take()
+            && call.guild != guild
+        {
+            session.update_voice_state(call.guild, None, false, false);
+            cx.emit(CallEvent::Ended);
+        }
+        session.update_voice_state(guild, Some(channel), self.self_mute, self.self_deaf);
+        // Moving within a server keeps the call; Discord sends a new server
+        // only if it has to.
+        match &mut self.call {
+            Some(call) => {
+                call.channel = channel;
+                call.handshake.channel = channel;
+            }
+            None => self.call = Some(Call { guild, channel, ready: false, handshake: Handshake::new(guild, channel, me) }),
+        }
+        cx.notify();
+    }
+
+    /// Hangs up.
+    pub fn leave_voice(&mut self, cx: &mut Context<Self>) {
+        let Some(call) = self.call.take() else { return };
+        if let Some(session) = &self.session {
+            session.update_voice_state(call.guild, None, false, false);
+        }
+        cx.emit(CallEvent::Ended);
+        cx.notify();
+    }
+
+    pub fn set_self_mute(&mut self, mute: bool, cx: &mut Context<Self>) {
+        self.self_mute = mute;
+        // Like Discord, unmuting undeafens too.
+        if !mute {
+            self.self_deaf = false;
+        }
+        self.send_voice_state();
+        cx.notify();
+    }
+
+    pub fn set_self_deaf(&mut self, deaf: bool, cx: &mut Context<Self>) {
+        self.self_deaf = deaf;
+        self.self_mute = deaf || self.self_mute;
+        self.send_voice_state();
+        cx.notify();
+    }
+
+    fn send_voice_state(&self) {
+        if let (Some(call), Some(session)) = (&self.call, &self.session) {
+            session.update_voice_state(call.guild, Some(call.channel), self.self_mute, self.self_deaf);
+        }
+    }
+
+    fn track_call(&mut self, event: &Event, cx: &mut Context<Self>) {
+        let Some(call) = &mut self.call else { return };
+        match call.handshake.update(event) {
+            HandshakeStep::Nothing => {}
+            HandshakeStep::Ready(server) => {
+                call.ready = true;
+                call.channel = server.channel;
+                cx.emit(CallEvent::Connect(server));
+            }
+            HandshakeStep::Moved(channel) => call.channel = channel,
+            HandshakeStep::Ended => {
+                self.call = None;
+                cx.emit(CallEvent::Ended);
+            }
         }
     }
 
@@ -974,6 +1078,9 @@ impl SessionModel {
     }
 
     fn stop(&mut self, cx: &mut Context<Self>) {
+        if self.call.take().is_some() {
+            cx.emit(CallEvent::Ended);
+        }
         self.requested_members.clear();
         self.messages.update(cx, |messages, _| messages.reset(None));
         self.session = None;
@@ -1021,6 +1128,7 @@ impl SessionModel {
             _ => None,
         };
         self.track_threads(&event, me, cx);
+        self.track_call(&event, cx);
         match &event {
             Event::Ready(ready) => {
                 // A new connection: whatever was asked for before is gone.

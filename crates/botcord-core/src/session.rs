@@ -56,7 +56,8 @@ const BASE_INTENTS: Intents = Intents::GUILDS
     .union(Intents::DIRECT_MESSAGE_REACTIONS)
     .union(Intents::DIRECT_MESSAGE_TYPING)
     .union(Intents::GUILD_MESSAGE_POLLS)
-    .union(Intents::DIRECT_MESSAGE_POLLS);
+    .union(Intents::DIRECT_MESSAGE_POLLS)
+    .union(Intents::GUILD_VOICE_STATES);
 
 /// The intents Discord only gives a bot once they're turned on for it in the
 /// Developer Portal. BotCord asks for those it has and works without the rest.
@@ -1161,6 +1162,10 @@ fn api_error(error: twilight_http::Error) -> ApiError {
 /// Asks for every member of a server; they arrive as member chunks.
 pub type MemberRequests = Arc<dyn Fn(Id<GuildMarker>) + Send + Sync>;
 
+/// Joins, moves between or leaves a server's voice channels: the server, the
+/// channel or none to leave, then muted and deafened.
+pub type VoiceRequests = Arc<dyn Fn(Id<GuildMarker>, Option<Id<ChannelMarker>>, bool, bool) + Send + Sync>;
+
 /// The live gateway connection, for sending it commands.
 struct GatewayLink {
     sender: Option<MessageSender>,
@@ -1177,6 +1182,7 @@ pub struct Session {
     api: Arc<dyn Api>,
     task: JoinHandle<()>,
     request_members: MemberRequests,
+    update_voice: VoiceRequests,
     /// The gateway connection, when talking to Discord.
     link: Option<Arc<Mutex<GatewayLink>>>,
     /// The bot's status and activity, also sent again on reconnects.
@@ -1221,9 +1227,27 @@ impl Session {
                 }
             })
         };
+        let update_voice: VoiceRequests = {
+            let link = link.clone();
+            Arc::new(move |guild, channel, mute, deaf| {
+                let link = link.lock().unwrap();
+                let Some(sender) = &link.sender else { return };
+                let update = twilight_model::gateway::payload::outgoing::UpdateVoiceState::new(guild, channel, deaf, mute);
+                match sender.command(&update) {
+                    Ok(()) => {
+                        if recorder().is_enabled()
+                            && let Ok(json) = serde_json::to_string(&update)
+                        {
+                            recorder().sent(&json);
+                        }
+                    }
+                    Err(error) => tracing::warn!(%error, "could not change the bot's voice state"),
+                }
+            })
+        };
         let presence = Arc::new(Mutex::new(presence));
         let task = runtime().spawn(run_gateway(token, client, cache.clone(), events, link.clone(), presence.clone()));
-        (Self { cache, api, task, request_members, link: Some(link), presence }, receiver)
+        (Self { cache, api, task, request_members, update_voice, link: Some(link), presence }, receiver)
     }
 
     /// A session fed by something other than Discord, for example a
@@ -1235,6 +1259,7 @@ impl Session {
             api: RecordingApi::wrap(api),
             task,
             request_members: Arc::new(|_| {}),
+            update_voice: Arc::new(|_, _, _, _| {}),
             link: None,
             presence: Arc::new(Mutex::new(BotPresence::default())),
         }
@@ -1244,6 +1269,18 @@ impl Session {
     pub fn with_member_requests(mut self, request_members: MemberRequests) -> Self {
         self.request_members = request_members;
         self
+    }
+
+    /// Answers [`Session::update_voice_state`] some other way.
+    pub fn with_voice_requests(mut self, update_voice: VoiceRequests) -> Self {
+        self.update_voice = update_voice;
+        self
+    }
+
+    /// Joins `channel`, or leaves the server's voice channels with none.
+    /// Discord answers with events that [`crate::voice::Handshake`] takes in.
+    pub fn update_voice_state(&self, guild: Id<GuildMarker>, channel: Option<Id<ChannelMarker>>, mute: bool, deaf: bool) {
+        (self.update_voice)(guild, channel, mute, deaf);
     }
 
     /// Asks Discord for all of a server's members, if the bot has the Server
@@ -1377,6 +1414,12 @@ async fn run_shard(
 
 /// `twilight_gateway::parse`, plus the events it skips because twilight
 /// 0.18 has no name for them (sticker updates).
+/// The token in a raw `VOICE_SERVER_UPDATE`.
+fn voice_token(json: &str) -> Option<String> {
+    let value: serde_json::Value = serde_json::from_str(json).ok()?;
+    Some(value["d"]["token"].as_str()?.to_owned())
+}
+
 pub fn parse_event(json: String) -> Result<Option<Event>, twilight_gateway::error::ReceiveMessageError> {
     let stickers = json.contains("\"GUILD_STICKERS_UPDATE\"").then(|| json.clone());
     match twilight_gateway::parse(json, EventTypeFlags::all())? {
@@ -1403,6 +1446,12 @@ async fn next_events(
                 Event::GatewayClose(frame)
             }
             Ok(GatewayMessage::Text(json)) => {
+                // A voice server's token lets anyone join the bot's call.
+                if json.contains("\"VOICE_SERVER_UPDATE\"")
+                    && let Some(token) = voice_token(&json)
+                {
+                    recorder().add_secret(&token);
+                }
                 if recorder().is_enabled() {
                     recorder().received(&json, shard.latency().recent().first().copied());
                 }

@@ -10,6 +10,7 @@ mod settings;
 mod theme;
 mod ui;
 mod video;
+mod voice;
 mod zoom;
 
 pub use session::SessionSource;

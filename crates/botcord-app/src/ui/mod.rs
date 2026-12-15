@@ -50,12 +50,14 @@ use crate::{
     theme::ActiveColors,
 };
 
-/// Space left free under the server bar and channel list for the floating
-/// user panel: its 56px, the 8px below it and 8px above it.
 /// Where bot tokens and intents are managed.
 pub const DEVELOPER_PORTAL: &str = "https://discord.com/developers/applications";
 
-pub const LEFT_COLUMN_BOTTOM_SPACE: f32 = 72.;
+/// Space left free under the server bar and channel list for the floating
+/// user panel: its height, the 8px below it and 8px above it.
+pub fn left_column_bottom_space(cx: &App) -> f32 {
+    user_panel::height(cx) + 16.
+}
 
 /// The main window: title bar on top, then either the login screen or
 /// servers, channels, chat and members.
@@ -127,6 +129,9 @@ impl AppShell {
         let server_settings = cx.new(|cx| server_settings::ServerSettings::new(session.clone(), window, cx));
         devtools::set_session(session.clone(), cx);
         cx.set_global(crate::session::AppSession(session.clone()));
+        let voice = cx.new(|cx| crate::voice::VoiceModel::new(&session, cx));
+        cx.observe(&voice, |_, _, cx| cx.notify()).detach();
+        cx.set_global(crate::voice::AppVoice(voice));
         crate::notifications::init(session.clone(), window.window_handle(), cx);
         cx.subscribe(&settings, |_, _, _: &settings::OpenDevTools, cx| devtools::open(cx)).detach();
         cx.observe(&session, |_, _, cx| cx.notify()).detach();

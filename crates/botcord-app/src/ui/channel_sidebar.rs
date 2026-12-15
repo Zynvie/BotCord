@@ -7,11 +7,10 @@ use gpui_kit::*;
 use crate::zoom::px;
 use twilight_model::{channel::ChannelType, id::Id};
 
-use botcord_core::{dms::DmChannel, members::{self, Presence}};
+use botcord_core::{dms::DmChannel, members::{self, Presence}, voice::{self, VoiceMember}};
 use twilight_model::id::marker::{ChannelMarker, GuildMarker, UserMarker};
 
 use super::{
-    LEFT_COLUMN_BOTTOM_SPACE,
     avatar::Avatar,
     context_menu::{self, MenuItem},
     menus::UserMenu,
@@ -77,7 +76,8 @@ impl RenderOnce for ChannelSidebar {
                 let unread = model.channel_unread(channel.id);
                 let muted = model.mutes.channel(channel.id.get());
                 // Like Discord, a closed category still shows what's new in it.
-                if is_collapsed && !is_selected && !unread.0 && unread.1 == 0 {
+                let has_voice = channel.is_voice() && model.cache().and_then(|cache| cache.voice_channel_states(channel.id)).is_some_and(|mut states| states.next().is_some());
+                if is_collapsed && !is_selected && !unread.0 && unread.1 == 0 && !has_voice {
                     continue;
                 }
                 // Under it, its active threads or forum posts the bot is in,
@@ -89,7 +89,17 @@ impl RenderOnce for ChannelSidebar {
                         .collect(),
                     _ => Vec::new(),
                 };
+                // Who is in a voice channel shows under it, even when its
+                // category is closed, like Discord.
+                let voice_members = match (channel.is_voice(), model.cache(), model.selected_guild) {
+                    (true, Some(cache), Some(guild)) => voice::members(cache, guild, channel.id),
+                    _ => Vec::new(),
+                };
+                let channel_id = channel.id;
                 rows.push(channel_row(channel, is_selected, unread, muted, self.session.clone(), cx).into_any_element());
+                for member in voice_members {
+                    rows.push(voice_member_row(member, channel_id, self.session.clone(), cx).into_any_element());
+                }
                 let count = threads.len();
                 for (ix, thread) in threads.into_iter().enumerate() {
                     let open = model.open_thread == Some(thread.id);
@@ -139,7 +149,7 @@ impl RenderOnce for ChannelSidebar {
             )
             .child(
                 // Ends above the floating user panel instead of scrolling behind it.
-                div().flex_1().min_h_0().mb(px(LEFT_COLUMN_BOTTOM_SPACE)).child(ScrollList::new(
+                div().flex_1().min_h_0().mb(px(super::left_column_bottom_space(cx))).child(ScrollList::new(
                     "channels",
                     div().px_2().pt_3().pb_2().flex().flex_col().gap(px(2.)).children(rows),
                 )),
@@ -200,7 +210,7 @@ fn dm_sidebar(session: Entity<SessionModel>, cx: &App) -> impl IntoElement + use
             ),
         )
         .child(
-            div().flex_1().min_h_0().mb(px(LEFT_COLUMN_BOTTOM_SPACE)).child(ScrollList::new(
+            div().flex_1().min_h_0().mb(px(super::left_column_bottom_space(cx))).child(ScrollList::new(
                 "dms",
                 div()
                     .px_2()
@@ -390,7 +400,7 @@ fn channel_row(channel: SidebarChannel, selected: bool, (unread, mentions): (boo
     let id = channel.id;
     let guild = session.read(cx).selected_guild;
     let menu_session = session.clone();
-    let can_open = !channel.is_voice();
+    let is_voice = channel.is_voice();
     let unread = !selected && (unread || mentions > 0);
     div()
         .id(ElementId::Name(format!("channel-{id}").into()))
@@ -409,8 +419,9 @@ fn channel_row(channel: SidebarChannel, selected: bool, (unread, mentions): (boo
         .text_color(if selected || unread { c.text } else if muted { c.text_muted.opacity(0.5) } else { c.text_muted })
         .when(selected, |row| row.bg(c.selected))
         .when(!selected, |row| row.hover(|style| style.bg(c.hover).text_color(if muted { c.text_muted } else { c.text })))
-        .when(can_open, |row| {
-            row.on_click(move |_, _, cx| session.update(cx, |session, cx| session.select_channel(id, cx)))
+        // Like Discord, clicking a voice channel joins it, and opens its chat.
+        .on_click(move |_, _, cx| {
+            session.update(cx, |session, cx| if is_voice { session.join_voice(id, cx) } else { session.select_channel(id, cx) })
         })
         .on_mouse_down(MouseButton::Right, move |event, window, cx| {
             cx.stop_propagation();
@@ -437,6 +448,59 @@ fn channel_row(channel: SidebarChannel, selected: bool, (unread, mentions): (boo
         // At the sidebar's edge, past the row's own padding.
         .when(unread, |row| row.child(div().absolute().left(px(-8.)).top(px(12.)).w(px(4.)).h(px(8.)).rounded_r(px(4.)).bg(c.text)))
         .when(mentions > 0 && !selected, |row| row.child(mention_count(mentions, cx)))
+}
+
+/// Someone in a voice channel, under it.
+fn voice_member_row(member: VoiceMember, channel: Id<ChannelMarker>, session: Entity<SessionModel>, cx: &App) -> impl IntoElement {
+    let c = cx.colors();
+    let user = member.user;
+    let guild = session.read(cx).selected_guild;
+    let speaking = crate::voice::is_speaking(user, cx);
+    let state_icon = |icon: IconName, by_server: bool, tip: &'static str, key: &'static str| {
+        div()
+            .id(ElementId::Name(format!("voice-{key}-{channel}-{user}").into()))
+            .flex_none()
+            .text_color(if by_server { c.danger } else { c.text_muted })
+            .child(Icon::new(icon).size(px(14.)))
+            .with_tooltip(ElementId::Name(format!("voice-{key}-tip-{channel}-{user}").into()), Tooltip::text(tip))
+    };
+    div()
+        .id(ElementId::Name(format!("voice-member-{channel}-{user}").into()))
+        .ml(px(32.))
+        .px_2()
+        .h(px(32.))
+        .flex()
+        .items_center()
+        .gap_2()
+        .rounded(px(6.))
+        .cursor_pointer()
+        .text_size(px(14.))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(if speaking { c.text } else { c.text_muted })
+        .hover(|style| style.bg(c.hover).text_color(c.text))
+        .on_mouse_down(MouseButton::Right, move |event, window, cx| {
+            cx.stop_propagation();
+            let at = point(event.position.x + px(16.), event.position.y - px(20.));
+            let menu = UserMenu { session: session.clone(), profile: profile::popout(cx), guild, user, at, side: profile::Side::Right };
+            context_menu::open(menu.items(Vec::new(), cx), event.position, window, cx);
+        })
+        .child(
+            // Discord's green ring around whoever is talking.
+            div()
+                .flex_none()
+                .size(px(24.))
+                .rounded_full()
+                .border_2()
+                .border_color(if speaking { c.success } else { transparent_black() })
+                .child(Avatar::new(member.avatar.clone(), member.name.clone(), user.get()).size(px(20.))),
+        )
+        .child(div().flex_1().truncate().child(member.name))
+        .when(member.streaming, |row| {
+            row.child(div().flex_none().px(px(4.)).rounded(px(4.)).bg(c.danger).text_color(white()).text_size(px(10.)).font_weight(FontWeight::BOLD).child("LIVE"))
+        })
+        .when(member.video, |row| row.child(state_icon(IconName::Video, false, "Camera On", "video")))
+        .when(member.muted, |row| row.child(state_icon(IconName::MicOff, member.server_muted, if member.server_muted { "Server Muted" } else { "Muted" }, "mute")))
+        .when(member.deafened, |row| row.child(state_icon(IconName::HeadphoneOff, member.server_deafened, if member.server_deafened { "Server Deafened" } else { "Deafened" }, "deaf")))
 }
 
 /// A thread under its channel, joined to it by a line like in Discord.

@@ -24,6 +24,8 @@ pub struct Colors {
     pub link: Hsla,
     pub danger: Hsla,
     pub success: Hsla,
+    /// Waiting, like a call still connecting.
+    pub warning: Hsla,
 }
 
 impl Global for Colors {}
@@ -47,6 +49,7 @@ impl Colors {
             link: rgb(0x8f9bff).into(),
             danger: rgb(0xf2606a).into(),
             success: rgb(0x43a25a).into(),
+            warning: rgb(0xf0b232).into(),
         }
     }
 }

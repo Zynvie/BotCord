@@ -19,7 +19,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use crate::zoom::px;
 
-use super::{LEFT_COLUMN_BOTTOM_SPACE, avatar::Avatar, manage_accounts, member_list::app_tag};
+use super::{avatar::Avatar, manage_accounts, member_list::app_tag};
 use crate::{
     session::{SessionModel, Status},
     theme::ActiveColors,
@@ -471,7 +471,7 @@ impl Render for BotProfile {
             .child(header)
             .child(names)
             .child(card);
-        let at = point(px(8.), window.viewport_size().height - px(LEFT_COLUMN_BOTTOM_SPACE));
+        let at = point(px(8.), window.viewport_size().height - px(super::left_column_bottom_space(cx)));
         deferred(anchored().anchor(Anchor::BottomLeft).position(at).snap_to_window_with_margin(px(8.)).child(popout)).with_priority(5).into_any_element()
     }
 }
