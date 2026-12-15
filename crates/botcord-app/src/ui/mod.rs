@@ -1,6 +1,7 @@
 mod add_account;
 pub mod avatar;
 mod bot_profile;
+mod builder;
 mod channel_sidebar;
 mod chat;
 mod components;
@@ -74,6 +75,7 @@ pub struct AppShell {
     delete: Entity<delete_modal::DeleteModal>,
     moderation: Entity<moderation_modal::ModerationModal>,
     polls: Entity<polls::PollModal>,
+    builder: Entity<builder::MessageBuilder>,
     reactions: Entity<reactions_modal::ReactionsModal>,
     viewer: Entity<image_viewer::ImageViewer>,
     links: Entity<link_modal::LinkModal>,
@@ -116,6 +118,7 @@ impl AppShell {
         let manage_accounts = cx.new(|cx| manage_accounts::ManageAccountsModal::new(session.clone(), cx));
         let moderation = cx.new(|cx| moderation_modal::ModerationModal::new(session.clone(), window, cx));
         let polls = cx.new(|cx| polls::PollModal::new(session.clone(), window, cx));
+        let builder = cx.new(|cx| builder::MessageBuilder::new(session.clone(), viewer.clone(), cx));
         let chat = cx.new(|cx| chat::ChatView::new(chat::Pane::Main, session.clone(), profile.clone(), delete.clone(), viewer.clone(), window, cx));
         let thread = cx.new(|cx| chat::ChatView::new(chat::Pane::Side, session.clone(), profile.clone(), delete.clone(), viewer.clone(), window, cx));
         let members = cx.new(|cx| member_list::MemberList::new(session.clone(), profile.clone(), cx));
@@ -131,7 +134,7 @@ impl AppShell {
             this.chat.update(cx, |chat, cx| chat.insert_mention(*user, window, cx));
         })
         .detach();
-        Self { session, login, chat, thread, members, dm_profile, profile, bot_profile, menu, settings, server_settings, delete, moderation, polls, reactions, viewer, links, new_dm, add_account, manage_accounts, resize: None, last_press: None, title_mentions: 0 }
+        Self { session, login, chat, thread, members, dm_profile, profile, bot_profile, menu, settings, server_settings, delete, moderation, polls, builder, reactions, viewer, links, new_dm, add_account, manage_accounts, resize: None, last_press: None, title_mentions: 0 }
     }
 }
 
@@ -211,6 +214,7 @@ impl Render for AppShell {
                         .child(self.new_dm.clone())
                         .child(self.moderation.clone())
                         .child(self.polls.clone())
+                        .child(self.builder.clone())
                         .child(self.reactions.clone())
                         .child(self.manage_accounts.clone())
                         .child(self.add_account.clone())

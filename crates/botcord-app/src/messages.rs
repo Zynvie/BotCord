@@ -592,6 +592,15 @@ impl MessageStore {
         }, cx);
     }
 
+    /// Shows a message the bot just sent or changed some other way, like
+    /// from the message builder, before the gateway says so.
+    pub fn put(&mut self, message: &twilight_model::channel::Message, cx: &mut Context<Self>) {
+        let channel = message.channel_id;
+        let Some(history) = self.channels.get_mut(&channel) else { return };
+        history.upsert(ChatMessage::from_message(message));
+        cx.emit(HistoryChanged(channel));
+    }
+
     /// Ends one of the bot's polls early.
     pub fn end_poll(&mut self, channel: Id<ChannelMarker>, id: Id<MessageMarker>, cx: &mut Context<Self>) {
         let Some(api) = self.api.clone() else { return };

@@ -133,6 +133,8 @@ enum SendState {
     Sent,
     Sending,
     Failed(SharedString),
+    /// Drawn in the message builder: nothing on it can be used.
+    Preview,
 }
 
 /// What identifies a row across updates, so the list can stay where it was.
@@ -697,6 +699,8 @@ impl ChatView {
         if let (Some(channel), None) = (self.channel, self.composing(cx)) {
             let store = self.store.clone();
             items.push(MenuItem::action("Create Poll", move |window, cx| super::polls::create(channel, store.clone(), window, cx)).icon(IconName::Vote));
+            let store = self.store.clone();
+            items.push(MenuItem::action("Message Builder", move |window, cx| super::builder::open(channel, store.clone(), window, cx)).icon(IconName::LayoutDashboard));
         }
         context_menu::open_above(items, button, window, cx);
     }
@@ -2452,7 +2456,9 @@ fn message_row(
         .when_some(editing.clone(), |this, input| this.child(edit_box(input, context.view.clone(), cx)))
         .when(!nothing_to_show && editing.is_none(), |this| this.children(message_text(message, context, cx)))
         .when(nothing_to_show && editing.is_none(), |this| {
-            let text = if content_intent {
+            let text = if *state == SendState::Preview {
+                "Nothing to show yet"
+            } else if content_intent {
                 "No text to show"
             } else {
                 "Content hidden: the bot doesn't have the Message Content intent"
@@ -2471,7 +2477,7 @@ fn message_row(
     .children(reactions(message, state, context, cx))
     .children(message.thread.as_ref().map(|link| thread_card(link, context, cx)));
     let content = match state {
-        SendState::Sent => content,
+        SendState::Sent | SendState::Preview => content,
         SendState::Sending => content.opacity(0.5),
         SendState::Failed(error) => {
             content.text_color(c.danger).child(send_failed(message, error.clone(), store.clone(), cx))
@@ -2530,6 +2536,55 @@ fn message_row(
         .child(content)
         .children(tools),
     )
+}
+
+/// A message as the builder shows it: drawn like any other, but nothing on
+/// it opens or can be clicked.
+pub(super) fn preview_row(
+    message: &Rc<ChatMessage>,
+    session: Entity<SessionModel>,
+    store: Entity<MessageStore>,
+    viewer: Entity<ImageViewer>,
+    cx: &App,
+) -> AnyElement {
+    let model = session.read(cx);
+    let guild = model.cache().and_then(|cache| cache.channel(message.channel_id).and_then(|channel| channel.guild_id));
+    let bot = model.viewer();
+    let menu = Rc::new(MenuContext {
+        view: WeakEntity::new_invalid(),
+        store: store.clone(),
+        guild,
+        bot,
+        can_send: false,
+        can_manage: false,
+        can_react: false,
+        can_thread: false,
+    });
+    let context = RowContext {
+        store,
+        now: messages::now_micros(),
+        tz: TimeZone::system(),
+        content_intent: true,
+        profile: None,
+        session,
+        guild,
+        view: WeakEntity::new_invalid(),
+        bot,
+        bot_roles: Vec::new(),
+        can_send: false,
+        can_manage: false,
+        can_react: false,
+        can_thread: false,
+        editing: None,
+        replying: None,
+        flash: None,
+        viewer,
+        revealed: Rc::default(),
+        players: Rc::default(),
+        stickers: Rc::default(),
+        menu,
+    };
+    message_row(message, true, &SendState::Preview, &context, cx).into_any_element()
 }
 
 /// Makes a name or picture open that person's profile beside it when
@@ -3067,6 +3122,12 @@ fn message_menu(message: &Rc<ChatMessage>, context: &MenuContext, at: Point<Pixe
         items.push(MenuItem::action("Edit Message", move |window, cx| {
             view.update(cx, |view, cx| view.start_edit(&message, window, cx)).ok();
         }).icon(IconName::Pencil));
+    }
+    if own && is_text && message.poll.is_none() {
+        let (store, message) = (context.store.clone(), message.clone());
+        items.push(MenuItem::action("Edit with Builder", move |window, cx| {
+            super::builder::edit(message.channel_id, message.id, store.clone(), window, cx);
+        }).icon(IconName::LayoutDashboard));
     }
     if is_text && context.can_send {
         let (view, message) = (view.clone(), message.clone());
