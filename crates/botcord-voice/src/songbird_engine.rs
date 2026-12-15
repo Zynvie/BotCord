@@ -113,13 +113,30 @@ impl Connection for SongbirdConnection {
         }
         let (driver, events, track, current, http, volume) = (self.driver.clone(), self.events.clone(), self.track.clone(), self.generation.clone(), self.http.clone(), self.volume);
         self.runtime.spawn(async move {
-            let mut input: Input = match &source {
-                Source::File(path) => File::new(path.clone()).into(),
-                Source::Link(url) => YoutubeDl::new(http, url.clone()).into(),
+            // Spotify's audio is locked, so its songs play from YouTube.
+            let spotify = match &source {
+                Source::Link(url) if crate::spotify::is_spotify(url) => match crate::spotify::look_up(&http, url).await {
+                    Ok(song) => Some(song),
+                    Err(message) => {
+                        if current.load(Ordering::SeqCst) == generation {
+                            let _ = events.send(VoiceEvent::TrackFailed(message));
+                        }
+                        return;
+                    }
+                },
+                _ => None,
+            };
+            let mut input: Input = match (&source, &spotify) {
+                (_, Some(song)) => YoutubeDl::new_search(http, song.search()).into(),
+                (Source::File(path), _) => File::new(path.clone()).into(),
+                (Source::Link(url), _) => YoutubeDl::new(http, url.clone()).into(),
             };
             // For links this runs yt-dlp, which says what it is or why not.
             let info = match input.aux_metadata().await {
-                Ok(meta) => TrackInfo { title: meta.title.or(meta.track), artist: meta.artist.or(meta.channel), duration: meta.duration, thumbnail: meta.thumbnail },
+                Ok(meta) => match &spotify {
+                    Some(song) => TrackInfo { duration: meta.duration, ..song.info.clone() },
+                    None => TrackInfo { title: meta.title.or(meta.track), artist: meta.artist.or(meta.channel), duration: meta.duration, thumbnail: meta.thumbnail },
+                },
                 Err(error) => {
                     if let Source::Link(_) = source {
                         let error = error.to_string();

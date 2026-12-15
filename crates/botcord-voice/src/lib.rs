@@ -12,6 +12,7 @@ mod mic;
 mod queue;
 mod songbird_engine;
 mod speaker;
+mod spotify;
 
 use std::{fmt, path::PathBuf, sync::Arc, time::Duration};
 
