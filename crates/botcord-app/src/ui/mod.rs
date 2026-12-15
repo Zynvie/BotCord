@@ -37,6 +37,8 @@ mod server_settings;
 pub mod settings;
 mod title_bar;
 mod user_panel;
+mod voice_player;
+mod slider;
 
 use botcord_core::session::BotUser;
 use gpui_kit::component::{ActiveTheme as _, window_border, window_corner_radii};
@@ -78,6 +80,7 @@ pub struct AppShell {
     moderation: Entity<moderation_modal::ModerationModal>,
     polls: Entity<polls::PollModal>,
     builder: Entity<builder::MessageBuilder>,
+    voice_player: Entity<voice_player::VoicePlayer>,
     reactions: Entity<reactions_modal::ReactionsModal>,
     viewer: Entity<image_viewer::ImageViewer>,
     links: Entity<link_modal::LinkModal>,
@@ -132,6 +135,7 @@ impl AppShell {
         let voice = cx.new(|cx| crate::voice::VoiceModel::new(&session, cx));
         cx.observe(&voice, |_, _, cx| cx.notify()).detach();
         cx.set_global(crate::voice::AppVoice(voice));
+        let voice_player = cx.new(|cx| voice_player::VoicePlayer::new(window, cx));
         crate::notifications::init(session.clone(), window.window_handle(), cx);
         cx.subscribe(&settings, |_, _, _: &settings::OpenDevTools, cx| devtools::open(cx)).detach();
         cx.observe(&session, |_, _, cx| cx.notify()).detach();
@@ -139,7 +143,7 @@ impl AppShell {
             this.chat.update(cx, |chat, cx| chat.insert_mention(*user, window, cx));
         })
         .detach();
-        Self { session, login, chat, thread, members, dm_profile, profile, bot_profile, menu, settings, server_settings, delete, moderation, polls, builder, reactions, viewer, links, new_dm, add_account, manage_accounts, resize: None, last_press: None, title_mentions: 0 }
+        Self { session, login, chat, thread, members, dm_profile, profile, bot_profile, menu, settings, server_settings, delete, moderation, polls, builder, voice_player, reactions, viewer, links, new_dm, add_account, manage_accounts, resize: None, last_press: None, title_mentions: 0 }
     }
 }
 
@@ -220,6 +224,7 @@ impl Render for AppShell {
                         .child(self.moderation.clone())
                         .child(self.polls.clone())
                         .child(self.builder.clone())
+                        .child(self.voice_player.clone())
                         .child(self.reactions.clone())
                         .child(self.manage_accounts.clone())
                         .child(self.add_account.clone())

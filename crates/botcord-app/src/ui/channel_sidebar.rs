@@ -492,7 +492,9 @@ fn voice_member_row(member: VoiceMember, channel: Id<ChannelMarker>, session: En
                 .rounded_full()
                 .border_2()
                 .border_color(if speaking { c.success } else { transparent_black() })
-                .child(Avatar::new(member.avatar.clone(), member.name.clone(), user.get()).size(px(20.))),
+                // A gap between the ring and the picture, so it shows on green ones too.
+                .p(px(1.5))
+                .child(Avatar::new(member.avatar.clone(), member.name.clone(), user.get()).size(px(17.))),
         )
         .child(div().flex_1().truncate().child(member.name))
         .when(member.streaming, |row| {

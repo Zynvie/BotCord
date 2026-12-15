@@ -24,10 +24,12 @@ use crate::zoom::px;
 pub struct RunOptions {
     /// Use this instead of logging in to Discord, e.g. for recorded events.
     pub session_source: Option<SessionSource>,
+    /// Use this instead of connecting to Discord's voice servers.
+    pub voice_engine: Option<botcord_voice::SharedEngine>,
 }
 
 pub fn run(options: RunOptions) {
-    let RunOptions { session_source } = options;
+    let RunOptions { session_source, voice_engine } = options;
     log::init();
 
     // Downloads avatars and server icons. A generic user agent, as Discord's
@@ -46,6 +48,7 @@ pub fn run(options: RunOptions) {
             theme::apply_to_components(&colors, cx);
             cx.set_global(colors);
             settings::AppSettings::load(cx);
+            cx.set_global(voice_engine.clone().map_or_else(voice::VoiceEngine::songbird, voice::VoiceEngine));
             ui::devtools::init(cx);
 
             let bounds = Bounds::centered(None, size(px(1280.), px(800.)), cx);

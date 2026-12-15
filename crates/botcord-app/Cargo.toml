@@ -15,6 +15,7 @@ path = "src/main.rs"
 
 [dependencies]
 botcord-core.workspace = true
+botcord-voice.workspace = true
 gpui-kit.workspace = true
 futures = "0.3"
 gpui-pre-reqwest-client = "0.3.16"
@@ -31,6 +32,7 @@ twilight-model = "0.18"
 miniz_oxide = "0.8"
 notify-rust = "4"
 anyhow = "1"
+tokio = { version = "1", features = ["sync"] }
 
 [target.'cfg(any(target_os = "linux", target_os = "freebsd"))'.dependencies]
 arboard = { version = "3.7.0", default-features = false, features = ["wayland-data-control"] }

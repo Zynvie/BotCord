@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/botcord-core", "crates/botcord-app"]
+members = ["crates/botcord-core", "crates/botcord-app", "crates/botcord-voice"]
 
 [workspace.package]
 version = "0.1.0"
@@ -11,6 +11,7 @@ repository = "https://github.com/Zynvie/BotCord"
 
 [workspace.dependencies]
 botcord-core = { path = "crates/botcord-core" }
+botcord-voice = { path = "crates/botcord-voice" }
 gpui-kit = "=0.13.0"
 dirs = "6"
 tracing = "0.1"

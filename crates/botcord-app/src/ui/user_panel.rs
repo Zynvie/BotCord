@@ -3,6 +3,7 @@ use std::time::Duration;
 use botcord_core::session::BotUser;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::Icon;
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use crate::zoom::px;
 
@@ -172,6 +173,14 @@ fn voice_section(session: &Entity<SessionModel>, cx: &App) -> Option<AnyElement>
                             .child(format!("{channel} / {guild}")),
                     ),
             )
+            .child({
+                let open = super::voice_player::is_open(cx);
+                let playing = cx.try_global::<crate::voice::AppVoice>().is_some_and(|voice| voice.0.read(cx).queue.current.is_some());
+                icon_button("play-audio", IconName::ListMusic, c.hover, if open || playing { c.text } else { c.text_muted })
+                    .when(open, |this| this.bg(c.selected))
+                    .on_click(|_, window, cx| super::voice_player::toggle(window, cx))
+                    .with_tooltip("play-audio-tooltip", button_tooltip("Play Audio"))
+            })
             .child(
                 icon_button("disconnect", IconName::PhoneOff, c.hover, c.text_muted)
                     .on_click(move |_, _, cx| leave.update(cx, |session, cx| session.leave_voice(cx)))
