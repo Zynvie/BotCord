@@ -4,6 +4,8 @@
 
 mod audit_log;
 mod bans;
+mod bot_profile;
+mod community;
 mod channel;
 mod expressions;
 mod sounds;
@@ -61,6 +63,9 @@ pub enum Section {
     SafetySetup,
     AutoMod,
     Integrations,
+    BotProfile,
+    Onboarding,
+    WelcomeScreen,
 }
 
 impl Section {
@@ -83,6 +88,9 @@ impl Section {
             Self::SafetySetup => "Safety Setup",
             Self::AutoMod => "AutoMod",
             Self::Integrations => "Integrations",
+            Self::BotProfile => "Server Profile",
+            Self::Onboarding => "Onboarding",
+            Self::WelcomeScreen => "Welcome Screen",
         }
     }
 
@@ -105,6 +113,9 @@ impl Section {
             Self::SafetySetup => IconName::ShieldCheck,
             Self::AutoMod => IconName::Bot,
             Self::Integrations => IconName::Puzzle,
+            Self::BotProfile => IconName::CircleUser,
+            Self::Onboarding => IconName::Sparkles,
+            Self::WelcomeScreen => IconName::Hand,
         }
     }
 
@@ -117,7 +128,9 @@ impl Section {
             Self::Bans => Permissions::BAN_MEMBERS,
             Self::ChannelOverview | Self::ChannelInvites => Permissions::MANAGE_CHANNELS,
             Self::ChannelPermissions => Permissions::MANAGE_ROLES,
-            Self::Members => Permissions::empty(),
+            Self::Members | Self::BotProfile => Permissions::empty(),
+            Self::Onboarding => Permissions::MANAGE_GUILD | Permissions::MANAGE_ROLES,
+            Self::WelcomeScreen => Permissions::MANAGE_GUILD,
             Self::Invites | Self::Widget | Self::SafetySetup | Self::AutoMod => Permissions::MANAGE_GUILD,
             Self::Integrations | Self::ChannelIntegrations => Permissions::MANAGE_WEBHOOKS,
             Self::Emoji | Self::Stickers | Self::Soundboard => Permissions::CREATE_GUILD_EXPRESSIONS,
@@ -132,7 +145,9 @@ impl Section {
             Self::Bans => "Ban Members",
             Self::ChannelOverview | Self::ChannelInvites => "Manage Channel",
             Self::ChannelPermissions => "Manage Permissions",
-            Self::Members => "",
+            Self::Members | Self::BotProfile => "",
+            Self::Onboarding => "Manage Server and Manage Roles",
+            Self::WelcomeScreen => "Manage Server",
             Self::Invites | Self::Widget | Self::SafetySetup | Self::AutoMod => "Manage Server",
             Self::Integrations | Self::ChannelIntegrations => "Manage Webhooks",
             Self::Emoji | Self::Stickers | Self::Soundboard => "Create Expressions",
@@ -142,7 +157,8 @@ impl Section {
 
 /// The groups of the nav, as Discord groups them.
 const GROUPS: &[(Option<&str>, &[Section])] = &[
-    (None, &[Section::Overview, Section::Roles, Section::Emoji, Section::Stickers, Section::Soundboard, Section::Widget]),
+    (None, &[Section::Overview, Section::Roles, Section::Emoji, Section::Stickers, Section::Soundboard, Section::Widget, Section::BotProfile]),
+    (Some("Community"), &[Section::Onboarding, Section::WelcomeScreen]),
     (Some("Apps"), &[Section::Integrations]),
     (Some("Moderation"), &[Section::SafetySetup, Section::AutoMod, Section::AuditLog, Section::Bans]),
     (Some("People"), &[Section::Members, Section::Invites]),
@@ -172,6 +188,16 @@ impl Global for Modals {}
 pub fn open(guild: Id<GuildMarker>, window: &mut Window, cx: &mut App) {
     if let Some(modal) = cx.try_global::<Modals>().map(|modal| modal.0.clone()) {
         modal.update(cx, |modal, cx| modal.show(guild, window, cx));
+    }
+}
+
+/// Opens the settings of `guild` on the bot's Server Profile.
+pub fn open_profile(guild: Id<GuildMarker>, window: &mut Window, cx: &mut App) {
+    if let Some(modal) = cx.try_global::<Modals>().map(|modal| modal.0.clone()) {
+        modal.update(cx, |modal, cx| {
+            modal.show(guild, window, cx);
+            modal.go(Section::BotProfile, window, cx);
+        });
     }
 }
 
@@ -206,6 +232,8 @@ pub struct ServerSettings {
     sounds: sounds::SoundsPage,
     safety: safety::SafetyPage,
     integrations: integrations::IntegrationsPage,
+    profile: bot_profile::ProfilePage,
+    community: community::CommunityPage,
     /// The server's invites, None until they come in.
     server_invites: Option<Vec<botcord_core::channel_settings::Invite>>,
     /// Where each dropdown was drawn, so its menu opens under it.
@@ -246,6 +274,8 @@ impl ServerSettings {
             sounds: sounds::SoundsPage::new(window, cx),
             safety: safety::SafetyPage::new(window, cx),
             integrations: integrations::IntegrationsPage::new(window, cx),
+            profile: bot_profile::ProfilePage::new(window, cx),
+            community: community::CommunityPage::new(window, cx),
             server_invites: None,
             channel: None,
             session,
@@ -283,6 +313,7 @@ impl ServerSettings {
         self.bans.clear();
         self.safety.clear();
         self.integrations.clear();
+        self.community.clear();
         window.focus(&self.focus, cx);
         cx.notify();
     }
@@ -333,6 +364,9 @@ impl ServerSettings {
                 Section::SafetySetup => self.load_safety(cx),
                 Section::AutoMod => self.load_rules(window, cx),
                 Section::Integrations => self.load_integrations(window, cx),
+                Section::BotProfile => self.load_profile(window, cx),
+                Section::Onboarding => self.load_onboarding(window, cx),
+                Section::WelcomeScreen => self.load_welcome(window, cx),
             }
         }
         cx.notify();
@@ -363,6 +397,9 @@ impl ServerSettings {
             Section::AutoMod | Section::Integrations | Section::ChannelIntegrations => false,
             Section::ChannelOverview => self.channel.is_some_and(|channel| self.channel_page.overview_dirty(channel, &self.session, cx)),
             Section::ChannelPermissions => self.channel.is_some_and(|channel| self.channel_page.permissions_dirty(channel, &self.session, cx)),
+            Section::BotProfile => self.profile.dirty(cx),
+            Section::Onboarding => self.community.onboarding_dirty(),
+            Section::WelcomeScreen => self.community.welcome_dirty(cx),
         }
     }
 
@@ -398,6 +435,9 @@ impl ServerSettings {
             Section::AuditLog | Section::Bans | Section::ChannelInvites | Section::Members | Section::Invites | Section::Emoji | Section::Stickers | Section::Soundboard => {}
             Section::Widget => self.save_widget(window, cx),
             Section::SafetySetup => self.save_safety(window, cx),
+            Section::BotProfile => self.save_profile(window, cx),
+            Section::Onboarding => self.save_onboarding(window, cx),
+            Section::WelcomeScreen => self.save_welcome(window, cx),
             Section::AutoMod | Section::Integrations | Section::ChannelIntegrations => {}
             Section::ChannelOverview | Section::ChannelPermissions => {
                 let Some(channel) = self.channel else { return };
@@ -423,6 +463,9 @@ impl ServerSettings {
             Section::AuditLog | Section::Bans | Section::ChannelInvites | Section::Members | Section::Invites | Section::Emoji | Section::Stickers | Section::Soundboard => {}
             Section::Widget => self.reset_widget(),
             Section::SafetySetup => self.reset_safety(),
+            Section::BotProfile => self.reset_profile(window, cx),
+            Section::Onboarding => self.reset_onboarding(),
+            Section::WelcomeScreen => self.reset_welcome(window, cx),
             Section::AutoMod | Section::Integrations | Section::ChannelIntegrations => {}
             Section::ChannelOverview | Section::ChannelPermissions => {
                 if let Some(channel) = self.channel {
@@ -685,6 +728,9 @@ impl ServerSettings {
             Section::SafetySetup => self.render_safety(guild, allowed, cx).into_any_element(),
             Section::AutoMod => self.render_automod(guild, allowed, cx).into_any_element(),
             Section::Integrations | Section::ChannelIntegrations => self.render_integrations(guild, allowed, cx).into_any_element(),
+            Section::BotProfile => self.render_profile(guild, cx).into_any_element(),
+            Section::Onboarding => self.render_onboarding(guild, allowed, cx).into_any_element(),
+            Section::WelcomeScreen => self.render_welcome(guild, allowed, cx).into_any_element(),
         };
         let notice = (!allowed).then(|| {
             div()

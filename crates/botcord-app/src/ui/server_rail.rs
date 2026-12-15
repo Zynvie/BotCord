@@ -122,6 +122,7 @@ pub(super) fn server_menu(session: &Entity<SessionModel>, guild: twilight_model:
     let muted = model.mutes.guild(guild.get());
     let mut items = vec![
         MenuItem::action("Server Settings", move |window, cx| super::server_settings::open(guild, window, cx)).icon(gpui_kit::assets::IconName::Settings),
+        MenuItem::action("Edit Server Profile", move |window, cx| super::server_settings::open_profile(guild, window, cx)).icon(gpui_kit::assets::IconName::CircleUser),
         MenuItem::Separator,
     ];
     let manages = model.cache().zip(model.viewer()).is_some_and(|(cache, viewer)| botcord_core::channel_settings::can_manage_channels(cache, guild, viewer));

@@ -232,18 +232,22 @@ impl ContextMenu {
                 }
             })
             .collect();
+        // A long menu scrolls instead of running off the window; one with
+        // submenus can't, as scrolling would cut them off.
+        let scrolls = !items.iter().any(|item| matches!(item, MenuItem::Submenu { .. }));
+        let tallest = window.viewport_size().height - px(16.);
         div()
+            .id(if top { "menu-list" } else { "menu-sublist" })
+            .when(scrolls, |this| this.max_h(tallest).overflow_y_scroll())
             .w(px(WIDTH))
             .p(px(6.))
-            .flex()
-            .flex_col()
             .rounded(px(8.))
             .bg(c.tooltip)
             .border_1()
             .border_color(c.border)
             .shadow_lg()
             .text_size(px(14.))
-            .children(rows)
+            .child(div().flex().flex_col().children(rows))
     }
 }
 

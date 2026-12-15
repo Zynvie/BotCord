@@ -27,7 +27,7 @@ use crate::{session::SessionModel, theme::ActiveColors, ui::context_menu::MenuIt
 const TIMEOUTS: [(u16, &str); 5] = [(60, "1 minute"), (300, "5 minutes"), (900, "15 minutes"), (1800, "30 minutes"), (3600, "1 hour")];
 
 #[derive(Clone, PartialEq, Eq)]
-enum IconChange {
+pub(super) enum IconChange {
     Keep,
     Remove,
     /// A picked file: shown from the path, sent as a data URI.
@@ -143,6 +143,11 @@ impl ServerSettings {
     }
 
     fn pick_icon(&mut self, cx: &mut Context<Self>) {
+        self.pick_image(cx, |this, icon| this.overview.icon = icon);
+    }
+
+    /// Asks for a picture under 10 MB and gives it to `set`.
+    pub(super) fn pick_image(&mut self, cx: &mut Context<Self>, set: impl FnOnce(&mut Self, IconChange) + 'static) {
         let picked = cx.prompt_for_paths(PathPromptOptions { files: true, directories: false, multiple: false, prompt: Some("Upload Image".into()) });
         cx.spawn(async move |this, cx| {
             let Ok(Ok(Some(paths))) = picked.await else { return };
@@ -153,7 +158,7 @@ impl ServerSettings {
                     // Discord takes icons up to 10 MB.
                     Ok(bytes) if bytes.len() <= 10 * 1024 * 1024 => {
                         let name = path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
-                        this.overview.icon = IconChange::New(path, server_settings::data_uri(&bytes, &name));
+                        set(this, IconChange::New(path, server_settings::data_uri(&bytes, &name)));
                         this.error = None;
                     }
                     Ok(_) => this.error = Some("That image is too big. Pick one under 10 MB.".into()),
