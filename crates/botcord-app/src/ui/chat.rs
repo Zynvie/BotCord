@@ -164,6 +164,26 @@ impl Row {
 
 /// Fills a text box with the cursor after the text, where `set_value`
 /// leaves it at the start.
+/// How tall the message box's text is, wrapped lines included. The editor's
+/// own content height is never less than the editor is, so it can't shrink
+/// the box back down; the rows' places can.
+fn composer_text_height(state: &EditorState) -> Pixels {
+    let rows = state.value().split('\n').count();
+    match (state.row_bounds(0), state.row_bounds(rows.saturating_sub(1))) {
+        (Some(first), Some(last)) => last.bottom() - first.top(),
+        // Scrolled past the first or last row: as tall as it may get.
+        _ => px(state.content_height_f64() as f32),
+    }
+}
+
+/// How tall the message box's editor should be to show its text, up to 12
+/// lines, when it was last laid out `shown` tall.
+fn composer_fit(state: &EditorState, shown: Pixels, line: Pixels) -> Pixels {
+    // What the editor keeps around the text.
+    let around = state.text_bounds().map_or(px(0.), |bounds| (shown - bounds.size.height).max(px(0.)));
+    composer_text_height(state).max(line).min(line * 12.) + around
+}
+
 fn set_value_at_end(input: &mut EditorState, text: impl Into<SharedString>, window: &mut Window, cx: &mut Context<EditorState>) {
     input.set_value(text.into(), window, cx);
     let end = input.value().len();
@@ -1148,9 +1168,8 @@ impl ChatView {
     fn composer_editor(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let state = self.composer.read(cx);
         let line = state.line_height().unwrap_or(rems(1.25).to_pixels(window.rem_size()));
-        let content = px(state.content_height_f64() as f32);
-        let height = content.max(line).min(line * 12.);
         let shown = self.composer_height.clone();
+        let height = composer_fit(state, shown.get(), line);
         shown.set(height);
         let composer = self.composer.clone();
         div()
@@ -1158,9 +1177,7 @@ impl ChatView {
             .child(Editor::new(&self.composer).appearance(false).h(height).font_family(cx.theme().font_family.clone()).text_sm().line_height(rems(1.25)))
             // Laid out at a new height: draw again to fit it.
             .child(canvas(move |_, window, cx| {
-                let content = px(composer.read(cx).content_height_f64() as f32);
-                let wanted = content.max(line).min(line * 12.);
-                if (wanted - shown.get()).abs() > px(0.5) {
+                if (composer_fit(composer.read(cx), shown.get(), line) - shown.get()).abs() > px(0.5) {
                     window.refresh();
                 }
             }, |_, _, _, _| {}).absolute().size_0())

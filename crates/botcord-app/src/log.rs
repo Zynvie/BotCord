@@ -11,6 +11,9 @@ pub fn init() {
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| {
         EnvFilter::new("warn,botcord=info,gpui::text_system=error,gpui_component::theme::mono_font=error,symphonia_bundle_mp3=error,symphonia_core=error")
     });
+    // librespot logs Spotify logins and tokens at its quieter levels; those
+    // are secrets, so they're never logged whatever RUST_LOG says.
+    let filter = ["librespot_oauth=off", "librespot_core=info"].into_iter().filter_map(|directive| directive.parse().ok()).fold(filter, EnvFilter::add_directive);
     tracing_subscriber::registry()
         .with(filter)
         .with(tracing_subscriber::fmt::layer())

@@ -2,7 +2,8 @@
 //! the browser, and Spotify's own audio played into the call.
 //!
 //! The login Spotify hands back is kept in `credentials.json` in the folder
-//! given to [`init`], readable only by this user. It's never logged or shown.
+//! given to [`init`], and the token that reads the library in `web.token`,
+//! both readable only by this user. Neither is ever logged or shown.
 
 use std::{
     collections::VecDeque,
@@ -12,12 +13,21 @@ use std::{
         Arc, Condvar, Mutex as StdMutex, OnceLock,
         atomic::{AtomicBool, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use librespot_core::{Session, SessionConfig, SpotifyId, SpotifyUri, authentication::Credentials, cache::Cache};
 use librespot_metadata::{Album, Metadata, Playlist, Track};
-use librespot_oauth::OAuthClientBuilder;
+use librespot_oauth::{OAuthClient, OAuthClientBuilder};
+
+/// What the login asks for: playing, and reading the library.
+const SCOPES: [&str; 4] = ["streaming", "user-library-read", "playlist-read-private", "playlist-read-collaborative"];
+
+/// Where the token that reads the library is kept.
+const WEB_TOKEN: &str = "web.token";
+
+/// Asked of logins from before BotCord read libraries.
+pub const RECONNECT: &str = "Disconnect and connect Spotify again in Settings → Voice & Audio so BotCord can read your library.";
 use librespot_playback::{
     audio_backend::{Sink, SinkResult},
     config::{Bitrate, PlayerConfig},
@@ -49,6 +59,8 @@ const DONE_PAGE: &str = "<!doctype html><html><head><meta charset=\"utf-8\"><tit
 struct Account {
     dir: PathBuf,
     session: Mutex<Option<Session>>,
+    /// The token that reads the library, and when it runs out.
+    web: Mutex<Option<(String, Instant)>>,
     /// Whether a login is saved, kept so the UI can ask cheaply.
     saved: AtomicBool,
 }
@@ -58,7 +70,7 @@ static ACCOUNT: OnceLock<Account> = OnceLock::new();
 /// Keeps the Spotify login in `dir`. Call once at startup.
 pub fn init(dir: PathBuf) {
     let saved = dir.join("credentials.json").exists();
-    let _ = ACCOUNT.set(Account { dir, session: Mutex::new(None), saved: AtomicBool::new(saved) });
+    let _ = ACCOUNT.set(Account { dir, session: Mutex::new(None), web: Mutex::new(None), saved: AtomicBool::new(saved) });
 }
 
 fn account() -> Result<&'static Account, String> {
@@ -120,7 +132,7 @@ pub async fn connect() -> Result<String, String> {
     let account = account()?;
     tokio::task::spawn_blocking(release_listener).await.ok();
     let token = tokio::task::spawn_blocking(|| {
-        let client = OAuthClientBuilder::new(CLIENT_ID, &format!("http://127.0.0.1:{REDIRECT_PORT}/login"), vec!["streaming"])
+        let client = OAuthClientBuilder::new(CLIENT_ID, &format!("http://127.0.0.1:{REDIRECT_PORT}/login"), SCOPES.to_vec())
             .open_in_browser()
             .with_custom_message(DONE_PAGE)
             .build()
@@ -130,6 +142,8 @@ pub async fn connect() -> Result<String, String> {
     .await
     .map_err(|_| "The Spotify login stopped.".to_owned())??;
     let session = Session::new(SessionConfig::default(), Some(cache(account)?));
+    let web = (token.access_token.clone(), token.expires_at);
+    keep_refresh(account, &token.refresh_token);
     session.connect(Credentials::with_access_token(token.access_token), true).await.map_err(failed)?;
     lock_down(account);
     // The account's kind comes in just after the login.
@@ -143,10 +157,11 @@ pub async fn connect() -> Result<String, String> {
     }
     if kind.is_some_and(|kind| kind != "premium") {
         session.shutdown();
-        let _ = std::fs::remove_file(account.dir.join("credentials.json"));
+        forget(account).await;
         return Err("Spotify only lets Premium accounts play songs this way.".into());
     }
     let username = session.username();
+    *account.web.lock().await = Some(web);
     account.saved.store(true, Ordering::Relaxed);
     if let Some(old) = account.session.lock().await.replace(session) {
         old.shutdown();
@@ -160,8 +175,55 @@ pub async fn disconnect() {
     if let Some(session) = account.session.lock().await.take() {
         session.shutdown();
     }
-    let _ = std::fs::remove_file(account.dir.join("credentials.json"));
+    forget(account).await;
     account.saved.store(false, Ordering::Relaxed);
+}
+
+async fn forget(account: &Account) {
+    let _ = std::fs::remove_file(account.dir.join("credentials.json"));
+    let _ = std::fs::remove_file(account.dir.join(WEB_TOKEN));
+    account.web.lock().await.take();
+}
+
+/// Saves the token that gets new library tokens, readable only by this user.
+fn keep_refresh(account: &Account, refresh: &str) {
+    if refresh.is_empty() {
+        return;
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let _ = std::fs::create_dir_all(&account.dir);
+    if let Ok(mut file) = options.open(account.dir.join(WEB_TOKEN)) {
+        use std::io::Write;
+        let _ = file.write_all(refresh.as_bytes());
+    }
+}
+
+/// A token for Spotify's Web API that reads the library, renewed when it's
+/// about to run out.
+pub(crate) async fn web_token() -> Result<String, String> {
+    let account = account()?;
+    let mut slot = account.web.lock().await;
+    if let Some((token, until)) = slot.as_ref()
+        && *until > Instant::now() + Duration::from_secs(60)
+    {
+        return Ok(token.clone());
+    }
+    if !connected() {
+        return Err(NOT_CONNECTED.into());
+    }
+    let refresh = std::fs::read_to_string(account.dir.join(WEB_TOKEN)).map_err(|_| RECONNECT.to_owned())?;
+    let client: OAuthClient = OAuthClientBuilder::new(CLIENT_ID, &format!("http://127.0.0.1:{REDIRECT_PORT}/login"), SCOPES.to_vec()).build().map_err(|_| "Couldn't ask Spotify for access.".to_owned())?;
+    // The error would carry what was sent, so it isn't passed on.
+    let token = client.refresh_token_async(refresh.trim()).await.map_err(|_| RECONNECT.to_owned())?;
+    keep_refresh(account, &token.refresh_token);
+    *slot = Some((token.access_token.clone(), token.expires_at));
+    Ok(token.access_token)
 }
 
 /// The logged-in session, logging in again with the saved login if needed.

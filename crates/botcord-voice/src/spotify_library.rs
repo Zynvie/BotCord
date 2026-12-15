@@ -9,7 +9,6 @@ use serde_json::Value;
 use crate::spotify_account;
 
 const API: &str = "https://api.spotify.com/v1";
-const SCOPES: &str = "user-library-read,playlist-read-private,playlist-read-collaborative";
 /// Past this many songs a list stops loading, so a huge one stays quick.
 const MOST_SONGS: usize = 2000;
 
@@ -61,9 +60,7 @@ impl Song {
 }
 
 async fn token() -> Result<String, String> {
-    let session = spotify_account::session().await?;
-    let token = session.token_provider().get_token(SCOPES).await.map_err(|error| format!("Spotify didn't let BotCord read your library: {error}"))?;
-    Ok(token.access_token)
+    spotify_account::web_token().await
 }
 
 async fn get(http: &reqwest::Client, token: &str, url: &str) -> Result<Value, String> {
