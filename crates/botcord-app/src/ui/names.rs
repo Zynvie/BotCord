@@ -91,7 +91,8 @@ pub fn nameplate(plate: &Nameplate) -> AnyElement {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::blend;
+    use gpui_kit::rgb;
 
     #[test]
     fn blends_along_the_stops() {
