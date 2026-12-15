@@ -109,7 +109,7 @@ pub struct Media {
 }
 
 impl Media {
-    fn new(url: &str, proxy_url: Option<&String>, width: Option<u64>, height: Option<u64>) -> Self {
+    pub(crate) fn new(url: &str, proxy_url: Option<&String>, width: Option<u64>, height: Option<u64>) -> Self {
         Self { url: url.to_owned(), proxy_url: proxy_url.cloned(), width: width.map(clamp_u32), height: height.map(clamp_u32) }
     }
 }

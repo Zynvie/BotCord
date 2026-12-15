@@ -2442,6 +2442,7 @@ fn message_row(
         && message.attachments.is_empty()
         && message.embeds.is_empty()
         && message.stickers.is_empty()
+        && message.components.is_empty()
         && message.poll.is_none();
     let content = div()
         .flex()
@@ -2461,6 +2462,7 @@ fn message_row(
         })
         .children(attachments::attachments(message, context, cx))
         .children(message.embeds.iter().enumerate().map(|(ix, embed)| attachments::embed(message, ix, embed, context, cx)))
+        .children(super::components::components(message, context, cx))
     .children(stickers::stickers(message, context, cx))
     .children(message.poll.as_deref().map(|poll| {
         let end = (context.bot == Some(message.author.id) && *state == SendState::Sent).then(|| store.clone());

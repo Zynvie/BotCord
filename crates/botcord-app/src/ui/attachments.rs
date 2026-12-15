@@ -24,7 +24,7 @@ use super::link_modal::open_link;
 use crate::theme::ActiveColors;
 
 /// The biggest a lone picture is drawn.
-const PICTURE_MAX: (f32, f32) = (400., 300.);
+pub(super) const PICTURE_MAX: (f32, f32) = (400., 300.);
 /// The widest an embed gets.
 const EMBED_MAX_WIDTH: f32 = 516.;
 /// The small picture in an embed's top right corner.
@@ -237,7 +237,7 @@ fn picture_grid(message: &ChatMessage, pictures: &[(usize, &Attachment)], contex
 /// A picture that opens big when clicked. A spoiler is covered until the
 /// first click, which only uncovers it.
 #[allow(clippy::too_many_arguments)]
-fn picture_box(
+pub(super) fn picture_box(
     id: ElementId,
     url: String,
     size: Size<Pixels>,
@@ -301,7 +301,7 @@ fn picture_box(
 }
 
 /// The size a picture is drawn at: as big as it is, shrunk to fit.
-fn fit(width: Option<u32>, height: Option<u32>, max: (f32, f32)) -> Size<Pixels> {
+pub(super) fn fit(width: Option<u32>, height: Option<u32>, max: (f32, f32)) -> Size<Pixels> {
     match (width, height) {
         (Some(width), Some(height)) if width > 0 && height > 0 => {
             let (width, height) = (width as f32, height as f32);
@@ -314,14 +314,14 @@ fn fit(width: Option<u32>, height: Option<u32>, max: (f32, f32)) -> Size<Pixels>
 
 /// Where to load a picture drawn at `size`, at twice that for sharp
 /// screens.
-fn scaled(url: &str, proxy_url: Option<&str>, size: Size<Pixels>) -> String {
+pub(super) fn scaled(url: &str, proxy_url: Option<&str>, size: Size<Pixels>) -> String {
     let (width, height) = (f32::from(size.width) * 2., f32::from(size.height) * 2.);
     embeds::picture_url(url, proxy_url, width as u32, height as u32)
 }
 
 /// A file that isn't shown as a picture: its icon, name, size and a
 /// download button.
-fn file_card(message: &ChatMessage, ix: usize, attachment: &Attachment, cx: &App) -> impl IntoElement {
+pub(super) fn file_card(message: &ChatMessage, ix: usize, attachment: &Attachment, cx: &App) -> impl IntoElement {
     let c = cx.colors();
     let icon = match attachment.kind {
         FileKind::Image => IconName::Image,

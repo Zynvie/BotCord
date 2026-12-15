@@ -69,6 +69,8 @@ pub struct ChatMessage {
     pub thread: Option<ThreadLink>,
     pub pinned: bool,
     pub poll: Option<Box<crate::polls::PollView>>,
+    /// Buttons, menus and layout pieces, in order.
+    pub components: Vec<crate::components::Block>,
 }
 
 /// A thread as a message mentions it. The cache has the live name and
@@ -252,7 +254,7 @@ impl ChatMessage {
             None => Body::Text(message.content.clone()),
         };
 
-        Self {
+        let mut chat = Self {
             id: message.id,
             channel_id: message.channel_id,
             author: author(message),
@@ -279,7 +281,12 @@ impl ChatMessage {
             mention_roles: message.mention_roles.clone(),
             thread: thread_link(message),
             pinned: message.pinned,
-        }
+            components: Vec::new(),
+        };
+        let mut components = crate::components::blocks(&message.components);
+        crate::components::take_attachments(&mut components, &mut chat.attachments);
+        chat.components = components;
+        chat
     }
 
     fn is_text(&self) -> bool {
@@ -779,6 +786,7 @@ mod tests {
             mentions: Vec::new(),
             thread: None,
             pinned: false,
+            components: Vec::new(),
             poll: None,
         }
     }

@@ -15,6 +15,7 @@ pub mod accounts;
 pub mod audit_log;
 pub mod automod;
 pub mod channel_settings;
+pub mod components;
 pub mod devtools;
 pub mod expressions;
 pub mod integrations;

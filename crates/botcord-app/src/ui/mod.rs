@@ -3,6 +3,7 @@ pub mod avatar;
 mod bot_profile;
 mod channel_sidebar;
 mod chat;
+mod components;
 pub mod context_menu;
 mod attachments;
 mod delete_modal;

@@ -365,6 +365,7 @@ impl MessageStore {
             mentions: Vec::new(),
             thread: None,
             pinned: false,
+            components: Vec::new(),
             poll: None,
         };
         let reply = reply.map(|(reply, _)| reply);
@@ -931,6 +932,7 @@ mod tests {
             mentions: Vec::new(),
             thread: None,
             pinned: false,
+            components: Vec::new(),
             poll: None,
         }
     }
