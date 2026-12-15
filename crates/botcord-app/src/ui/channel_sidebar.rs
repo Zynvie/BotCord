@@ -100,9 +100,23 @@ impl RenderOnce for ChannelSidebar {
                     _ => Vec::new(),
                 };
                 let channel_id = channel.id;
+                let is_stage = channel.kind == ChannelType::GuildStageVoice;
                 rows.push(channel_row(channel, is_selected, unread, muted, self.session.clone(), cx).into_any_element());
-                for member in voice_members {
+                // On a stage, only speakers are listed, like Discord, with
+                // the topic above them and how many listen below.
+                let live = match (is_stage, model.cache(), model.selected_guild) {
+                    (true, Some(cache), Some(guild)) => botcord_core::stage::instance(cache, guild, channel_id).map(|stage| stage.topic),
+                    _ => None,
+                };
+                if let Some(topic) = live {
+                    rows.push(stage_topic_row(topic, cx).into_any_element());
+                }
+                let audience = if is_stage { voice_members.iter().filter(|member| member.suppressed).count() } else { 0 };
+                for member in voice_members.into_iter().filter(|member| !is_stage || !member.suppressed) {
                     rows.push(voice_member_row(member, channel_id, self.session.clone(), cx).into_any_element());
+                }
+                if audience > 0 {
+                    rows.push(audience_row(audience, cx).into_any_element());
                 }
                 let count = threads.len();
                 for (ix, thread) in threads.into_iter().enumerate() {
@@ -160,6 +174,38 @@ impl RenderOnce for ChannelSidebar {
             )
             .into_any_element()
     }
+}
+
+/// A live stage's topic, under its channel.
+fn stage_topic_row(topic: String, cx: &App) -> impl IntoElement {
+    let c = cx.colors();
+    div()
+        .pl(px(36.))
+        .pr_2()
+        .pb_1()
+        .flex()
+        .items_center()
+        .gap_1()
+        .text_size(px(12.))
+        .text_color(c.success)
+        .child(Icon::new(IconName::RadioTower).size(px(12.)))
+        .child(div().flex_1().min_w_0().truncate().child(topic))
+}
+
+/// How many are listening to a stage, under its speakers.
+fn audience_row(count: usize, cx: &App) -> impl IntoElement {
+    let c = cx.colors();
+    div()
+        .pl(px(36.))
+        .pr_2()
+        .py_1()
+        .flex()
+        .items_center()
+        .gap_2()
+        .text_size(px(13.))
+        .text_color(c.text_muted)
+        .child(Icon::new(IconName::Headphones).size(px(14.)))
+        .child(if count == 1 { "1 in the audience".to_owned() } else { format!("{count} in the audience") })
 }
 
 /// Opens the server's events, with how many there are, and what's on now.

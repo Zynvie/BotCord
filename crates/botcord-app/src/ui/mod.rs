@@ -15,6 +15,7 @@ mod markdown;
 mod stickers;
 pub(crate) mod uploads;
 pub mod events;
+pub mod stage;
 mod video_player;
 pub mod devtools;
 mod login;
@@ -83,6 +84,7 @@ pub struct AppShell {
     delete: Entity<delete_modal::DeleteModal>,
     moderation: Entity<moderation_modal::ModerationModal>,
     events: Entity<events::EventsModal>,
+    stage: Entity<stage::StagePanel>,
     polls: Entity<polls::PollModal>,
     builder: Entity<builder::MessageBuilder>,
     voice_player: Entity<voice_player::VoicePlayer>,
@@ -141,6 +143,7 @@ impl AppShell {
         let add_account = cx.new(|cx| add_account::AddAccountModal::new(session.clone(), window, cx));
         let manage_accounts = cx.new(|cx| manage_accounts::ManageAccountsModal::new(session.clone(), cx));
         let moderation = cx.new(|cx| moderation_modal::ModerationModal::new(session.clone(), window, cx));
+        let stage = cx.new(|cx| stage::StagePanel::new(session.clone(), window, cx));
         let events = cx.new(|cx| events::EventsModal::new(session.clone(), window, cx));
         let polls = cx.new(|cx| polls::PollModal::new(session.clone(), window, cx));
         let builder = cx.new(|cx| builder::MessageBuilder::new(session.clone(), viewer.clone(), cx));
@@ -167,7 +170,7 @@ impl AppShell {
             this.chat.update(cx, |chat, cx| chat.insert_mention(*user, window, cx));
         })
         .detach();
-        Self { session, login, chat, thread, members, dm_profile, profile, bot_profile, menu, settings, server_settings, delete, moderation, events, polls, builder, voice_player, soundboard, reactions, viewer, links, new_dm, add_account, manage_accounts, resize: None, last_press: None, title_mentions: 0, focus: cx.focus_handle() }
+        Self { session, login, chat, thread, members, dm_profile, profile, bot_profile, menu, settings, server_settings, delete, moderation, events, stage, polls, builder, voice_player, soundboard, reactions, viewer, links, new_dm, add_account, manage_accounts, resize: None, last_press: None, title_mentions: 0, focus: cx.focus_handle() }
     }
 }
 
@@ -201,6 +204,9 @@ impl Render for AppShell {
                 let side = if thread_open {
                     // An open thread takes the member list's place, as in Discord.
                     Some(with_handle(self.thread.clone().into_any_element(), thread_handle))
+                } else if !model.home && stage::open_stage(&self.session, cx).is_some() {
+                    // A stage's speakers and audience take the member list's place.
+                    Some(with_handle(self.stage.clone().into_any_element(), members_handle))
                 } else if !model.home {
                     Some(with_handle(self.members.clone().into_any_element(), members_handle))
                 } else if model.selected_dm.is_some() && AppSettings::dm_profile(cx) {

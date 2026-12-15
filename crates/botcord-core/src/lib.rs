@@ -37,6 +37,7 @@ pub mod server_settings;
 pub mod session;
 pub mod settings;
 pub mod soundboard;
+pub mod stage;
 pub mod threads;
 pub mod typing;
 pub mod unread;

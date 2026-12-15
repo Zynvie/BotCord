@@ -108,6 +108,10 @@ pub struct VoiceMember {
     pub server_deafened: bool,
     pub streaming: bool,
     pub video: bool,
+    /// In a stage channel: in the audience, not on stage.
+    pub suppressed: bool,
+    /// In a stage channel: when they asked to speak, in Unix seconds.
+    pub hand_raised: Option<i64>,
 }
 
 /// Who is in a voice channel, in Discord's order: by name.
@@ -137,6 +141,8 @@ fn member(cache: &Arc<Cache>, guild: Id<GuildMarker>, state: &twilight_cache_inm
         server_deafened: state.deaf(),
         streaming: state.self_stream(),
         video: state.self_video(),
+        suppressed: state.suppress(),
+        hand_raised: state.request_to_speak_timestamp().map(|time| time.as_secs()),
     }
 }
 
