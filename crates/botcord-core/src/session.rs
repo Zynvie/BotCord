@@ -575,7 +575,12 @@ impl Api for HttpApi {
                 .enumerate()
                 .map(|(ix, upload)| Attachment::from_bytes(upload.sent_name(), upload.bytes.to_vec(), ix as u64))
                 .collect();
+            let silent = crate::message_actions::silent(&content).map(str::to_owned);
+            let content = silent.clone().unwrap_or(content);
             let mut request = client.create_message(channel).nonce(nonce);
+            if silent.is_some() {
+                request = request.flags(twilight_model::channel::message::MessageFlags::SUPPRESS_NOTIFICATIONS);
+            }
             if !content.is_empty() {
                 request = request.content(&content);
             }
@@ -957,7 +962,11 @@ impl Api for RecordingApi {
         uploads: Vec<Upload>,
         stickers: Vec<Id<StickerMarker>>,
     ) -> ApiFuture<Message> {
-        let mut body = serde_json::json!({ "content": content, "nonce": nonce.to_string() });
+        let silent = crate::message_actions::silent(&content);
+        let mut body = serde_json::json!({ "content": silent.unwrap_or(&content), "nonce": nonce.to_string() });
+        if silent.is_some() {
+            body["flags"] = crate::message_actions::SUPPRESS_NOTIFICATIONS.into();
+        }
         if let Some(reply) = reply {
             body["message_reference"] = serde_json::json!({ "message_id": reply.message.to_string(), "fail_if_not_exists": false });
             body["allowed_mentions"] = serde_json::to_value(reply.allowed_mentions()).unwrap_or_default();

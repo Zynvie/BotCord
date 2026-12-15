@@ -25,6 +25,16 @@ pub const CROSSPOSTED: u64 = 1 << 0;
 /// Discord's flag for a message sent without notifying anyone.
 pub const SUPPRESS_NOTIFICATIONS: u64 = 1 << 12;
 
+/// What's left of a message typed as `@silent …`, which Discord sends without
+/// notifying anyone, or `None` for an ordinary one.
+pub fn silent(content: &str) -> Option<&str> {
+    let rest = content.strip_prefix("@silent")?;
+    if rest.is_empty() {
+        return Some("");
+    }
+    rest.starts_with(char::is_whitespace).then(|| rest.trim_start())
+}
+
 /// Somewhere a message can be forwarded to.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Destination {
@@ -159,6 +169,14 @@ pub fn follow_targets(cache: &Cache, order: &[Id<GuildMarker>], viewer: Id<UserM
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reads_silent_messages() {
+        assert_eq!(silent("@silent hi there"), Some("hi there"));
+        assert_eq!(silent("@silent"), Some(""));
+        assert_eq!(silent("@silently"), None);
+        assert_eq!(silent("hi @silent"), None);
+    }
 
     #[test]
     fn builds_forwards() {

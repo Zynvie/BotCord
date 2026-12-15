@@ -1029,7 +1029,8 @@ impl SessionModel {
     /// Shows a desktop notification for a message that pings the bot, unless
     /// it's muted, notifications are off or it's open in front of them.
     fn notify(&self, message: &twilight_model::channel::Message, open: bool, cx: &mut Context<Self>) {
-        if !AppSettings::notifications(cx) || self.is_muted(message.guild_id, message.channel_id) || (open && cx.active_window().is_some()) {
+        let silent = message.flags.is_some_and(|flags| flags.bits() & botcord_core::message_actions::SUPPRESS_NOTIFICATIONS != 0);
+        if silent || !AppSettings::notifications(cx) || self.is_muted(message.guild_id, message.channel_id) || (open && cx.active_window().is_some()) {
             return;
         }
         let Some(cache) = self.cache() else { return };

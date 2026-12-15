@@ -672,6 +672,10 @@ pub fn channel_menu(session: &Entity<SessionModel>, guild: Option<Id<GuildMarker
         items.push(MenuItem::action("Edit Channel", move |window, cx| super::server_settings::open_channel(guild, channel, window, cx)).icon(IconName::Settings));
         items.push(MenuItem::Separator);
     }
+    if let Some(follow) = follow_menu(session, channel, cx) {
+        items.push(follow);
+        items.push(MenuItem::Separator);
+    }
     let mute = session.clone();
     items.push(
         MenuItem::action(if muted { "Unmute Channel" } else { "Mute Channel" }, move |_, cx| mute.update(cx, |session, cx| session.set_channel_muted(channel, !muted, cx)))
@@ -683,6 +687,38 @@ pub fn channel_menu(session: &Entity<SessionModel>, guild: Option<Id<GuildMarker
     }
     items.push(MenuItem::copy("Copy Channel ID", channel.to_string()).icon(IconName::IdCard));
     items
+}
+
+/// For an announcement channel: a Follow submenu of the channels the bot
+/// could send its published messages to.
+fn follow_menu(session: &Entity<SessionModel>, channel: Id<ChannelMarker>, cx: &App) -> Option<MenuItem> {
+    let model = session.read(cx);
+    let (cache, viewer) = (model.cache()?, model.viewer()?);
+    if cache.channel(channel)?.kind != twilight_model::channel::ChannelType::GuildAnnouncement {
+        return None;
+    }
+    let targets = botcord_core::message_actions::follow_targets(cache, &model.guild_order, viewer, channel);
+    if targets.is_empty() {
+        return None;
+    }
+    let items = targets
+        .into_iter()
+        .take(12)
+        .map(|(target, name, server)| {
+            let session = session.clone();
+            MenuItem::action(format!("#{name} ({server})"), move |_, cx| {
+                let Some(api) = session.read(cx).api() else { return };
+                let request = botcord_core::session::runtime().spawn(botcord_core::message_actions::follow(&api, channel, target));
+                cx.background_spawn(async move {
+                    if let Ok(Err(error)) = request.await {
+                        tracing::warn!(%error, "couldn't follow the channel");
+                    }
+                })
+                .detach();
+            })
+        })
+        .collect();
+    Some(MenuItem::submenu("Follow", items).icon(IconName::Megaphone))
 }
 
 fn mention_count(count: u32, cx: &App) -> impl IntoElement {
