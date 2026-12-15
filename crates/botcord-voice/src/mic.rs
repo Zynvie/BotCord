@@ -174,6 +174,13 @@ impl Microphone {
         self.shared.pressed.store(pressed, Ordering::Relaxed);
     }
 
+    /// Sets the push-to-talk key's state from elsewhere, like a
+    /// [`GlobalKey`](crate::GlobalKey) watching it.
+    pub fn presser(&self) -> impl Fn(bool) + Send + 'static {
+        let shared = self.shared.clone();
+        move |pressed| shared.pressed.store(pressed, Ordering::Relaxed)
+    }
+
     /// How loud it is now, in dBFS.
     pub fn level(&self) -> f32 {
         load(&self.shared.level)

@@ -6,6 +6,7 @@
 //! [`Connection`] to control the call. [`SongbirdEngine`] talks to Discord;
 //! anything else, like a test double, can stand in for it.
 
+mod hotkey;
 mod mic;
 mod queue;
 mod songbird_engine;
@@ -15,6 +16,7 @@ use std::{fmt, path::PathBuf, sync::Arc, time::Duration};
 
 use tokio::sync::mpsc::UnboundedSender;
 
+pub use hotkey::GlobalKey;
 pub use mic::{MicFeed, MicSettings, Microphone, SILENCE_DB, input_devices, output_devices};
 pub use queue::{Queue, QueuedTrack};
 pub use songbird_engine::SongbirdEngine;

@@ -4,7 +4,7 @@
 use std::{collections::{HashMap, HashSet}, path::PathBuf, sync::Arc, time::{Duration, Instant}};
 
 use botcord_core::session;
-use botcord_voice::{Connection, ConnectionInfo, MicSettings, Microphone, Queue, SharedEngine, Source, SongbirdEngine, Speaker, VoiceEvent};
+use botcord_voice::{Connection, ConnectionInfo, GlobalKey, MicSettings, Microphone, Queue, SharedEngine, Source, SongbirdEngine, Speaker, VoiceEvent};
 use gpui_kit::*;
 use twilight_model::id::{Id, marker::UserMarker};
 
@@ -60,6 +60,10 @@ pub struct VoiceModel {
     /// Why the speakers can't be used.
     pub speaker_error: Option<SharedString>,
     deafened: bool,
+    /// Watches the push-to-talk key outside BotCord, by its name.
+    hotkey: Option<(String, GlobalKey)>,
+    /// Why the push-to-talk key works only while BotCord is focused.
+    pub hotkey_error: Option<SharedString>,
 }
 
 impl VoiceModel {
@@ -93,6 +97,7 @@ impl VoiceModel {
             }
             this.sync_mic(cx);
             this.sync_speaker(cx);
+            this.sync_hotkey(cx);
         })
         .detach();
         Self {
@@ -118,7 +123,36 @@ impl VoiceModel {
             opening_speaker: None,
             speaker_error: None,
             deafened: false,
+            hotkey: None,
+            hotkey_error: None,
         }
+    }
+
+    /// Watches the push-to-talk key across the desktop while the
+    /// microphone is open in push-to-talk mode.
+    fn sync_hotkey(&mut self, cx: &mut Context<Self>) {
+        let settings = AppSettings::voice(cx);
+        let key = settings.push_to_talk.then(|| settings.push_to_talk_key.clone()).flatten().filter(|_| self.mic.is_some());
+        let Some(key) = key else {
+            self.hotkey = None;
+            return;
+        };
+        if self.hotkey.as_ref().is_some_and(|(watched, _)| *watched == key) {
+            return;
+        }
+        self.hotkey = None;
+        let Some(mic) = &self.mic else { return };
+        match GlobalKey::watch(&key, mic.presser()) {
+            Ok(watch) => {
+                self.hotkey = Some((key, watch));
+                self.hotkey_error = None;
+            }
+            Err(error) => {
+                tracing::warn!(%error, "push to talk works only while focused");
+                self.hotkey_error = Some(error.into());
+            }
+        }
+        cx.notify();
     }
 
     /// Opens the speakers in a call, and again on another device.
@@ -201,6 +235,7 @@ impl VoiceModel {
                         }
                         this.mic = Some(mic);
                         this.poll_mic(cx);
+                        this.sync_hotkey(cx);
                     }
                     Err(error) => {
                         tracing::warn!(%error, "could not open the microphone");
@@ -222,6 +257,7 @@ impl VoiceModel {
         self.mic_device = None;
         self.opening_mic = None;
         self.mic_poll = None;
+        self.hotkey = None;
         self.transmitting = false;
         cx.notify();
     }

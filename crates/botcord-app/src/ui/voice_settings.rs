@@ -102,7 +102,7 @@ fn mode_row(push_to_talk: bool, cx: &App) -> impl IntoElement {
     let c = cx.colors();
     let picked = AppSettings::voice(cx).push_to_talk == push_to_talk;
     let (title, about) = if push_to_talk {
-        ("Push to Talk", "Sends only while you hold the shortcut, and only while BotCord is focused.")
+        ("Push to Talk", "Sends only while you hold the shortcut, in BotCord or any other app.")
     } else {
         ("Voice Activity", "Sends whenever the microphone hears something louder than the sensitivity below.")
     };
@@ -205,6 +205,7 @@ pub fn render(recording: bool, record: impl Fn(bool, &mut App) + 'static, cx: &A
         )
         .when(settings.push_to_talk, |this| {
             let key = settings.push_to_talk_key.clone();
+            let hotkey_error = voice.and_then(|voice| voice.hotkey_error.clone()).filter(|_| key.is_some());
             this.child(
                 div()
                     .child(heading("SHORTCUT", cx))
@@ -248,7 +249,8 @@ pub fn render(recording: bool, record: impl Fn(bool, &mut App) + 'static, cx: &A
                                     .on_click(move |_, _, cx| record(!recording, cx))
                                     .child(if recording { "Stop Recording" } else if key.is_some() { "Edit Keybind" } else { "Record Keybind" }),
                             ),
-                    ),
+                    )
+                    .when_some(hotkey_error, |this, error| this.child(div().mt(px(8.)).text_size(px(13.)).text_color(c.warning).child(error))),
             )
             .child(
                 div()

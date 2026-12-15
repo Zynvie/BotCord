@@ -14,3 +14,9 @@ songbird = { version = "0.6.1", default-features = false, features = ["driver", 
 symphonia = { version = "0.5", features = ["all"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "process"] }
 tracing.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+x11rb = "0.13"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_UI_Input_KeyboardAndMouse"] }
