@@ -12,13 +12,15 @@ pub struct QueuedTrack {
     /// Tells tracks apart, even the same source added twice.
     pub id: u64,
     pub source: Source,
+    /// A name known before it plays, like a playlist's.
+    pub name: Option<String>,
     /// Known once it starts.
     pub info: Option<TrackInfo>,
 }
 
 impl QueuedTrack {
     pub fn title(&self) -> String {
-        self.info.as_ref().and_then(|info| info.title.clone()).unwrap_or_else(|| self.source.label())
+        self.info.as_ref().and_then(|info| info.title.clone()).or_else(|| self.name.clone()).unwrap_or_else(|| self.source.label())
     }
 }
 
@@ -39,8 +41,13 @@ pub struct Queue {
 impl Queue {
     /// Adds to the end; plays it now if nothing is playing.
     pub fn add(&mut self, source: Source) -> Option<Source> {
+        self.add_named(source, None)
+    }
+
+    /// Adds with a name to show until it plays.
+    pub fn add_named(&mut self, source: Source, name: Option<String>) -> Option<Source> {
         self.next_id += 1;
-        let track = QueuedTrack { id: self.next_id, source, info: None };
+        let track = QueuedTrack { id: self.next_id, source, name, info: None };
         if self.current.is_none() {
             let source = track.source.clone();
             self.start(track);
@@ -90,6 +97,14 @@ impl Queue {
     pub fn resume(&mut self, now: Instant) {
         self.paused = false;
         if self.current.as_ref().is_some_and(|current| current.info.is_some()) {
+            self.since = Some(now);
+        }
+    }
+
+    /// Moves the clock to `to`, for a seek.
+    pub fn seek(&mut self, to: Duration, now: Instant) {
+        self.played = to;
+        if self.since.is_some() {
             self.since = Some(now);
         }
     }

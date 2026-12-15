@@ -72,6 +72,12 @@ pub fn left_column_bottom_space(cx: &App) -> f32 {
     user_panel::height(cx) + 16.
 }
 
+/// Places a popout over the bottom of the servers and channels, as wide
+/// as the user panel under it. Not deferred, so settings cover it.
+pub fn above_user_panel(popout: impl IntoElement, cx: &App) -> AnyElement {
+    div().absolute().left(px(8.)).bottom(px(left_column_bottom_space(cx))).w(px(72.) + crate::settings::AppSettings::width(crate::settings::Column::Sidebar, cx) - px(16.)).child(popout).into_any_element()
+}
+
 /// The main window: title bar on top, then either the login screen or
 /// servers, channels, chat and members.
 pub struct AppShell {
@@ -271,6 +277,8 @@ impl Render for AppShell {
                         .flex_1()
                         .min_h_0()
                         .child(body)
+                        .child(self.voice_player.clone())
+                        .child(self.soundboard.clone())
                         .child(self.settings.clone())
                         .child(self.server_settings.clone())
                         .child(self.delete.clone())
@@ -284,8 +292,6 @@ impl Render for AppShell {
                         .child(self.events.clone())
                         .child(self.polls.clone())
                         .child(self.builder.clone())
-                        .child(self.voice_player.clone())
-                        .child(self.soundboard.clone())
                         .child(self.reactions.clone())
                         .child(self.manage_accounts.clone())
                         .child(self.add_account.clone())

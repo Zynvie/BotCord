@@ -35,6 +35,8 @@ pub struct VoiceModel {
     /// Who else is talking right now.
     speaking: HashSet<Id<UserMarker>>,
     pub queue: Queue,
+    /// Playlists being read before their songs are queued.
+    pub opening_lists: usize,
     /// From 0 to 2, where 1 is as loud as the source.
     pub volume: f32,
     /// Why the last track or connection failed, until the next one works.
@@ -111,6 +113,7 @@ impl VoiceModel {
             connected: false,
             speaking: HashSet::new(),
             queue: Queue::default(),
+            opening_lists: 0,
             volume: 1.0,
             error: None,
             muted: false,
@@ -457,6 +460,7 @@ impl VoiceModel {
                 self.tick(cx);
             }
             VoiceEvent::TrackEnded => self.play_next(cx),
+            VoiceEvent::Seeked(at) => self.queue.seek(at, Instant::now()),
             VoiceEvent::TrackFailed(why) => {
                 self.error = Some(why.into());
                 self.play_next(cx);
@@ -494,7 +498,34 @@ impl VoiceModel {
     }
 
     /// Adds to the queue, playing it if nothing is.
+    /// A playlist's songs are read first, then all queued.
     pub fn add(&mut self, source: Source, cx: &mut Context<Self>) {
+        if let Source::Link(url) = &source
+            && botcord_voice::playlist::is_list(url)
+        {
+            let url = url.clone();
+            self.opening_lists += 1;
+            cx.notify();
+            let songs = session::runtime().spawn(async move { botcord_voice::playlist::expand(&url).await });
+            cx.spawn(async move |this, cx| {
+                let songs = songs.await.unwrap_or_else(|_| Err("Couldn't open that playlist.".into()));
+                let _ = this.update(cx, |this, cx| {
+                    this.opening_lists -= 1;
+                    match songs {
+                        Ok(songs) => {
+                            for song in songs {
+                                let now = this.queue.add_named(song.source, song.name);
+                                this.play(now, cx);
+                            }
+                        }
+                        Err(why) => this.error = Some(why.into()),
+                    }
+                    cx.notify();
+                });
+            })
+            .detach();
+            return;
+        }
         let now = self.queue.add(source);
         self.play(now, cx);
     }
@@ -526,6 +557,22 @@ impl VoiceModel {
             connection.stop();
         }
         self.play_next(cx);
+    }
+
+    /// Jumps to `to` in the playing track.
+    pub fn seek(&mut self, to: Duration, cx: &mut Context<Self>) {
+        let Some(connection) = &mut self.connection else { return };
+        if self.queue.current.as_ref().is_none_or(|current| current.info.is_none()) {
+            return;
+        }
+        let to = match self.queue.current.as_ref().and_then(|current| current.info.as_ref()?.duration) {
+            Some(duration) => to.min(duration),
+            None => to,
+        };
+        connection.seek(to);
+        // Shown at once; the engine says where it really landed.
+        self.queue.seek(to, Instant::now());
+        cx.notify();
     }
 
     /// Stops and empties the queue.

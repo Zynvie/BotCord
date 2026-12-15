@@ -21,6 +21,27 @@ impl Song {
     }
 }
 
+/// Spotify sends its pages' song details only to browsers.
+pub const USER_AGENT: &str = "Mozilla/5.0 (X11; Linux x86_64)";
+
+/// The songs an album or playlist page links to, in order. Spotify's page
+/// lists up to the first 30 or so.
+pub fn song_links(page: &str) -> Vec<String> {
+    let mut links: Vec<String> = Vec::new();
+    for piece in page.split("<meta").skip(1) {
+        let element = &piece[..piece.find('>').unwrap_or(piece.len())];
+        if !element.contains("name=\"music:song\"") {
+            continue;
+        }
+        if let Some(link) = element.split("content=\"").nth(1).and_then(|rest| rest.split('"').next()).map(unescape)
+            && !links.contains(&link)
+        {
+            links.push(link);
+        }
+    }
+    links
+}
+
 pub fn is_spotify(url: &str) -> bool {
     let rest = url.trim().trim_start_matches("https://").trim_start_matches("http://");
     rest.starts_with("open.spotify.com/") || rest.starts_with("spotify.link/") || rest.starts_with("spotify.app.link/")
@@ -28,7 +49,7 @@ pub fn is_spotify(url: &str) -> bool {
 
 /// Reads the song a Spotify link is for.
 pub async fn look_up(http: &reqwest::Client, url: &str) -> Result<Song, String> {
-    let page = async { http.get(url.trim()).header("User-Agent", "Mozilla/5.0 (X11; Linux x86_64)").send().await?.error_for_status()?.text().await };
+    let page = async { http.get(url.trim()).header("User-Agent", USER_AGENT).send().await?.error_for_status()?.text().await };
     let page = page.await.map_err(|error| format!("Couldn't reach Spotify: {error}"))?;
     read_page(&page)
 }
@@ -105,5 +126,7 @@ mod tests {
         assert!(read_page(r#"<meta property="og:type" content="music.album"/>"#).unwrap_err().contains("albums"));
         assert!(is_spotify("https://open.spotify.com/track/4cOdK2wGLETKBW3PvgPWqT?si=x"));
         assert!(!is_spotify("https://youtube.com/watch?v=x"));
+        let album = r#"<meta name="music:song" content="https://open.spotify.com/track/a"/><meta name="music:song:track" content="1"/><meta name="music:song" content="https://open.spotify.com/track/b"/>"#;
+        assert_eq!(song_links(album), ["https://open.spotify.com/track/a", "https://open.spotify.com/track/b"]);
     }
 }

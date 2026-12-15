@@ -9,10 +9,11 @@
 mod clip;
 mod hotkey;
 mod mic;
+pub mod playlist;
 mod queue;
 mod songbird_engine;
 mod speaker;
-mod spotify;
+pub mod spotify;
 
 use std::{fmt, path::PathBuf, sync::Arc, time::Duration};
 
@@ -91,6 +92,8 @@ pub enum VoiceEvent {
     TrackEnded,
     /// It couldn't be played.
     TrackFailed(String),
+    /// A seek finished, landing here.
+    Seeked(std::time::Duration),
 }
 
 /// Connects to voice servers.
@@ -109,6 +112,8 @@ pub trait Connection: Send {
     fn resume(&mut self);
     /// Stops what's playing, without a [`VoiceEvent::TrackEnded`].
     fn stop(&mut self);
+    /// Jumps to `to` in the playing track.
+    fn seek(&mut self, to: std::time::Duration);
     /// From 0 to 2, where 1 is as loud as the source.
     fn set_volume(&mut self, volume: f32);
     /// Sends the microphone, whenever it says to, or stops with none.

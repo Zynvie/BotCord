@@ -180,6 +180,20 @@ impl Connection for SongbirdConnection {
         }
     }
 
+    fn seek(&mut self, to: std::time::Duration) {
+        let Some(track) = self.track.lock().unwrap().clone() else { return };
+        let (events, generation, current) = (self.events.clone(), self.generation.load(Ordering::SeqCst), self.generation.clone());
+        self.runtime.spawn(async move {
+            match track.seek_async(to).await {
+                Ok(at) if current.load(Ordering::SeqCst) == generation => {
+                    let _ = events.send(VoiceEvent::Seeked(at));
+                }
+                Ok(_) => {}
+                Err(error) => tracing::debug!(%error, "could not seek"),
+            }
+        });
+    }
+
     fn set_volume(&mut self, volume: f32) {
         self.volume = volume.clamp(0., 2.);
         if let Some(track) = &*self.track.lock().unwrap() {

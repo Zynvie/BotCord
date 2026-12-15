@@ -17,6 +17,8 @@ pub struct Slider {
     /// From 0 to 1.
     value: f32,
     on_change: OnChange,
+    /// Called once with where it was let go.
+    on_release: Option<OnChange>,
     /// Drawn inside the track, under the fill, like a live input level.
     behind: Option<AnyElement>,
     fill: bool,
@@ -30,7 +32,14 @@ struct SliderState {
 
 impl Slider {
     pub fn new(id: impl Into<ElementId>, value: f32, on_change: impl Fn(f32, &mut Window, &mut App) + 'static) -> Self {
-        Self { id: id.into(), value: value.clamp(0., 1.), on_change: Rc::new(on_change), behind: None, fill: true }
+        Self { id: id.into(), value: value.clamp(0., 1.), on_change: Rc::new(on_change), on_release: None, behind: None, fill: true }
+    }
+
+    /// Calls `on_release` when the knob is let go, for changes too slow to
+    /// make on every move, like seeking.
+    pub fn on_release(mut self, on_release: impl Fn(f32, &mut Window, &mut App) + 'static) -> Self {
+        self.on_release = Some(Rc::new(on_release));
+        self
     }
 
     /// Draws `element` inside the track, in place of the fill: the knob
@@ -84,13 +93,17 @@ impl RenderOnce for Slider {
                                 on_change(value_at(bounds, event.position.x), window, cx);
                             }
                         });
-                        let released = state.clone();
-                        window.on_mouse_event(move |event: &MouseUpEvent, phase, _, cx| {
+                        let (released, on_release) = (state.clone(), self.on_release.clone());
+                        window.on_mouse_event(move |event: &MouseUpEvent, phase, window, cx| {
                             if phase == DispatchPhase::Bubble && event.button == MouseButton::Left {
-                                released.update(cx, |state, cx| {
+                                let bounds = released.update(cx, |state, cx| {
                                     state.dragging = false;
                                     cx.notify();
+                                    state.bounds
                                 });
+                                if let Some(on_release) = &on_release {
+                                    on_release(value_at(bounds, event.position.x), window, cx);
+                                }
                             }
                         });
                     },

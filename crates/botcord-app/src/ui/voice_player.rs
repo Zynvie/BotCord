@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 
 use botcord_voice::Source;
 use gpui_kit::assets::IconName;
-use gpui_kit::component::Icon;
+use gpui_kit::component::{Icon, Sizable as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -14,8 +14,6 @@ use crate::zoom::px;
 use super::{slider::Slider, tooltip::{Tooltip, TooltipExt as _}};
 use crate::{theme::ActiveColors, voice::{AppVoice, VoiceModel}};
 
-const WIDTH: f32 = 360.;
-
 struct Players(Entity<VoicePlayer>);
 
 impl Global for Players {}
@@ -23,6 +21,13 @@ impl Global for Players {}
 pub struct VoicePlayer {
     open: bool,
     link: Entity<InputState>,
+    /// Where the seek bar is held while it's dragged, from 0 to 1.
+    scrub: Option<f32>,
+    /// A time typed to jump to, shown in place of the clock.
+    jump: Entity<InputState>,
+    jumping: bool,
+    /// The pointer is over the time bar, which then shows a knob to seek.
+    over_bar: bool,
     focus: FocusHandle,
     _subscriptions: Vec<Subscription>,
 }
@@ -49,12 +54,23 @@ pub fn is_open(cx: &App) -> bool {
 impl VoicePlayer {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         cx.set_global(Players(cx.entity()));
-        let link = cx.new(|cx| InputState::new(window, cx).placeholder("Paste a link: YouTube, SoundCloud, an audio file…"));
-        let subscriptions = vec![cx.subscribe_in(&link, window, |this, _, event: &InputEvent, window, cx| {
-            if let InputEvent::PressEnter { .. } = event {
-                this.add_link(window, cx);
-            }
-        })];
+        let link = cx.new(|cx| InputState::new(window, cx).placeholder("Paste a link: YouTube, Spotify, SoundCloud, a playlist…"));
+        let jump = cx.new(|cx| InputState::new(window, cx).placeholder("1:23"));
+        let subscriptions = vec![
+            cx.subscribe_in(&link, window, |this, _, event: &InputEvent, window, cx| {
+                if let InputEvent::PressEnter { .. } = event {
+                    this.add_link(window, cx);
+                }
+            }),
+            cx.subscribe_in(&jump, window, |this, _, event: &InputEvent, window, cx| match event {
+                InputEvent::PressEnter { .. } => this.jump(window, cx),
+                InputEvent::Blur => {
+                    this.jumping = false;
+                    cx.notify();
+                }
+                _ => {}
+            }),
+        ];
         // Hanging up closes it.
         if let Some(session) = cx.try_global::<crate::session::AppSession>().map(|session| session.0.clone()) {
             cx.observe(&session, |this, session, cx| {
@@ -65,7 +81,7 @@ impl VoicePlayer {
             })
             .detach();
         }
-        Self { open: false, link, focus: cx.focus_handle(), _subscriptions: subscriptions }
+        Self { open: false, link, scrub: None, jump, jumping: false, over_bar: false, focus: cx.focus_handle(), _subscriptions: subscriptions }
     }
 
     fn voice(cx: &App) -> Option<Entity<VoiceModel>> {
@@ -80,6 +96,26 @@ impl VoicePlayer {
         let Some(voice) = Self::voice(cx) else { return };
         voice.update(cx, |voice, cx| voice.add(Source::Link(url), cx));
         self.link.update(cx, |link, cx| link.set_value("", window, cx));
+    }
+
+    /// Starts typing a time to jump to.
+    fn start_jump(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.jumping = true;
+        self.jump.update(cx, |jump, cx| {
+            jump.set_value("", window, cx);
+            jump.focus(window, cx);
+        });
+        cx.notify();
+    }
+
+    fn jump(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let typed = self.jump.read(cx).value().to_string();
+        self.jumping = false;
+        if let (Some(to), Some(voice)) = (parse_time(&typed), Self::voice(cx)) {
+            voice.update(cx, |voice, cx| voice.seek(to, cx));
+        }
+        window.focus(&self.focus, cx);
+        cx.notify();
     }
 
     fn pick_files(&mut self, cx: &mut Context<Self>) {
@@ -99,6 +135,19 @@ impl VoicePlayer {
         self.open = false;
         cx.notify();
     }
+}
+
+/// Reads `1:23`, `1:02:03` or `83` (seconds).
+fn parse_time(text: &str) -> Option<Duration> {
+    let mut seconds = 0u64;
+    let parts: Vec<&str> = text.trim().split(':').collect();
+    if parts.len() > 3 || parts.iter().any(|part| part.trim().is_empty()) {
+        return None;
+    }
+    for part in parts {
+        seconds = seconds * 60 + part.trim().parse::<u64>().ok()?;
+    }
+    Some(Duration::from_secs(seconds))
 }
 
 fn clock(time: Duration) -> String {
@@ -137,11 +186,12 @@ impl Render for VoicePlayer {
             Some(track) => {
                 let info = track.info.clone().unwrap_or_default();
                 let loading = track.info.is_none();
-                let position = queue.position(now);
-                let progress = match info.duration {
-                    Some(duration) if !duration.is_zero() => position.as_secs_f32() / duration.as_secs_f32(),
-                    _ => 0.,
+                let duration = info.duration.filter(|duration| !duration.is_zero());
+                let position = match (self.scrub, duration) {
+                    (Some(at), Some(duration)) => duration.mul_f32(at),
+                    _ => queue.position(now),
                 };
+                let progress = duration.map_or(0., |duration| position.as_secs_f32() / duration.as_secs_f32());
                 let subtitle = if loading { "Loading…".to_owned() } else { info.artist.clone().unwrap_or_else(|| track.source.label()) };
                 div()
                     .flex()
@@ -151,15 +201,58 @@ impl Render for VoicePlayer {
                     .child(div().text_size(px(12.)).text_color(c.text_muted).truncate().child(subtitle))
                     .child(
                         div()
+                            .id("player-progress")
+                            .on_hover(cx.listener(|this, over: &bool, _, cx| {
+                                this.over_bar = *over;
+                                cx.notify();
+                            }))
                             .mt_1()
                             .flex()
                             .items_center()
                             .gap_2()
                             .text_size(px(11.))
                             .text_color(c.text_muted)
-                            .child(clock(position))
-                            .child(div().flex_1().h(px(4.)).rounded_full().bg(c.selected).child(div().h_full().w(relative(progress.clamp(0., 1.))).rounded_full().bg(c.accent)))
-                            .child(info.duration.map_or_else(|| "--:--".to_owned(), clock)),
+                            .child(if self.jumping {
+                                div().w(px(56.)).child(Input::new(&self.jump).small()).into_any_element()
+                            } else {
+                                div()
+                                    .id("player-position")
+                                    .min_w(px(28.))
+                                    .when(duration.is_some() && !loading, |this| {
+                                        this.cursor_pointer().hover(|style| style.text_color(c.text)).on_click(cx.listener(|this, _, window, cx| this.start_jump(window, cx)))
+                                    })
+                                    .child(clock(position))
+                                    .with_tooltip("player-position-tip", Tooltip::text("Go to a Time"))
+                                    .into_any_element()
+                            })
+                            .child(match duration.filter(|_| !loading && (self.over_bar || self.scrub.is_some())) {
+                                Some(duration) => {
+                                    let (scrub, seek, voice) = (cx.entity(), cx.entity(), voice_entity.clone());
+                                    Slider::new("player-seek", progress, move |at, _, cx| {
+                                        scrub.update(cx, |this, cx| {
+                                            this.scrub = Some(at);
+                                            cx.notify();
+                                        });
+                                    })
+                                    .on_release(move |at, _, cx| {
+                                        seek.update(cx, |this, cx| {
+                                            this.scrub = None;
+                                            cx.notify();
+                                        });
+                                        voice.update(cx, |voice, cx| voice.seek(duration.mul_f32(at), cx));
+                                    })
+                                    .into_any_element()
+                                }
+                                // A plain bar until hovered, then a slider to seek with.
+                                None => div()
+                                    .flex_1()
+                                    .h(px(20.))
+                                    .flex()
+                                    .items_center()
+                                    .child(div().w_full().h(px(4.)).rounded_full().bg(c.selected).child(div().h_full().w(relative(progress.clamp(0., 1.))).rounded_full().bg(c.accent)))
+                                    .into_any_element(),
+                            })
+                            .child(duration.map_or_else(|| "--:--".to_owned(), clock)),
                     )
                     .into_any_element()
             }
@@ -182,7 +275,7 @@ impl Render for VoicePlayer {
             )
             .child(control("player-skip", IconName::SkipForward, "Skip", has_current, cx, move |cx| skip.update(cx, |voice, cx| voice.skip(cx))))
             .child(control("player-stop", IconName::Square, "Stop and Clear Queue", has_current, cx, move |cx| stop.update(cx, |voice, cx| voice.stop(cx))))
-            .child(div().w(px(12.)))
+            .child(div().w(px(8.)))
             .child(Icon::new(if voice.volume == 0. { IconName::VolumeX } else { IconName::Volume2 }).size(px(16.)).text_color(c.text_muted))
             .child({
                 let voice = voice_entity.clone();
@@ -230,13 +323,14 @@ impl Render for VoicePlayer {
             .collect();
 
         let error = voice.error.clone();
+        let opening = voice.opening_lists > 0;
         let link_empty = self.link.read(cx).value().trim().is_empty();
-        let bottom = window.viewport_size().height - px(super::left_column_bottom_space(cx));
+        let room = window.viewport_size().height - px(super::left_column_bottom_space(cx)) - px(48.);
 
         let popout = div()
             .id("voice-player")
-            .w(px(WIDTH))
-            .max_h(px(520.))
+            .w_full()
+            .max_h(px(520.).min(room))
             .rounded(px(10.))
             .bg(c.card)
             .border_1()
@@ -273,6 +367,7 @@ impl Render for VoicePlayer {
             )
             .child(div().px_4().child(now_playing))
             .child(div().px_3().pt_2().child(controls))
+            .when(opening, |this| this.child(div().px_4().pt_2().text_size(px(12.)).text_color(c.text_muted).child("Reading the playlist…")))
             .when_some(error, |this, error| this.child(div().px_4().pt_2().text_size(px(12.)).text_color(c.danger).child(error)))
             .when(!upcoming.is_empty(), |this| {
                 this.child(div().px_4().pt_3().pb_1().text_size(px(12.)).font_weight(FontWeight::SEMIBOLD).text_color(c.text_muted).child(format!("UP NEXT — {}", upcoming.len())))
@@ -325,7 +420,6 @@ impl Render for VoicePlayer {
                             .child("Choose Files"),
                     ),
             );
-        let at = point(px(8.), bottom);
-        deferred(anchored().anchor(Anchor::BottomLeft).position(at).snap_to_window_with_margin(px(8.)).child(popout)).with_priority(4).into_any_element()
+        super::above_user_panel(popout, cx)
     }
 }

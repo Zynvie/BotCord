@@ -247,11 +247,12 @@ impl Render for SoundboardPopover {
             body.push(div().py(px(24.)).text_center().text_size(px(13.)).text_color(c.text_muted).child("No sounds match.").into_any_element());
         }
 
-        let bottom = window.viewport_size().height - px(super::left_column_bottom_space(cx));
+        // As tall as it can be, up to 440, above the user panel.
+        let room = window.viewport_size().height - px(super::left_column_bottom_space(cx)) - px(48.);
         let popout = div()
             .id("soundboard")
             .w(px(WIDTH))
-            .h(px(440.))
+            .h(px(440.).min(room))
             .rounded(px(10.))
             .bg(c.card)
             .border_1()
@@ -300,7 +301,6 @@ impl Render for SoundboardPopover {
                     .text_color(c.text_muted)
                     .child(if external { "Click to play for everyone in the call. Sounds from the bot's other servers are below." } else { "Click to play for everyone in the call." }),
             );
-        let at = point(px(8.), bottom);
-        deferred(anchored().anchor(Anchor::BottomLeft).position(at).snap_to_window_with_margin(px(8.)).child(popout)).with_priority(4).into_any_element()
+        div().absolute().left(px(8.)).bottom(px(super::left_column_bottom_space(cx))).child(popout).into_any_element()
     }
 }

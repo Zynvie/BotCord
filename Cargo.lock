@@ -945,6 +945,7 @@ dependencies = [
  "cpal",
  "futures-lite",
  "reqwest",
+ "serde_json",
  "songbird",
  "symphonia",
  "tokio",

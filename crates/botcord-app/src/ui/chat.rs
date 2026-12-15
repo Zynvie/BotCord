@@ -68,6 +68,9 @@ const COMPOSER_HEIGHT: f32 = 56.;
 /// Puts one line of text in the middle of the box, on top of the
 /// textarea's own padding.
 const COMPOSER_TEXT_PADDING: f32 = 9.;
+/// Pulls the box's text left under the + column's edge, to line up with
+/// the text of messages above.
+const COMPOSER_TEXT_SHIFT: f32 = -11.;
 /// How close to the top the list has to be before older messages load.
 const LOAD_OLDER_WITHIN_ROWS: usize = 5;
 /// The line above a reply that shows what it answers.
@@ -1183,6 +1186,8 @@ impl ChatView {
             div()
                 .flex_1()
                 .min_w_0()
+                // Text starts where messages' text does.
+                .ml(px(COMPOSER_TEXT_SHIFT))
                 .py(px(COMPOSER_TEXT_PADDING))
                 .capture_key_down(cx.listener(Self::composer_key))
                 .capture_action(cx.listener(Self::composer_up))
@@ -1201,6 +1206,7 @@ impl ChatView {
             div()
                 .flex_1()
                 .min_w_0()
+                .ml(px(COMPOSER_TEXT_SHIFT))
                 .h(px(COMPOSER_HEIGHT) - px(2.))
                 .flex()
                 .items_center()
@@ -1228,8 +1234,8 @@ impl ChatView {
             div().px_1().pb_1().text_size(px(13.)).text_color(c.danger).child(error)
         });
         let plus = div()
-            .h(px(COMPOSER_HEIGHT) - px(2.))
-            .w(px(43.))
+            // Square, so the + is as far from the left as from the top and bottom.
+            .size(px(COMPOSER_HEIGHT) - px(2.))
             .flex_none()
             .flex()
             .items_center()
