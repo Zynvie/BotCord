@@ -100,11 +100,13 @@ enum Shown {
     Nothing,
     Collection(Collection, Load<Vec<Song>>),
     Search(SharedString, Load<(Vec<Song>, Vec<Collection>)>),
+    YouTube(SharedString, Load<Vec<Song>>),
 }
 
 pub struct PlayerWindow {
     tab: Tab,
     search: Entity<InputState>,
+    youtube: Entity<InputState>,
     link: Entity<InputState>,
     library: Load<Vec<Collection>>,
     shown: Shown,
@@ -119,11 +121,20 @@ pub struct PlayerWindow {
 impl PlayerWindow {
     fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let search = cx.new(|cx| InputState::new(window, cx).placeholder("Search Spotify"));
+        let youtube = cx.new(|cx| InputState::new(window, cx).placeholder("Search YouTube"));
         let link = cx.new(|cx| InputState::new(window, cx).placeholder("Paste a link: YouTube, SoundCloud, a playlist…"));
         let mut subscriptions = vec![
             cx.subscribe_in(&search, window, |this, _, event: &InputEvent, _, cx| match event {
                 InputEvent::PressEnter { .. } => this.search(cx),
                 InputEvent::Change if this.search.read(cx).value().trim().is_empty() && matches!(this.shown, Shown::Search(..)) => {
+                    this.shown = Shown::Nothing;
+                    cx.notify();
+                }
+                _ => {}
+            }),
+            cx.subscribe_in(&youtube, window, |this, _, event: &InputEvent, _, cx| match event {
+                InputEvent::PressEnter { .. } => this.search_youtube(cx),
+                InputEvent::Change if this.youtube.read(cx).value().trim().is_empty() && matches!(this.shown, Shown::YouTube(..)) => {
                     this.shown = Shown::Nothing;
                     cx.notify();
                 }
@@ -149,6 +160,7 @@ impl PlayerWindow {
         let mut this = Self {
             tab: Tab::Spotify,
             search,
+            youtube,
             link,
             library: Load::Idle,
             shown: Shown::Nothing,
@@ -246,6 +258,35 @@ impl PlayerWindow {
         cx.notify();
     }
 
+    fn search_youtube(&mut self, cx: &mut Context<Self>) {
+        let query = self.youtube.read(cx).value().trim().to_owned();
+        if query.is_empty() {
+            return;
+        }
+        self.shown = Shown::YouTube(query.clone().into(), Load::Loading);
+        self.songs_scroll.scroll_to_item(0, ScrollStrategy::Top);
+        let task = botcord_core::session::runtime().spawn({
+            let query = query.clone();
+            async move { botcord_voice::youtube::search(&query).await }
+        });
+        cx.spawn(async move |this, cx| {
+            let found = task.await.unwrap_or_else(|_| Err("Couldn't search YouTube.".into()));
+            let _ = this.update(cx, |this, cx| {
+                let Shown::YouTube(shown, load) = &mut this.shown else { return };
+                // A newer search replaced this one.
+                if **shown == *query {
+                    *load = match found {
+                        Ok(found) => Load::Ready(found),
+                        Err(why) => Load::Failed(why.into()),
+                    };
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
     fn add_link(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let url = self.link.read(cx).value().trim().to_owned();
         if url.is_empty() {
@@ -282,6 +323,14 @@ fn play_from(songs: &[Song], from: usize, cx: &mut App) {
     }
 }
 
+/// Plays one song from a search now, keeping what's up next.
+fn play_one(song: &Song, cx: &mut App) {
+    if let Some(voice) = PlayerWindow::voice(cx) {
+        let (source, name) = (Source::Link(song.link.clone()), Some(song.name()));
+        voice.update(cx, |voice, cx| voice.play_now(source, name, cx));
+    }
+}
+
 fn queue_song(song: &Song, cx: &mut App) {
     if let Some(voice) = PlayerWindow::voice(cx) {
         let (source, name) = (Source::Link(song.link.clone()), Some(song.name()));
@@ -314,21 +363,23 @@ fn lucide(name: &str) -> Icon {
 /// A square picture, or a tinted tile when there's none.
 fn cover(url: Option<&str>, size: f32, seed: &str, radius: f32, cx: &App) -> AnyElement {
     let c = cx.colors();
+    let hue = seed.bytes().fold(7u32, |hash, byte| hash.wrapping_mul(31).wrapping_add(byte as u32)) % 360;
+    let tile = move || {
+        div()
+            .size(px(size))
+            .flex_none()
+            .rounded(px(radius))
+            .bg(hsla(hue as f32 / 360., 0.45, 0.35, 1.))
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(Icon::new(IconName::Play).size(px(size * 0.35)).text_color(c.text.opacity(0.7)))
+            .into_any_element()
+    };
     match url {
-        Some(url) => img(SharedString::from(url.to_owned())).size(px(size)).flex_none().rounded(px(radius)).object_fit(ObjectFit::Cover).into_any_element(),
-        None => {
-            let hue = seed.bytes().fold(7u32, |hash, byte| hash.wrapping_mul(31).wrapping_add(byte as u32)) % 360;
-            div()
-                .size(px(size))
-                .flex_none()
-                .rounded(px(radius))
-                .bg(hsla(hue as f32 / 360., 0.45, 0.35, 1.))
-                .flex()
-                .items_center()
-                .justify_center()
-                .child(Icon::new(IconName::Play).size(px(size * 0.35)).text_color(c.text.opacity(0.7)))
-                .into_any_element()
-        }
+        // The colored tile stands in while it loads, and if it can't.
+        Some(url) => img(SharedString::from(url.to_owned())).size(px(size)).flex_none().rounded(px(radius)).object_fit(ObjectFit::Cover).with_loading(tile).with_fallback(tile).into_any_element(),
+        None => tile(),
     }
 }
 
@@ -395,7 +446,9 @@ impl PlayerWindow {
             .rounded(px(8.))
             .bg(c.sidebar)
             .overflow_hidden()
-            .child(div().p(px(12.)).flex().flex_col().gap(px(10.)).child(tabs).when(self.tab == Tab::Spotify && self.connected, |this| this.child(Input::new(&self.search).prefix(Icon::new(IconName::Search).size(px(14.))).cleanable(true))))
+            .child(div().p(px(12.)).flex().flex_col().gap(px(10.)).child(tabs)
+                .when(self.tab == Tab::Spotify && self.connected, |this| this.child(Input::new(&self.search).prefix(Icon::new(IconName::Search).size(px(14.))).cleanable(true)))
+                .when(self.tab == Tab::Links, |this| this.child(Input::new(&self.youtube).prefix(Icon::new(IconName::Search).size(px(14.))).cleanable(true))))
             .child(div().flex_1().min_h_0().flex().flex_col().child(body))
     }
 
@@ -586,8 +639,12 @@ impl PlayerWindow {
             .child(div().text_size(px(12.)).text_color(c.text_muted).child("Plays YouTube, SoundCloud and other links, playlists too, and files from this computer."))
     }
 
-    fn song_rows(&self, id: &'static str, songs: Vec<Song>, playing: Option<String>, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    /// `whole_list`: clicking a song plays the rest of the list after it, as
+    /// for a playlist; otherwise only that song plays, as for search results.
+    fn song_rows(&self, id: &'static str, songs: Vec<Song>, whole_list: bool, playing: Option<String>, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let c = cx.colors();
+        // YouTube results have no albums; the column is left out for them.
+        let albums = songs.iter().any(|song| song.album.is_some());
         let header = div()
             .mx(px(8.))
             .px(px(16.))
@@ -602,7 +659,7 @@ impl PlayerWindow {
             .text_color(c.text_muted)
             .child(div().w(px(28.)).text_right().child("#"))
             .child(div().flex_1().child("Title"))
-            .child(div().w(px(200.)).child("Album"))
+            .when(albums, |this| this.child(div().w(px(200.)).child("Album")))
             .child(div().w(px(110.)).text_right().child("Time"));
         let songs = std::sync::Arc::new(songs);
         let list = uniform_list(id, songs.len(), move |range, _, cx| {
@@ -616,6 +673,7 @@ impl PlayerWindow {
                     div()
                         .id((id, ix))
                         .group(group.clone())
+                        .w_full()
                         .h(px(ROW))
                         .px(px(16.))
                         .flex()
@@ -627,7 +685,7 @@ impl PlayerWindow {
                         .text_color(c.text_muted)
                         .when(current, |this| this.bg(c.selected))
                         .when(!current, |this| this.hover(|style| style.bg(c.hover)))
-                        .on_click(move |_, _, cx| play_from(&play, ix, cx))
+                        .on_click(move |_, _, cx| if whole_list { play_from(&play, ix, cx) } else { play_one(&play[ix], cx) })
                         .child(
                             div()
                                 .relative()
@@ -644,21 +702,25 @@ impl PlayerWindow {
                             div()
                                 .flex_1()
                                 .min_w_0()
+                                .overflow_hidden()
                                 .flex()
                                 .items_center()
                                 .gap(px(10.))
                                 .child(cover(song.image.as_deref(), 36., &song.title, 3., cx))
                                 .child(
                                     div()
+                                        .flex_1()
                                         .min_w_0()
+                                        .overflow_hidden()
                                         .child(div().text_size(px(14.)).truncate().text_color(if current { rgb(SPOTIFY_GREEN).into() } else { c.text }).child(song.title.clone()))
                                         .child(div().truncate().child(song.artist.clone())),
                                 ),
                         )
-                        .child(div().w(px(200.)).truncate().child(song.album.clone().unwrap_or_default()))
+                        .when(albums, |this| this.child(div().w(px(200.)).flex_none().truncate().child(song.album.clone().unwrap_or_default())))
                         .child(
                             div()
                                 .w(px(110.))
+                                .flex_none()
                                 .flex()
                                 .justify_end()
                                 .items_center()
@@ -698,7 +760,8 @@ impl PlayerWindow {
         let c = cx.colors();
         let note = |text: SharedString, color: Hsla| div().size_full().flex().items_center().justify_center().p(px(24.)).text_size(px(14.)).text_color(color).child(text).into_any_element();
         match &self.shown {
-            Shown::Nothing if !self.connected => note("Paste a link or choose files in Links & files, or connect Spotify to play your playlists.".into(), c.text_muted),
+            Shown::Nothing if self.tab == Tab::Links => note("Search YouTube, paste a link or choose files on the left.".into(), c.text_muted),
+            Shown::Nothing if !self.connected => note("Search YouTube or paste a link in Links & files, or connect Spotify to play your playlists.".into(), c.text_muted),
             Shown::Nothing => note("Pick a playlist or album from your library, or search Spotify.".into(), c.text_muted),
             Shown::Collection(collection, load) => {
                 let songs = load.ready().cloned().unwrap_or_default();
@@ -779,12 +842,24 @@ impl PlayerWindow {
                         }
                     }));
                 let body = match load {
-                    Load::Ready(songs) => self.song_rows("player-songs", songs.clone(), playing, cx).into_any_element(),
+                    Load::Ready(songs) => self.song_rows("player-songs", songs.clone(), true, playing, cx).into_any_element(),
                     Load::Failed(why) => note(why.clone(), c.danger),
                     _ => note("Loading songs…".into(), c.text_muted),
                 };
                 div().size_full().flex().flex_col().child(header).child(actions).child(body).into_any_element()
             }
+            Shown::YouTube(query, load) => match load {
+                Load::Ready(songs) if songs.is_empty() => note(format!("Nothing on YouTube for “{query}”.").into(), c.text_muted),
+                Load::Ready(songs) => div()
+                    .size_full()
+                    .flex()
+                    .flex_col()
+                    .child(div().px(px(24.)).pt(px(20.)).pb(px(8.)).text_size(px(20.)).font_weight(FontWeight::BOLD).truncate().child(format!("YouTube results for “{query}”")))
+                    .child(self.song_rows("player-youtube-songs", songs.clone(), false, playing, cx))
+                    .into_any_element(),
+                Load::Failed(why) => note(why.clone(), c.danger),
+                _ => note("Searching YouTube…".into(), c.text_muted),
+            },
             Shown::Search(query, load) => {
                 let (songs, playlists) = match load {
                     Load::Ready((songs, playlists)) => (songs.clone(), playlists.clone()),
@@ -815,7 +890,7 @@ impl PlayerWindow {
                     .flex()
                     .flex_col()
                     .child(div().px(px(24.)).pt(px(20.)).pb(px(8.)).text_size(px(20.)).font_weight(FontWeight::BOLD).child("Songs"))
-                    .child(self.song_rows("player-found-songs", songs, playing, cx))
+                    .child(self.song_rows("player-found-songs", songs, false, playing, cx))
                     .child(div().px(px(24.)).pt(px(8.)).text_size(px(20.)).font_weight(FontWeight::BOLD).child("Playlists"))
                     .child(div().id("player-found-playlists").px(px(16.)).py(px(8.)).flex().gap(px(4.)).overflow_x_scroll().children(playlist_cards))
                     .into_any_element()

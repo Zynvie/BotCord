@@ -58,6 +58,13 @@ impl Queue {
     }
 
     /// The current track ended, failed or was skipped: on to the next.
+    /// Plays `source` now in place of what's playing, keeping what's up next.
+    pub fn play_now(&mut self, source: Source, name: Option<String>) -> Source {
+        self.next_id += 1;
+        self.start(QueuedTrack { id: self.next_id, source: source.clone(), name, info: None });
+        source
+    }
+
     pub fn advance(&mut self) -> Option<Source> {
         self.current = None;
         self.since = None;
@@ -158,6 +165,17 @@ mod tests {
         assert_eq!(queue.advance(), None);
         assert!(queue.current.is_none());
         assert_eq!(queue.add(link("d")), Some(link("d")));
+    }
+
+    #[test]
+    fn plays_now_keeping_whats_next() {
+        let mut queue = Queue::default();
+        queue.add(link("a"));
+        queue.add(link("b"));
+        assert_eq!(queue.play_now(link("x"), None), link("x"));
+        assert_eq!(queue.current.as_ref().map(|track| track.source.clone()), Some(link("x")));
+        assert_eq!(queue.upcoming.len(), 1);
+        assert_eq!(queue.advance(), Some(link("b")));
     }
 
     #[test]

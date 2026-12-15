@@ -1,0 +1,192 @@
+//! The Spotify library read over Spotify's own connection, the way the
+//! desktop app reads it. Spotify's Web API counts requests for every app
+//! that logs in like BotCord together, so it's often too busy; this isn't.
+
+use std::{collections::HashMap, time::Duration};
+
+use librespot_core::{Session, SpotifyUri};
+use librespot_metadata::{Album, Metadata, Playlist, Track};
+use librespot_protocol::{
+    extended_metadata::{BatchedEntityRequest, EntityRequest, ExtensionQuery},
+    extension_kind::ExtensionKind,
+    metadata::Track as TrackMessage,
+    playlist4_external::SelectedListContent,
+};
+use protobuf::{EnumOrUnknown, Message};
+use serde_json::Value;
+
+use crate::spotify_library::{Collection, Kind, Song};
+
+/// Songs asked about in one request, as the desktop app does.
+const BATCH: usize = 100;
+/// Playlists or batches asked for at the same time.
+const AT_ONCE: usize = 6;
+/// Past this many songs a list stops loading, so a huge one stays quick.
+const MOST_SONGS: usize = 2000;
+
+fn failed(error: librespot_core::Error) -> String {
+    format!("Spotify said no: {error}")
+}
+
+/// Your playlists, in the order of Spotify's sidebar, folders left out.
+pub(crate) async fn playlists(session: &Session) -> Result<Vec<Collection>, String> {
+    let bytes = session.spclient().get_rootlist(0, Some(500)).await.map_err(failed)?;
+    let list = SelectedListContent::parse_from_bytes(&bytes).map_err(|_| "Couldn't read your playlists.".to_owned())?;
+    let me = session.username();
+    let uris: Vec<SpotifyUri> = list.contents.items.iter().filter_map(|item| item.uri.as_deref()).filter(|uri| uri.starts_with("spotify:playlist:")).filter_map(|uri| SpotifyUri::from_uri(uri).ok()).collect();
+    let mut found = vec![None; uris.len()];
+    for (chunk_at, chunk) in uris.chunks(AT_ONCE).enumerate() {
+        let mut reads = tokio::task::JoinSet::new();
+        for (at, uri) in chunk.iter().enumerate() {
+            let (session, uri, me) = (session.clone(), uri.clone(), me.clone());
+            reads.spawn(async move { (at, Playlist::get(&session, &uri).await.ok().and_then(|playlist| collection(&playlist, &me))) });
+        }
+        while let Some(Ok((at, playlist))) = reads.join_next().await {
+            found[chunk_at * AT_ONCE + at] = playlist;
+        }
+    }
+    Ok(found.into_iter().flatten().collect())
+}
+
+/// `me`: your username, whose own playlists show their length instead.
+fn collection(playlist: &Playlist, me: &str) -> Option<Collection> {
+    let SpotifyUri::Playlist { user, .. } = &playlist.id else { return None };
+    let attributes = &playlist.attributes;
+    // Uploaded covers come as sizes with links; others only as a picture id.
+    let image = attributes
+        .picture_sizes
+        .iter()
+        .find(|size| size.target_name == "default")
+        .or(attributes.picture_sizes.first())
+        .map(|size| size.url.clone())
+        .or_else(|| (!attributes.picture.is_empty()).then(|| format!("https://i.scdn.co/image/{}", hex(&attributes.picture))));
+    Some(Collection { kind: Kind::Playlist, id: playlist.id.to_id().ok()?, name: playlist.name().to_owned(), by: user.as_deref().and_then(|user| owner(user, me)), songs: Some(playlist.length.max(0) as u32), image })
+}
+
+/// Who made a playlist, as shown. Only usernames come over this connection.
+fn owner(user: &str, me: &str) -> Option<String> {
+    match user {
+        "" => None,
+        user if user == me => None,
+        "spotify" => Some("Spotify".into()),
+        user => Some(user.to_owned()),
+    }
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+/// The songs of a playlist, album or the liked songs, in order.
+pub(crate) async fn songs(session: &Session, collection: &Collection) -> Result<Vec<Song>, String> {
+    let uris: Vec<SpotifyUri> = match collection.kind {
+        Kind::Liked => liked(session).await?,
+        Kind::Playlist => {
+            let uri = SpotifyUri::from_uri(&format!("spotify:playlist:{}", collection.id)).map_err(failed)?;
+            Playlist::get(session, &uri).await.map_err(failed)?.tracks().cloned().collect()
+        }
+        Kind::Album => {
+            let uri = SpotifyUri::from_uri(&format!("spotify:album:{}", collection.id)).map_err(failed)?;
+            Album::get(session, &uri).await.map_err(failed)?.tracks().cloned().collect()
+        }
+    };
+    let uris: Vec<SpotifyUri> = uris.into_iter().filter(|uri| matches!(uri, SpotifyUri::Track { .. })).take(MOST_SONGS).collect();
+    details(session, &uris).await
+}
+
+/// The liked songs, newest first, as Spotify lists them to play.
+async fn liked(session: &Session) -> Result<Vec<SpotifyUri>, String> {
+    let context = session.spclient().get_context(&format!("spotify:user:{}:collection", session.username())).await.map_err(failed)?;
+    let mut uris = Vec::new();
+    let mut next = Vec::new();
+    for page in &context.pages {
+        uris.extend(page.tracks.iter().filter_map(|track| track.uri.as_deref()).map(str::to_owned));
+        // A page with no songs yet is fetched from its own link.
+        if page.tracks.is_empty() {
+            next.extend(page.page_url.clone());
+        }
+        next.extend(page.next_page_url.clone());
+    }
+    while let Some(url) = next.pop() {
+        if uris.len() >= MOST_SONGS {
+            break;
+        }
+        let bytes = session.spclient().get_next_page(&url).await.map_err(failed)?;
+        let page: Value = serde_json::from_slice(&bytes).map_err(|_| "Couldn't read your liked songs.".to_owned())?;
+        uris.extend(page["tracks"].as_array().into_iter().flatten().filter_map(|track| track["uri"].as_str()).map(str::to_owned));
+        next.extend(page["next_page_url"].as_str().map(str::to_owned));
+    }
+    Ok(uris.iter().filter_map(|uri| SpotifyUri::from_uri(uri).ok()).collect())
+}
+
+/// Names, artists, lengths and covers of `uris`, a hundred to a request.
+async fn details(session: &Session, uris: &[SpotifyUri]) -> Result<Vec<Song>, String> {
+    let mut known: HashMap<String, Song> = HashMap::new();
+    let batches: Vec<Vec<SpotifyUri>> = uris.chunks(BATCH).map(<[SpotifyUri]>::to_vec).collect();
+    for group in batches.chunks(AT_ONCE) {
+        let mut reads = tokio::task::JoinSet::new();
+        for batch in group {
+            let (session, batch) = (session.clone(), batch.clone());
+            reads.spawn(async move { batch_details(&session, &batch).await });
+        }
+        while let Some(read) = reads.join_next().await {
+            known.extend(read.map_err(|_| "Couldn't read those songs.".to_owned())??);
+        }
+    }
+    Ok(uris.iter().filter_map(|uri| known.remove(&uri.to_uri().ok()?)).collect())
+}
+
+async fn batch_details(session: &Session, uris: &[SpotifyUri]) -> Result<Vec<(String, Song)>, String> {
+    let request = BatchedEntityRequest {
+        entity_request: uris
+            .iter()
+            .filter_map(|uri| uri.to_uri().ok())
+            .map(|entity_uri| EntityRequest { entity_uri, query: vec![ExtensionQuery { extension_kind: EnumOrUnknown::new(ExtensionKind::TRACK_V4), ..Default::default() }], ..Default::default() })
+            .collect(),
+        ..Default::default()
+    };
+    let response = session.spclient().get_extended_metadata(request).await.map_err(failed)?;
+    Ok(response
+        .extended_metadata
+        .iter()
+        .flat_map(|array| array.extension_data.iter())
+        .filter_map(|data| {
+            let uri = SpotifyUri::from_uri(&data.entity_uri).ok()?;
+            let message = TrackMessage::parse_from_bytes(&data.extension_data.as_ref()?.value).ok()?;
+            let track = Track::parse(&message, &uri).ok()?;
+            Some((data.entity_uri.clone(), song(&track)?))
+        })
+        .collect())
+}
+
+fn song(track: &Track) -> Option<Song> {
+    let artists: Vec<&str> = track.artists.iter().map(|artist| artist.name.as_str()).collect();
+    // A mid-sized cover is plenty.
+    let covers = &track.album.covers;
+    let cover = covers.iter().filter(|cover| cover.width >= 120).min_by_key(|cover| cover.width).or(covers.iter().max_by_key(|cover| cover.width));
+    Some(Song {
+        link: format!("https://open.spotify.com/track/{}", track.id.to_id().ok()?),
+        title: track.name.clone(),
+        artist: artists.join(", "),
+        album: (!track.album.name.is_empty()).then(|| track.album.name.clone()),
+        duration: (track.duration > 0).then(|| Duration::from_millis(track.duration as u64)),
+        image: cover.map(|cover| format!("https://i.scdn.co/image/{}", cover.id)),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{hex, owner};
+
+    #[test]
+    fn writes_picture_ids() {
+        assert_eq!(hex(&[0xab, 0x01, 0xff]), "ab01ff");
+    }
+
+    #[test]
+    fn names_owners() {
+        assert_eq!(owner("zynvie", "zynvie"), None);
+        assert_eq!(owner("spotify", "zynvie").as_deref(), Some("Spotify"));
+        assert_eq!(owner("someone", "zynvie").as_deref(), Some("someone"));
+    }
+}

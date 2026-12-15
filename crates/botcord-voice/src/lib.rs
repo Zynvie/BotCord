@@ -15,7 +15,9 @@ mod songbird_engine;
 mod speaker;
 pub mod spotify;
 pub mod spotify_account;
+mod spotify_desktop;
 pub mod spotify_library;
+pub mod youtube;
 
 use std::{fmt, path::PathBuf, sync::Arc, time::Duration};
 

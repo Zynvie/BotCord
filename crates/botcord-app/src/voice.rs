@@ -583,6 +583,16 @@ impl VoiceModel {
         self.play(first, cx);
     }
 
+    /// Plays one song now in place of what's playing, keeping what's up next.
+    pub fn play_now(&mut self, source: Source, name: Option<String>, cx: &mut Context<Self>) {
+        if let Some(connection) = &mut self.connection {
+            connection.stop();
+        }
+        self.error = None;
+        let now = self.queue.play_now(source, name);
+        self.play(Some(now), cx);
+    }
+
     /// Adds one song to the end, named until it plays.
     pub fn queue_named(&mut self, source: Source, name: Option<String>, cx: &mut Context<Self>) {
         let now = self.queue.add_named(source, name);

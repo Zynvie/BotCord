@@ -94,6 +94,11 @@ pub(crate) fn forget() {
 const LONGEST_WAIT: Duration = Duration::from_secs(30);
 
 async fn get(http: &reqwest::Client, token: &str, url: &str) -> Result<Value, String> {
+    get_with(http, token, url, true).await
+}
+
+/// `patient`: wait out Spotify asking to slow down, rather than giving up.
+async fn get_with(http: &reqwest::Client, token: &str, url: &str, patient: bool) -> Result<Value, String> {
     let mut tries = 0;
     let response = loop {
         let response = http.get(url).bearer_auth(token).send().await.map_err(|error| format!("Couldn't reach Spotify: {error}"))?;
@@ -102,7 +107,7 @@ async fn get(http: &reqwest::Client, token: &str, url: &str) -> Result<Value, St
         if response.status() == reqwest::StatusCode::TOO_MANY_REQUESTS {
             let wait = response.headers().get(reqwest::header::RETRY_AFTER).and_then(|value| value.to_str().ok()?.trim().parse::<u64>().ok()).map_or(Duration::from_secs(5), Duration::from_secs);
             tries += 1;
-            if tries > 4 || wait > LONGEST_WAIT {
+            if !patient || tries > 4 || wait > LONGEST_WAIT {
                 return Err(format!("Spotify is getting too many requests from apps like BotCord. Try again in {}.", wait_text(wait)));
             }
             tokio::time::sleep(wait + Duration::from_millis(500)).await;
@@ -128,10 +133,14 @@ fn wait_text(wait: Duration) -> String {
 
 /// Every page of a paged list, from `url` on.
 async fn pages(http: &reqwest::Client, token: &str, url: String, most: usize) -> Result<Vec<Value>, String> {
+    pages_with(http, token, url, most, true).await
+}
+
+async fn pages_with(http: &reqwest::Client, token: &str, url: String, most: usize, patient: bool) -> Result<Vec<Value>, String> {
     let mut items = Vec::new();
     let mut next = Some(url);
     while let Some(url) = next.take() {
-        let page = get(http, token, &url).await?;
+        let page = get_with(http, token, &url, patient).await?;
         items.extend(page["items"].as_array().into_iter().flatten().cloned());
         if items.len() < most {
             next = page["next"].as_str().map(str::to_owned);
@@ -189,13 +198,14 @@ pub async fn library() -> Result<Vec<Collection>, String> {
 }
 
 async fn read_library() -> Result<Vec<Collection>, String> {
-    let token = token().await?;
-    let http = reqwest::Client::new();
-    let liked = get(&http, &token, &format!("{API}/me/tracks?limit=1")).await?;
-    let mut found = vec![Collection { kind: Kind::Liked, id: String::new(), name: "Liked Songs".into(), by: None, songs: liked["total"].as_u64().map(|total| total as u32), image: None }];
-    let playlists = pages(&http, &token, format!("{API}/me/playlists?limit=50"), 500).await?;
-    found.extend(playlists.iter().filter_map(read_playlist));
-    if let Ok(albums) = pages(&http, &token, format!("{API}/me/albums?limit=50"), 500).await {
+    let session = spotify_account::session().await?;
+    let mut found = vec![Collection { kind: Kind::Liked, id: String::new(), name: "Liked Songs".into(), by: None, songs: None, image: None }];
+    found.extend(crate::spotify_desktop::playlists(&session).await?);
+    // Saved albums only come from the Web API; when it's busy they're left out
+    // rather than holding up the rest.
+    if let Ok(token) = token().await
+        && let Ok(albums) = pages_with(&reqwest::Client::new(), &token, format!("{API}/me/albums?limit=50"), 500, false).await
+    {
         found.extend(albums.iter().filter_map(|saved| {
             let album = &saved["album"];
             Some(Collection {
@@ -223,6 +233,15 @@ pub async fn songs(collection: &Collection) -> Result<Vec<Song>, String> {
 }
 
 async fn read_songs(collection: &Collection) -> Result<Vec<Song>, String> {
+    let session = spotify_account::session().await?;
+    match crate::spotify_desktop::songs(&session, collection).await {
+        Ok(songs) => Ok(songs),
+        // Spotify's own connection said no; the Web API may still answer.
+        Err(why) => web_songs(collection).await.map_err(|_| why),
+    }
+}
+
+async fn web_songs(collection: &Collection) -> Result<Vec<Song>, String> {
     let token = token().await?;
     let http = reqwest::Client::new();
     match collection.kind {
