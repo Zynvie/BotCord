@@ -12,6 +12,7 @@ use crate::zoom::px;
 use crate::theme::ActiveColors;
 
 type Run = Rc<dyn Fn(&mut Window, &mut App)>;
+type Draw = Rc<dyn Fn(&mut Window, &mut App) -> AnyElement>;
 
 /// One line of a menu.
 pub enum MenuItem {
@@ -19,6 +20,9 @@ pub enum MenuItem {
     /// Opens more items beside it on hover.
     Submenu { label: SharedString, icon: Option<IconName>, items: Vec<MenuItem> },
     Separator,
+    /// Something drawn in place of a row, like a volume slider; drawn
+    /// again whenever the menu is.
+    Custom(Draw),
 }
 
 pub struct Action {
@@ -31,6 +35,10 @@ pub struct Action {
 impl MenuItem {
     pub fn action(label: impl Into<SharedString>, run: impl Fn(&mut Window, &mut App) + 'static) -> Self {
         Self::Action(Action { label: label.into(), icon: None, danger: false, run: Rc::new(run) })
+    }
+
+    pub fn custom(draw: impl Fn(&mut Window, &mut App) -> AnyElement + 'static) -> Self {
+        Self::Custom(Rc::new(draw))
     }
 
     pub fn submenu(label: impl Into<SharedString>, items: Vec<MenuItem>) -> Self {
@@ -47,7 +55,7 @@ impl MenuItem {
         match &mut self {
             Self::Action(action) => action.icon = Some(icon),
             Self::Submenu { icon: slot, .. } => *slot = Some(icon),
-            Self::Separator => {}
+            Self::Separator | Self::Custom(_) => {}
         }
         self
     }
@@ -103,7 +111,16 @@ impl ContextMenu {
     /// Makes the menu and lets [`open`] find it. The view that renders it
     /// draws it over everything.
     pub fn install(cx: &mut App) -> Entity<Self> {
-        let menu = cx.new(|cx| Self { opened: None, focus: cx.focus_handle() });
+        let menu = cx.new(|cx| {
+            // Sliders in menus show settings as they change.
+            cx.observe_global::<crate::settings::AppSettings>(|this: &mut Self, cx| {
+                if this.opened.is_some() {
+                    cx.notify();
+                }
+            })
+            .detach();
+            Self { opened: None, focus: cx.focus_handle() }
+        });
         cx.set_global(Menus(menu.clone()));
         menu
     }
@@ -142,7 +159,7 @@ impl Render for ContextMenu {
         let Some(opened) = &self.opened else { return div().into_any_element() };
         // Submenus open to the left when there's no room on the right.
         let flip = opened.at.x + px(WIDTH) * 2. + px(16.) > window.viewport_size().width;
-        let list = self.list(opened.items.clone(), opened.submenu, flip, true, cx);
+        let list = self.list(opened.items.clone(), opened.submenu, flip, true, window, cx);
         let menu = div()
             .id("context-menu")
             .track_focus(&self.focus)
@@ -162,11 +179,12 @@ impl Render for ContextMenu {
 impl ContextMenu {
     /// A box of items. `top` is the menu itself, whose hovered submenu
     /// shows beside it.
-    fn list(&self, items: Rc<Vec<MenuItem>>, submenu: Option<usize>, flip: bool, top: bool, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    fn list(&self, items: Rc<Vec<MenuItem>>, submenu: Option<usize>, flip: bool, top: bool, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let c = cx.colors();
         let rows: Vec<AnyElement> = (0..items.len())
             .map(|ix| match &items[ix] {
                 MenuItem::Separator => div().mx_1().my_1().h(px(1.)).bg(c.border).into_any_element(),
+                MenuItem::Custom(draw) => draw(window, cx),
                 MenuItem::Action(action) => {
                     let run = action.run.clone();
                     let danger = action.danger;
@@ -190,7 +208,7 @@ impl ContextMenu {
                         _ => None,
                     };
                     let side = inner.map(|inner| {
-                        let list = self.list(inner, None, flip, false, cx);
+                        let list = self.list(inner, None, flip, false, window, cx);
                         div()
                             .absolute()
                             .top(px(-6.))
@@ -242,6 +260,7 @@ fn tidy_clone(items: &[MenuItem]) -> Vec<MenuItem> {
             }),
             MenuItem::Submenu { label, icon, items } => MenuItem::Submenu { label: label.clone(), icon: *icon, items: tidy_clone(items) },
             MenuItem::Separator => MenuItem::Separator,
+            MenuItem::Custom(draw) => MenuItem::Custom(draw.clone()),
         })
         .collect()
 }

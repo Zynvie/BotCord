@@ -159,7 +159,8 @@ pub fn render(recording: bool, record: impl Fn(bool, &mut App) + 'static, cx: &A
     let voice = cx.try_global::<AppVoice>().map(|voice| voice.0.read(cx));
     let level = voice.and_then(|voice| voice.mic_level()).unwrap_or(SILENCE_DB);
     let transmitting = voice.is_some_and(|voice| voice.mic_transmitting());
-    let mic_error = voice.and_then(|voice| voice.mic_error.clone());
+    let speaker_error = voice.and_then(|voice| voice.speaker_error.clone());
+    let errors: Vec<SharedString> = voice.and_then(|voice| voice.mic_error.clone()).into_iter().chain(speaker_error).collect();
     let fraction = |db: f32| ((db - SILENCE_DB) / -SILENCE_DB).clamp(0., 1.);
 
     let sensitivity = settings.sensitivity;
@@ -179,21 +180,19 @@ pub fn render(recording: bool, record: impl Fn(bool, &mut App) + 'static, cx: &A
             div().child(heading("INPUT VOLUME", cx)).child(volume_slider(Device::Input, cx)).into_any_element(),
             div().child(heading("OUTPUT VOLUME", cx)).child(volume_slider(Device::Output, cx)).into_any_element(),
         ))
-        .when_some(mic_error, |this, error| {
-            this.child(
-                div()
-                    .p(px(12.))
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .rounded(px(8.))
-                    .bg(c.danger.opacity(0.12))
-                    .text_size(px(14.))
-                    .text_color(c.danger)
-                    .child(Icon::new(IconName::CircleAlert).size(px(16.)).flex_none())
-                    .child(div().flex_1().min_w_0().child(error)),
-            )
-        })
+        .children(errors.into_iter().map(|error| {
+            div()
+                .p(px(12.))
+                .flex()
+                .items_center()
+                .gap_2()
+                .rounded(px(8.))
+                .bg(c.danger.opacity(0.12))
+                .text_size(px(14.))
+                .text_color(c.danger)
+                .child(Icon::new(IconName::CircleAlert).size(px(16.)).flex_none())
+                .child(div().flex_1().min_w_0().child(error))
+        }))
         .child(div().h(px(1.)).bg(c.border))
         .child(
             div()

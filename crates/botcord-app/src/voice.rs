@@ -1,10 +1,10 @@
 //! The audio side of calls: connecting to the voice server Discord gave,
 //! what the bot plays, and who is talking.
 
-use std::{collections::HashSet, path::PathBuf, sync::Arc, time::{Duration, Instant}};
+use std::{collections::{HashMap, HashSet}, path::PathBuf, sync::Arc, time::{Duration, Instant}};
 
 use botcord_core::session;
-use botcord_voice::{Connection, ConnectionInfo, MicSettings, Microphone, Queue, SharedEngine, Source, SongbirdEngine, VoiceEvent};
+use botcord_voice::{Connection, ConnectionInfo, MicSettings, Microphone, Queue, SharedEngine, Source, SongbirdEngine, Speaker, VoiceEvent};
 use gpui_kit::*;
 use twilight_model::id::{Id, marker::UserMarker};
 
@@ -52,6 +52,14 @@ pub struct VoiceModel {
     testing: bool,
     mic_poll: Option<Task<()>>,
     transmitting: bool,
+    /// Where everyone else's voices play, while in a call.
+    speaker: Option<Speaker>,
+    /// The device `speaker` was opened with, or is opening with.
+    speaker_device: Option<Option<String>>,
+    opening_speaker: Option<Task<()>>,
+    /// Why the speakers can't be used.
+    pub speaker_error: Option<SharedString>,
+    deafened: bool,
 }
 
 impl VoiceModel {
@@ -59,6 +67,13 @@ impl VoiceModel {
         cx.subscribe(session, |this, _, event: &CallEvent, cx| this.handle_call(event, cx)).detach();
         // Muting in the user panel stops what goes out.
         cx.observe(session, |this, session, cx| {
+            let deafened = session.read(cx).self_deaf;
+            if deafened != this.deafened {
+                this.deafened = deafened;
+                if let Some(speaker) = &this.speaker {
+                    speaker.set_deafened(deafened);
+                }
+            }
             let muted = session.read(cx).self_mute;
             if muted != this.muted {
                 this.muted = muted;
@@ -73,7 +88,11 @@ impl VoiceModel {
             if let Some(mic) = &this.mic {
                 mic.apply(&mic_settings(cx));
             }
+            if let Some(speaker) = &this.speaker {
+                apply_speaker(speaker, cx);
+            }
             this.sync_mic(cx);
+            this.sync_speaker(cx);
         })
         .detach();
         Self {
@@ -94,7 +113,65 @@ impl VoiceModel {
             testing: false,
             mic_poll: None,
             transmitting: false,
+            speaker: None,
+            speaker_device: None,
+            opening_speaker: None,
+            speaker_error: None,
+            deafened: false,
         }
+    }
+
+    /// Opens the speakers in a call, and again on another device.
+    fn sync_speaker(&mut self, cx: &mut Context<Self>) {
+        if self.connection.is_none() {
+            self.close_speaker();
+            return;
+        }
+        let device = AppSettings::voice(cx).output_device.clone();
+        if self.speaker_device.as_ref() == Some(&device) {
+            return;
+        }
+        self.close_speaker();
+        self.speaker_device = Some(device.clone());
+        let opening = cx.background_spawn(async move { Speaker::open(device.as_deref()) });
+        self.opening_speaker = Some(cx.spawn(async move |this, cx| {
+            let opened = opening.await;
+            this.update(cx, |this, cx| {
+                this.opening_speaker = None;
+                match opened {
+                    Ok(speaker) => {
+                        this.speaker_error = None;
+                        apply_speaker(&speaker, cx);
+                        speaker.set_deafened(this.deafened);
+                        if let Some(connection) = &mut this.connection {
+                            connection.set_playback(Some(speaker.playback()));
+                        }
+                        this.speaker = Some(speaker);
+                    }
+                    Err(error) => {
+                        tracing::warn!(%error, "could not open the speakers");
+                        this.speaker_error = Some(error.into());
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        }));
+    }
+
+    fn close_speaker(&mut self) {
+        if self.speaker.take().is_some()
+            && let Some(connection) = &mut self.connection
+        {
+            connection.set_playback(None);
+        }
+        self.speaker_device = None;
+        self.opening_speaker = None;
+    }
+
+    /// Whether `user` is in this call with the bot, so their volume can be set.
+    pub fn hears(&self, user: Id<UserMarker>) -> bool {
+        self.connection.is_some() && self.me != Some(user)
     }
 
     /// Opens or closes the microphone: open in a call, or while its level
@@ -225,6 +302,7 @@ impl VoiceModel {
                         connection.set_mic(Some(mic.feed()));
                     }
                     self.sync_mic(cx);
+                    self.sync_speaker(cx);
                     self.events = Some(cx.spawn(async move |this, cx| {
                         while let Some(event) = receiver.recv().await {
                             if this.update(cx, |this, cx| this.handle_voice(event, cx)).is_err() {
@@ -245,6 +323,7 @@ impl VoiceModel {
                 self.queue.clear();
                 self.error = None;
                 self.sync_mic(cx);
+                self.sync_speaker(cx);
             }
         }
         cx.notify();
@@ -373,6 +452,28 @@ impl VoiceModel {
     pub fn is_speaking(&self, user: Id<UserMarker>) -> bool {
         self.speaking.contains(&user) || (Some(user) == self.me && self.sending())
     }
+}
+
+/// Output volume and each person's volume, from settings.
+fn apply_speaker(speaker: &Speaker, cx: &App) {
+    let voice = AppSettings::voice(cx);
+    speaker.set_volume(voice.output_volume as f32 / 100.);
+    speaker.set_user_volumes(voice.user_volumes.iter().filter_map(|(user, volume)| Some((user.parse().ok()?, *volume as f32 / 100.))).collect::<HashMap<u64, f32>>());
+}
+
+/// How loud `user` plays, in percent.
+pub fn user_volume(user: Id<UserMarker>, cx: &App) -> u32 {
+    AppSettings::voice(cx).user_volumes.get(&user.to_string()).copied().unwrap_or(100)
+}
+
+pub fn set_user_volume(user: Id<UserMarker>, volume: u32, cx: &mut App) {
+    AppSettings::set_voice(cx, |voice| {
+        if volume == 100 {
+            voice.user_volumes.remove(&user.to_string());
+        } else {
+            voice.user_volumes.insert(user.to_string(), volume);
+        }
+    });
 }
 
 fn mic_settings(cx: &App) -> MicSettings {

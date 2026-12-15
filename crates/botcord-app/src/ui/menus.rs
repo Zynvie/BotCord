@@ -1,6 +1,6 @@
 //! What right-clicking someone offers, wherever they're shown.
 
-use botcord_core::{guilds, members};
+use botcord_core::{guilds, members, voice};
 use gpui_kit::assets::IconName;
 use gpui_kit::*;
 use twilight_model::id::{
@@ -12,8 +12,9 @@ use super::{
     context_menu::MenuItem,
     moderation_modal::{self, Kind},
     profile::{Mention, ProfilePopout, Side},
+    slider::Slider,
 };
-use crate::session::SessionModel;
+use crate::{session::SessionModel, theme::ActiveColors, voice::AppVoice};
 
 /// Where the person was right-clicked, and what's around them.
 pub struct UserMenu {
@@ -54,6 +55,13 @@ impl UserMenu {
             }));
         }
 
+        // Someone in the bot's call: how loud they play, like Discord's.
+        let in_call = model.call.as_ref().zip(cache).is_some_and(|(call, cache)| voice::channel_of(cache, call.guild, user) == Some(call.channel));
+        if in_call && cx.try_global::<AppVoice>().is_some_and(|voice| voice.0.read(cx).hears(user)) {
+            items.push(MenuItem::Separator);
+            items.push(MenuItem::custom(move |_, cx| volume_slider(user, cx)));
+        }
+
         if let (Some(guild), Some(cache), Some(viewer)) = (guild, cache, viewer) {
             let can = guilds::moderation(cache, guild, viewer, user);
             if can.nickname {
@@ -92,4 +100,26 @@ impl UserMenu {
         items.push(MenuItem::copy("Copy User ID", user.to_string()).icon(IconName::IdCard));
         items
     }
+}
+
+/// A "User Volume" slider, from 0 to 200%.
+fn volume_slider(user: Id<UserMarker>, cx: &App) -> AnyElement {
+    let c = cx.colors();
+    let volume = crate::voice::user_volume(user, cx);
+    div()
+        .px_2()
+        .py_1()
+        .flex()
+        .flex_col()
+        .gap_1()
+        .child(div().flex().justify_between().font_weight(FontWeight::MEDIUM).child("User Volume").child(div().text_color(c.text_muted).child(format!("{volume}%"))))
+        .child(Slider::new(("user-volume", user.get()), volume as f32 / 200., move |value, _, cx| {
+            // Snaps to 100%, where it starts.
+            let mut volume = (value * 200.).round() as u32;
+            if volume.abs_diff(100) <= 4 {
+                volume = 100;
+            }
+            crate::voice::set_user_volume(user, volume, cx);
+        }))
+        .into_any_element()
 }

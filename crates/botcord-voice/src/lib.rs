@@ -9,6 +9,7 @@
 mod mic;
 mod queue;
 mod songbird_engine;
+mod speaker;
 
 use std::{fmt, path::PathBuf, sync::Arc, time::Duration};
 
@@ -17,6 +18,7 @@ use tokio::sync::mpsc::UnboundedSender;
 pub use mic::{MicFeed, MicSettings, Microphone, SILENCE_DB, input_devices, output_devices};
 pub use queue::{Queue, QueuedTrack};
 pub use songbird_engine::SongbirdEngine;
+pub use speaker::{Playback, Speaker};
 
 /// Where to connect, from Discord's answers to a join.
 #[derive(Clone, PartialEq, Eq)]
@@ -108,6 +110,8 @@ pub trait Connection: Send {
     fn set_mic(&mut self, mic: Option<MicFeed>);
     /// Keeps the microphone quiet; what's played still goes out.
     fn set_mute(&mut self, mute: bool);
+    /// Plays everyone else's voices there, or nowhere with none.
+    fn set_playback(&mut self, playback: Option<Playback>);
     /// Hangs up. The connection does nothing after this.
     fn leave(&mut self);
 }

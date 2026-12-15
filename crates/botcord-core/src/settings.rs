@@ -1,6 +1,6 @@
 //! App settings, kept in `settings.toml` next to `accounts.toml`.
 
-use std::{fs, io, path::Path};
+use std::{collections::BTreeMap, fs, io, path::Path};
 
 use serde::{Deserialize, Serialize};
 
@@ -52,11 +52,14 @@ pub struct VoiceSettings {
     pub push_to_talk_key: Option<String>,
     /// How loud sound must be to send, in dBFS, from -100 to 0.
     pub sensitivity: i32,
+    /// How loud each person is, in percent up to 200, by user ID; 100 if
+    /// not here.
+    pub user_volumes: BTreeMap<String, u32>,
 }
 
 impl Default for VoiceSettings {
     fn default() -> Self {
-        Self { input_device: None, output_device: None, input_volume: 100, output_volume: 100, push_to_talk: false, push_to_talk_key: None, sensitivity: -50 }
+        Self { input_device: None, output_device: None, input_volume: 100, output_volume: 100, push_to_talk: false, push_to_talk_key: None, sensitivity: -50, user_volumes: BTreeMap::new() }
     }
 }
 
@@ -114,7 +117,7 @@ mod tests {
 
         let settings = Settings { developer_mode: true, hide_dm_profile: true, disable_notifications: true, trusted_domains: vec!["example.com".into()], recent_emoji: vec!["👍".into()], skin_tone: 2,
             sidebar_width: Some(300), side_panel_width: Some(520), member_list_width: Some(260), dm_profile_width: Some(360), zoom: Some(125),
-            voice: VoiceSettings { input_device: Some("USB Mic".into()), push_to_talk: true, push_to_talk_key: Some("f13".into()), sensitivity: -40, ..VoiceSettings::default() } };
+            voice: VoiceSettings { input_device: Some("USB Mic".into()), push_to_talk: true, push_to_talk_key: Some("f13".into()), sensitivity: -40, user_volumes: BTreeMap::from([("42".into(), 150)]), ..VoiceSettings::default() } };
         settings.save_to(&path).unwrap();
         assert_eq!(Settings::load_from(&path).unwrap(), settings);
 

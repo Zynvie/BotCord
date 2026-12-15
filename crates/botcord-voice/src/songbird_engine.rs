@@ -20,7 +20,7 @@ use songbird::{
 };
 use tokio::{runtime::Handle, sync::{Mutex, mpsc::UnboundedSender}};
 
-use crate::{Connection, ConnectionInfo, Engine, MicFeed, Source, TrackInfo, VoiceEvent};
+use crate::{Connection, ConnectionInfo, Engine, MicFeed, Playback, Source, TrackInfo, VoiceEvent};
 
 /// How many 20ms ticks of silence before someone stops showing as talking,
 /// so a lost packet or a short breath doesn't make the ring flicker.
@@ -56,6 +56,7 @@ impl Engine for SongbirdEngine {
             volume: 1.0,
             mic: None,
             muted: Arc::default(),
+            playback: Arc::default(),
         };
         connection.start(info);
         Box::new(connection)
@@ -76,17 +77,18 @@ struct SongbirdConnection {
     volume: f32,
     mic: Option<MicTrack>,
     muted: Arc<AtomicBool>,
+    playback: Arc<StdMutex<Option<Playback>>>,
 }
 
 impl SongbirdConnection {
     fn start(&self, info: ConnectionInfo) {
-        let (driver, events) = (self.driver.clone(), self.events.clone());
+        let (driver, events, playback) = (self.driver.clone(), self.events.clone(), self.playback.clone());
         self.runtime.spawn(async move {
             let mut driver = driver.lock().await;
             let speakers = Arc::new(StdMutex::new(Speakers::default()));
             driver.remove_all_global_events();
             for event in [CoreEvent::DriverConnect, CoreEvent::DriverReconnect, CoreEvent::DriverDisconnect, CoreEvent::SpeakingStateUpdate, CoreEvent::VoiceTick, CoreEvent::ClientDisconnect] {
-                driver.add_global_event(Event::Core(event), Handler { events: events.clone(), speakers: speakers.clone() });
+                driver.add_global_event(Event::Core(event), Handler { events: events.clone(), speakers: speakers.clone(), playback: playback.clone() });
             }
             let Some(info) = to_songbird(&info) else {
                 let _ = events.send(VoiceEvent::Disconnected(Some("Discord sent a voice server BotCord can't use.".into())));
@@ -203,6 +205,10 @@ impl Connection for SongbirdConnection {
         self.muted.store(mute, Ordering::Relaxed);
     }
 
+    fn set_playback(&mut self, playback: Option<Playback>) {
+        *self.playback.lock().unwrap() = playback;
+    }
+
     fn leave(&mut self) {
         self.stop();
         self.set_mic(None);
@@ -242,6 +248,10 @@ pub(crate) struct Speakers {
 }
 
 impl Speakers {
+    pub(crate) fn user(&self, ssrc: u32) -> Option<u64> {
+        self.users.get(&ssrc).copied()
+    }
+
     pub(crate) fn learn(&mut self, ssrc: u32, user: u64) {
         self.users.insert(ssrc, user);
     }
@@ -279,6 +289,7 @@ impl Speakers {
 struct Handler {
     events: UnboundedSender<VoiceEvent>,
     speakers: Arc<StdMutex<Speakers>>,
+    playback: Arc<StdMutex<Option<Playback>>>,
 }
 
 #[async_trait]
@@ -299,6 +310,11 @@ impl EventHandler for Handler {
                 }
             }
             EventContext::VoiceTick(tick) => {
+                let speakers = self.speakers.lock().unwrap();
+                if let Some(playback) = self.playback.lock().unwrap().as_ref() {
+                    playback.push(tick.speaking.iter().filter_map(|(ssrc, data)| Some((speakers.user(*ssrc)?, data.decoded_voice.as_deref()?))));
+                }
+                drop(speakers);
                 let changes = self.speakers.lock().unwrap().tick(tick.speaking.keys().copied());
                 for (user, speaking) in changes {
                     let _ = self.events.send(VoiceEvent::Speaking { user, speaking });
