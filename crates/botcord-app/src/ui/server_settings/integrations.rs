@@ -30,7 +30,14 @@ pub(super) struct IntegrationsPage {
     name: Entity<InputState>,
     /// The webhook whose URL was just copied.
     copied: Option<String>,
+    /// The webhook getting a new picture.
+    uploading: Option<String>,
+    /// Pictures just uploaded, shown before the CDN has them.
+    uploaded: std::collections::HashMap<String, std::sync::Arc<Image>>,
 }
+
+/// The biggest picture Discord takes for a webhook.
+const AVATAR_MAX_BYTES: usize = 8 * 1024 * 1024;
 
 impl IntegrationsPage {
     pub fn new(window: &mut Window, cx: &mut Context<ServerSettings>) -> Self {
@@ -40,7 +47,7 @@ impl IntegrationsPage {
             _ => {}
         })
         .detach();
-        Self { webhooks: None, apps: None, open: None, name, copied: None }
+        Self { webhooks: None, apps: None, open: None, name, copied: None, uploading: None, uploaded: Default::default() }
     }
 
     pub fn clear(&mut self) {
@@ -55,6 +62,16 @@ impl ServerSettings {
     pub(super) fn load_integrations(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let (Some(guild), Some(api)) = (self.guild, self.session.read(cx).api()) else { return };
         self.integrations.clear();
+        // A channel's settings show its own webhooks, which its overwrites may allow.
+        if let Some(channel) = self.channel {
+            if self.channel_can(Permissions::MANAGE_WEBHOOKS, cx) {
+                self.run(integrations::channel_webhooks(&api, channel), |this, mut hooks, _, _| {
+                    hooks.sort_by_key(|hook| hook.id.parse::<u64>().unwrap_or(0));
+                    this.integrations.webhooks = Some(hooks);
+                }, window, cx);
+            }
+            return;
+        }
         let can_hooks = self.powers(cx).is_some_and(|powers| powers.can(Permissions::MANAGE_WEBHOOKS));
         if can_hooks {
             self.run(integrations::webhooks(&api, guild), |this, mut hooks, _, _| {
@@ -126,6 +143,66 @@ impl ServerSettings {
     fn move_webhook(&mut self, id: String, channel: Id<ChannelMarker>, window: &mut Window, cx: &mut Context<Self>) {
         let Some(api) = self.session.read(cx).api() else { return };
         self.run(integrations::move_webhook(&api, &id, channel), |this, hook, _, _| this.replace_webhook(hook), window, cx);
+    }
+
+    /// Picks a picture for the webhook and puts it on.
+    fn upload_webhook_avatar(&mut self, id: String, cx: &mut Context<Self>) {
+        let picked = cx.prompt_for_paths(PathPromptOptions { files: true, directories: false, multiple: false, prompt: Some("Webhook Avatar".into()) });
+        cx.spawn(async move |this, cx| {
+            let Ok(Ok(Some(paths))) = picked.await else { return };
+            let Some(path) = paths.into_iter().next() else { return };
+            let file_name = path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
+            let read = cx.background_spawn(async move { std::fs::read(&path) }).await;
+            this.update(cx, |this, cx| {
+                let lower = file_name.to_lowercase();
+                let checked = match read {
+                    Err(error) => Err(format!("Couldn't read that file: {error}")),
+                    Ok(_) if ![".png", ".jpg", ".jpeg", ".gif", ".webp"].iter().any(|ext| lower.ends_with(ext)) => Err("That file type can't be used. Use PNG, JPG, GIF or WEBP.".to_owned()),
+                    Ok(bytes) if bytes.len() > AVATAR_MAX_BYTES => Err(format!("That picture is too big. The limit is {} MB.", AVATAR_MAX_BYTES / 1024 / 1024)),
+                    Ok(bytes) => Ok(bytes),
+                };
+                match checked {
+                    Ok(bytes) => this.set_webhook_avatar(id, Some((bytes, file_name)), cx),
+                    Err(error) => {
+                        this.error = Some(error.into());
+                        cx.notify();
+                    }
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn set_webhook_avatar(&mut self, id: String, image: Option<(Vec<u8>, String)>, cx: &mut Context<Self>) {
+        let Some(api) = self.session.read(cx).api() else { return };
+        let call = integrations::set_webhook_avatar(&api, &id, image.as_ref().map(|(bytes, name)| (bytes.as_slice(), name.as_str())));
+        let picture = image.and_then(|(bytes, name)| crate::ui::uploads::picture_format(&name).map(|format| std::sync::Arc::new(Image::from_bytes(format, bytes))));
+        self.integrations.uploading = Some(id);
+        self.error = None;
+        // The window isn't at hand after a file prompt, so this runs like `run`.
+        let task = botcord_core::session::runtime().spawn(call);
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            this.update(cx, |this, cx| {
+                this.integrations.uploading = None;
+                match result {
+                    Ok(Ok(hook)) => {
+                        match picture {
+                            Some(picture) => drop(this.integrations.uploaded.insert(hook.id.clone(), picture)),
+                            None => drop(this.integrations.uploaded.remove(&hook.id)),
+                        }
+                        this.replace_webhook(hook);
+                    }
+                    Ok(Err(error)) => this.error = Some(super::describe(&error).into()),
+                    Err(_) => this.error = Some("Something went wrong.".into()),
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+        cx.notify();
     }
 
     fn delete_webhook(&mut self, id: String, name: String) {
@@ -216,6 +293,15 @@ impl ServerSettings {
             })
             .collect();
         let no_apps = self.integrations.apps.is_some() && apps.is_empty();
+        if self.channel.is_some() {
+            return div()
+                .flex()
+                .flex_col()
+                .child(div().text_size(px(20.)).font_weight(FontWeight::SEMIBOLD).mb(px(8.)).child("Integrations"))
+                .child(div().text_size(px(14.)).text_color(c.text_muted).mb(px(20.)).child("Webhooks that post in this channel."))
+                .child(webhooks)
+                .into_any_element();
+        }
         div()
             .flex()
             .flex_col()
@@ -242,9 +328,10 @@ impl ServerSettings {
             (_, Some(created), None) => format!("Created on {created}"),
             _ => String::new(),
         };
-        let avatar = match hook.avatar_url() {
-            Some(url) => img(url).size(px(40.)).rounded_full().into_any_element(),
-            None => div().size(px(40.)).rounded_full().bg(c.accent).flex().items_center().justify_center().child(Icon::new(IconName::Webhook).size(px(20.)).text_color(white())).into_any_element(),
+        let avatar = match (self.integrations.uploaded.get(&hook.id).filter(|_| hook.avatar.is_some()), hook.avatar_url()) {
+            (Some(picture), _) => img(picture.clone()).size(px(40.)).rounded_full().into_any_element(),
+            (None, Some(url)) => img(url).size(px(40.)).rounded_full().into_any_element(),
+            (None, None) => div().size(px(40.)).rounded_full().bg(c.accent).flex().items_center().justify_center().child(Icon::new(IconName::Webhook).size(px(20.)).text_color(white())).into_any_element(),
         };
         let clicked = hook.clone();
         let header = div()
@@ -306,6 +393,27 @@ impl ServerSettings {
                     .flex_col()
                     .gap(px(8.))
                     .child(div().h(px(1.)).bg(c.border).mb(px(8.)))
+                    .when(ordinary, |this| {
+                        let uploading = self.integrations.uploading.as_deref() == Some(&hook.id);
+                        let has_avatar = hook.avatar.is_some();
+                        let (upload_id, remove_id) = (hook.id.clone(), hook.id.clone());
+                        this.child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(10.))
+                                .child(label("AVATAR", cx))
+                                .child(div().flex_1())
+                                .child(
+                                    solid_button(SharedString::from(format!("webhook-avatar-{}", hook.id)), if uploading { "Uploading…" } else if has_avatar { "Change Avatar" } else { "Upload Avatar" }, c.accent)
+                                        .when(uploading, |this| this.opacity(0.5))
+                                        .when(!uploading, |this| this.on_click(cx.listener(move |this, _, _, cx| this.upload_webhook_avatar(upload_id.clone(), cx)))),
+                                )
+                                .when(has_avatar && !uploading, |this| {
+                                    this.child(text_button(SharedString::from(format!("webhook-avatar-remove-{}", hook.id)), "Remove", c.text_muted).on_click(cx.listener(move |this, _, _, cx| this.set_webhook_avatar(remove_id.clone(), None, cx))))
+                                }),
+                        )
+                    })
                     .child(
                         div()
                             .flex()

@@ -71,6 +71,8 @@ pub struct ChatMessage {
     pub poll: Option<Box<crate::polls::PollView>>,
     /// Buttons, menus and layout pieces, in order.
     pub components: Vec<crate::components::Block>,
+    /// Sent by a webhook, whose ID is the author's.
+    pub webhook: bool,
 }
 
 /// A thread as a message mentions it. The cache has the live name and
@@ -282,6 +284,7 @@ impl ChatMessage {
             thread: thread_link(message),
             pinned: message.pinned,
             components: Vec::new(),
+            webhook: message.webhook_id.is_some(),
         };
         let mut components = crate::components::blocks(&message.components);
         crate::components::take_attachments(&mut components, &mut chat.attachments);
@@ -787,6 +790,7 @@ mod tests {
             thread: None,
             pinned: false,
             components: Vec::new(),
+            webhook: false,
             poll: None,
         }
     }

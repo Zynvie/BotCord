@@ -13,7 +13,7 @@ mod link_modal;
 mod image_viewer;
 mod markdown;
 mod stickers;
-mod uploads;
+pub(crate) mod uploads;
 mod video_player;
 pub mod devtools;
 mod login;

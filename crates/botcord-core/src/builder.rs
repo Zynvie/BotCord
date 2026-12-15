@@ -707,6 +707,65 @@ pub fn edit(api: &Arc<dyn Api>, channel: Id<ChannelMarker>, message: Id<MessageM
     send_json(api, RawMethod::Patch, format!("channels/{channel}/messages/{message}"), Some(body), None)
 }
 
+/// Who a message is sent as.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct SendAs {
+    /// The webhook's ID and token.
+    pub id: String,
+    pub token: String,
+    /// Names and pictures it for this message only; empty keeps the webhook's.
+    pub username: String,
+    pub avatar_url: String,
+    /// For a webhook of a thread's channel posting into the thread.
+    pub thread: Option<Id<ChannelMarker>>,
+}
+
+impl SendAs {
+    fn path(&self, rest: &str) -> String {
+        let mut path = format!("webhooks/{}/{}{rest}?wait=true&with_components=true", self.id, self.token);
+        if let Some(thread) = self.thread {
+            path.push_str(&format!("&thread_id={thread}"));
+        }
+        path
+    }
+}
+
+/// Sends it through a webhook, under its name and picture or the ones given.
+pub fn send_as(api: &Arc<dyn Api>, hook: &SendAs, draft: &Draft) -> ApiFuture<Message> {
+    let mut body = draft.to_json();
+    if !hook.username.trim().is_empty() {
+        body["username"] = json!(hook.username.trim());
+    }
+    if !hook.avatar_url.trim().is_empty() {
+        body["avatar_url"] = json!(hook.avatar_url.trim());
+    }
+    send_json(api, RawMethod::Post, hook.path(""), Some(body), None)
+}
+
+/// Edits a message the webhook sent.
+pub fn edit_as(api: &Arc<dyn Api>, hook: &SendAs, message: Id<MessageMarker>, draft: &Draft, first_layout: bool) -> ApiFuture<Message> {
+    let mut body = draft.to_json();
+    if first_layout {
+        body["content"] = json!("");
+        body["embeds"] = json!([]);
+    }
+    send_json(api, RawMethod::Patch, hook.path(&format!("/messages/{message}")), Some(body), None)
+}
+
+/// What a webhook that isn't an app's can't send: anything that needs a
+/// bot to answer it, which is every button but a link and every menu.
+pub fn webhook_problems(draft: &Draft) -> Vec<String> {
+    let mut used: Vec<String> = draft.rows.iter().flat_map(Row::custom_ids).collect();
+    if let Some(parts) = &draft.layout {
+        used.extend(layout::custom_ids(parts));
+    }
+    if used.is_empty() {
+        Vec::new()
+    } else {
+        vec!["Webhooks can only send link buttons. Remove the other buttons and menus, or send it as the bot.".to_owned()]
+    }
+}
+
 /// A custom ID the draft doesn't use yet, for a new button or menu.
 pub fn new_custom_id(draft: &Draft, base: &str) -> String {
     let mut used: Vec<String> = draft.rows.iter().flat_map(Row::custom_ids).collect();
@@ -922,5 +981,16 @@ mod tests {
         assert_eq!(format_color(0x5865f2), "#5865F2");
         let draft = Draft { rows: vec![Row::Buttons(vec![ButtonDraft { target: "button_1".into(), ..ButtonDraft::default() }])], ..Draft::default() };
         assert_eq!(new_custom_id(&draft, "button"), "button_2");
+    }
+
+    #[test]
+    fn sends_through_webhooks() {
+        let hook = SendAs { id: "5".into(), token: "tok".into(), thread: Some(Id::new(9)), ..SendAs::default() };
+        assert_eq!(hook.path(""), "webhooks/5/tok?wait=true&with_components=true&thread_id=9");
+        assert_eq!(hook.path("/messages/3"), "webhooks/5/tok/messages/3?wait=true&with_components=true&thread_id=9");
+        let mut draft = Draft { content: "hi".into(), ..Draft::default() };
+        assert!(webhook_problems(&draft).is_empty());
+        draft.rows.push(Row::Buttons(vec![ButtonDraft { style: Style::Primary, target: "go".into(), ..ButtonDraft::default() }]));
+        assert_eq!(webhook_problems(&draft).len(), 1);
     }
 }

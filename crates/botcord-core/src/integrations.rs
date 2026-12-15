@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use serde::Deserialize;
-use serde_json::json;
+use serde_json::{Value, json};
 use twilight_model::id::{
     Id,
     marker::{ChannelMarker, GuildMarker},
@@ -115,6 +115,11 @@ pub fn webhooks(api: &Arc<dyn Api>, guild: Id<GuildMarker>) -> ApiFuture<Vec<Web
     send_json(api, RawMethod::Get, format!("guilds/{guild}/webhooks"), None, None)
 }
 
+/// One channel's webhooks.
+pub fn channel_webhooks(api: &Arc<dyn Api>, channel: Id<ChannelMarker>) -> ApiFuture<Vec<Webhook>> {
+    send_json(api, RawMethod::Get, format!("channels/{channel}/webhooks"), None, None)
+}
+
 pub fn create_webhook(api: &Arc<dyn Api>, channel: Id<ChannelMarker>, name: &str) -> ApiFuture<Webhook> {
     send_json(api, RawMethod::Post, format!("channels/{channel}/webhooks"), Some(json!({"name": name})), None)
 }
@@ -125,6 +130,12 @@ pub fn rename_webhook(api: &Arc<dyn Api>, webhook: &str, name: &str) -> ApiFutur
 
 pub fn move_webhook(api: &Arc<dyn Api>, webhook: &str, channel: Id<ChannelMarker>) -> ApiFuture<Webhook> {
     send_json(api, RawMethod::Patch, format!("webhooks/{webhook}"), Some(json!({"channel_id": channel.to_string()})), None)
+}
+
+/// Gives the webhook a new picture from an image file, or takes it away.
+pub fn set_webhook_avatar(api: &Arc<dyn Api>, webhook: &str, image: Option<(&[u8], &str)>) -> ApiFuture<Webhook> {
+    let avatar = image.map_or(Value::Null, |(bytes, file_name)| json!(crate::server_settings::data_uri(bytes, file_name)));
+    send_json(api, RawMethod::Patch, format!("webhooks/{webhook}"), Some(json!({"avatar": avatar})), None)
 }
 
 pub fn delete_webhook(api: &Arc<dyn Api>, webhook: &str) -> ApiFuture<()> {

@@ -419,7 +419,60 @@ fn scrub(secrets: &[String], mut text: String) -> String {
             text = text.replace(secret.as_str(), "[token hidden]");
         }
     }
-    text
+    hide_tokens(&text)
+}
+
+const HIDDEN: &str = "[token hidden]";
+
+/// Hides tokens that come before they could be known: any JSON `"token"`
+/// value, like a webhook's in a list of them, and the token in a
+/// `webhooks/{id}/{token}` path.
+fn hide_tokens(text: &str) -> String {
+    if !text.contains("token") && !text.contains("webhooks/") {
+        return text.to_owned();
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    loop {
+        let key = rest.find("\"token\"");
+        let path = rest.find("webhooks/");
+        let Some(at) = [key, path].into_iter().flatten().min() else { break };
+        if Some(at) == key {
+            // "token" : "…"
+            let after = at + "\"token\"".len();
+            let value = rest[after..].trim_start();
+            let skipped = rest.len() - after - value.len();
+            if let Some(value) = value.strip_prefix(':').map(str::trim_start).and_then(|value| value.strip_prefix('"')) {
+                let start = rest.len() - value.len();
+                let end = value.find('"').map_or(rest.len(), |end| start + end);
+                out.push_str(&rest[..start]);
+                out.push_str(HIDDEN);
+                rest = &rest[end..];
+            } else {
+                out.push_str(&rest[..after + skipped]);
+                rest = &rest[after + skipped..];
+            }
+        } else {
+            // webhooks/{id}/{token}
+            let after = at + "webhooks/".len();
+            let digits = rest[after..].bytes().take_while(u8::is_ascii_digit).count();
+            let slash = after + digits;
+            if digits > 0 && rest[slash..].starts_with('/') {
+                let start = slash + 1;
+                let len = rest[start..].find(|c: char| matches!(c, '/' | '?' | '"' | '#') || c.is_whitespace()).unwrap_or(rest.len() - start);
+                out.push_str(&rest[..start]);
+                if len > 0 {
+                    out.push_str(HIDDEN);
+                }
+                rest = &rest[start + len..];
+            } else {
+                out.push_str(&rest[..slash]);
+                rest = &rest[slash..];
+            }
+        }
+    }
+    out.push_str(rest);
+    out
 }
 
 /// The parts of a gateway payload shown in the list, read without parsing
@@ -504,5 +557,15 @@ mod tests {
         let cut = cut(&long);
         assert!(cut.len() < long.len());
         assert!(cut.ends_with("more bytes)"));
+    }
+
+    #[test]
+    fn hides_webhook_tokens() {
+        assert_eq!(hide_tokens(r#"[{"id":"1","token": "abc.def"},{"token":"x"}]"#), r#"[{"id":"1","token": "[token hidden]"},{"token":"[token hidden]"}]"#);
+        assert_eq!(hide_tokens("webhooks/123/abcDEF?wait=true"), "webhooks/123/[token hidden]?wait=true");
+        assert_eq!(hide_tokens("webhooks/123/abc/messages/9"), "webhooks/123/[token hidden]/messages/9");
+        assert_eq!(hide_tokens("webhooks/123"), "webhooks/123");
+        assert_eq!(hide_tokens("guilds/1/webhooks"), "guilds/1/webhooks");
+        assert_eq!(hide_tokens(r#"{"tokens": 3, "token": null}"#), r#"{"tokens": 3, "token": null}"#);
     }
 }

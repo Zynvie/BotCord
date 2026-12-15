@@ -366,6 +366,7 @@ impl MessageStore {
             thread: None,
             pinned: false,
             components: Vec::new(),
+            webhook: false,
             poll: None,
         };
         let reply = reply.map(|(reply, _)| reply);
@@ -942,6 +943,7 @@ mod tests {
             thread: None,
             pinned: false,
             components: Vec::new(),
+            webhook: false,
             poll: None,
         }
     }

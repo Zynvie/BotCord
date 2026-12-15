@@ -35,6 +35,7 @@ use crate::{
 };
 
 mod layout;
+mod send_as;
 
 struct Modals(Entity<MessageBuilder>);
 
@@ -136,6 +137,8 @@ pub struct MessageBuilder {
     /// The message being edited has text and embeds, so laying it out
     /// takes them away; once laid out it can't go back.
     first_layout: bool,
+    /// Sending as one of the channel's webhooks instead.
+    hooks: send_as::SendAsState,
     focus: FocusHandle,
 }
 
@@ -161,6 +164,7 @@ impl MessageBuilder {
             sending: false,
             loads: 0,
             first_layout: false,
+            hooks: send_as::SendAsState::default(),
             focus: cx.focus_handle(),
         }
     }
@@ -172,6 +176,7 @@ impl MessageBuilder {
         self.json = false;
         self.sending = false;
         self.loads += 1;
+        self.reset_hooks(cx);
         window.focus(&self.focus, cx);
         match message {
             None => {
@@ -197,11 +202,26 @@ impl MessageBuilder {
                 if this.loads != load || this.mode != Mode::Loading {
                     return;
                 }
+                // Edits keep the name and picture it was sent with.
+                let hook = result.as_ref().ok().and_then(|message| {
+                    let id = message.webhook_id?;
+                    let author = Author {
+                        id: Id::new(message.author.id.get()),
+                        name: message.author.name.clone(),
+                        avatar_url: botcord_core::messages::avatar_url(message.author.id, message.author.avatar, 128),
+                        bot: true,
+                        verified: false,
+                    };
+                    Some((id.to_string(), author))
+                });
                 match result.map_err(|error| format!("Couldn't get the message: {error}")).and_then(|message| Draft::from_message(&message)) {
                     Ok(draft) => {
                         this.first_layout = draft.layout.is_none();
                         this.load(draft);
                         this.mode = Mode::Open;
+                        if let Some((hook, author)) = hook {
+                            this.want_hook(hook, author, cx);
+                        }
                     }
                     Err(error) => this.mode = Mode::Failed(error.into()),
                 }
@@ -268,6 +288,9 @@ impl MessageBuilder {
     fn set_text(&mut self, uid: u64, key: &'static str, value: String, cx: &mut Context<Self>) {
         if let Some((path, item)) = layout::place(uid) {
             return self.set_layout_text(path, item, key, value, cx);
+        }
+        if uid == send_as::HOOK {
+            return self.set_hook_text(key, value, cx);
         }
         let draft = &mut self.draft;
         if uid == CONTENT {
@@ -583,15 +606,18 @@ impl MessageBuilder {
         if self.sending || self.mode != Mode::Open {
             return;
         }
-        if let Some(problem) = self.draft.problems().into_iter().next() {
+        if let Some(problem) = self.all_problems().into_iter().next() {
             self.error = Some(problem.into());
             cx.notify();
             return;
         }
         let (Some(api), Some(channel)) = (self.session.read(cx).api(), self.channel) else { return };
-        let call = match self.editing {
-            Some(id) => core::edit(&api, channel, id, &self.draft, self.first_layout && self.draft.layout.is_some()),
-            None => core::send(&api, channel, &self.draft),
+        let first_layout = self.first_layout && self.draft.layout.is_some();
+        let call = match (self.editing, self.send_as(cx)) {
+            (Some(id), Some(hook)) => core::edit_as(&api, &hook, id, &self.draft, first_layout),
+            (Some(id), None) => core::edit(&api, channel, id, &self.draft, first_layout),
+            (None, Some(hook)) => core::send_as(&api, &hook, &self.draft),
+            (None, None) => core::send(&api, channel, &self.draft),
         };
         let editing = self.editing.is_some();
         let request = session::runtime().spawn(call);
@@ -626,7 +652,7 @@ impl MessageBuilder {
     fn preview_message(&self, cx: &App) -> Option<Rc<ChatMessage>> {
         let channel = self.channel?;
         let Status::Ready(user) = &self.session.read(cx).status else { return None };
-        let author = Author { id: Id::new(user.id), name: user.name.clone(), avatar_url: user.avatar_url(128), bot: true, verified: user.verified };
+        let author = self.hook_author().unwrap_or_else(|| Author { id: Id::new(user.id), name: user.name.clone(), avatar_url: user.avatar_url(128), bot: true, verified: user.verified });
         let (embeds, components) = self.draft.preview();
         Some(Rc::new(ChatMessage {
             id: self.editing.unwrap_or(Id::new(1)),
@@ -648,6 +674,7 @@ impl MessageBuilder {
             pinned: false,
             poll: None,
             components,
+            webhook: self.hooks.chosen.is_some(),
         }))
     }
 
@@ -798,7 +825,7 @@ impl MessageBuilder {
 
     fn render_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let c = cx.colors();
-        let mode = self.render_mode(cx);
+        let mode = div().flex().flex_col().gap(px(14.)).child(self.render_send_as(window, cx)).child(self.render_mode(cx)).into_any_element();
         if self.draft.layout.is_some() {
             let parts = self.render_layout(window, cx);
             return div()
@@ -1153,7 +1180,7 @@ impl MessageBuilder {
 
     fn render_footer(&self, cx: &mut Context<Self>) -> AnyElement {
         let c = cx.colors();
-        let problems = self.draft.problems();
+        let problems = self.all_problems();
         let status = if let Some(error) = &self.error {
             div().flex().items_center().gap(px(8.)).text_color(c.danger).child(Icon::new(IconName::CircleAlert).size(px(16.)).flex_none()).child(div().min_w_0().child(error.clone()))
         } else if let Some(problem) = problems.first() {

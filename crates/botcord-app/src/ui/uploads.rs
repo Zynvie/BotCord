@@ -35,7 +35,7 @@ impl Attached {
 }
 
 /// The format of a picture GPUI can show, by its name.
-fn picture_format(name: &str) -> Option<ImageFormat> {
+pub(crate) fn picture_format(name: &str) -> Option<ImageFormat> {
     let extension = name.rsplit_once('.')?.1.to_ascii_lowercase();
     Some(match extension.as_str() {
         "png" => ImageFormat::Png,

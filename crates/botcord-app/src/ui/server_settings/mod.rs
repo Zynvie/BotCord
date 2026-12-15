@@ -51,6 +51,7 @@ pub enum Section {
     ChannelOverview,
     ChannelPermissions,
     ChannelInvites,
+    ChannelIntegrations,
     Members,
     Invites,
     Widget,
@@ -72,6 +73,7 @@ impl Section {
             Self::ChannelOverview => "Overview",
             Self::ChannelPermissions => "Permissions",
             Self::ChannelInvites => "Invites",
+            Self::ChannelIntegrations => "Integrations",
             Self::Members => "Members",
             Self::Invites => "Invites",
             Self::Widget => "Widget",
@@ -93,6 +95,7 @@ impl Section {
             Self::ChannelOverview => IconName::Settings,
             Self::ChannelPermissions => IconName::Shield,
             Self::ChannelInvites => IconName::Mail,
+            Self::ChannelIntegrations => IconName::Webhook,
             Self::Members => IconName::Users,
             Self::Invites => IconName::Mail,
             Self::Widget => IconName::LayoutDashboard,
@@ -116,7 +119,7 @@ impl Section {
             Self::ChannelPermissions => Permissions::MANAGE_ROLES,
             Self::Members => Permissions::empty(),
             Self::Invites | Self::Widget | Self::SafetySetup | Self::AutoMod => Permissions::MANAGE_GUILD,
-            Self::Integrations => Permissions::MANAGE_WEBHOOKS,
+            Self::Integrations | Self::ChannelIntegrations => Permissions::MANAGE_WEBHOOKS,
             Self::Emoji | Self::Stickers | Self::Soundboard => Permissions::CREATE_GUILD_EXPRESSIONS,
         }
     }
@@ -131,7 +134,7 @@ impl Section {
             Self::ChannelPermissions => "Manage Permissions",
             Self::Members => "",
             Self::Invites | Self::Widget | Self::SafetySetup | Self::AutoMod => "Manage Server",
-            Self::Integrations => "Manage Webhooks",
+            Self::Integrations | Self::ChannelIntegrations => "Manage Webhooks",
             Self::Emoji | Self::Stickers | Self::Soundboard => "Create Expressions",
         }
     }
@@ -146,7 +149,7 @@ const GROUPS: &[(Option<&str>, &[Section])] = &[
 ];
 
 /// The nav of a channel's settings.
-const CHANNEL_GROUPS: &[(Option<&str>, &[Section])] = &[(None, &[Section::ChannelOverview, Section::ChannelPermissions, Section::ChannelInvites])];
+const CHANNEL_GROUPS: &[(Option<&str>, &[Section])] = &[(None, &[Section::ChannelOverview, Section::ChannelPermissions, Section::ChannelInvites, Section::ChannelIntegrations])];
 
 type ConfirmAction = Rc<dyn Fn(&mut ServerSettings, &mut Window, &mut Context<ServerSettings>)>;
 
@@ -321,6 +324,7 @@ impl ServerSettings {
                     }
                 }
                 Section::ChannelInvites => self.load_invites(window, cx),
+                Section::ChannelIntegrations => self.load_integrations(window, cx),
                 Section::Members => {}
                 Section::Emoji | Section::Stickers => self.expressions.clear(),
                 Section::Soundboard => self.sounds.clear(),
@@ -337,7 +341,7 @@ impl ServerSettings {
     /// Whether the bot can change what `section` shows.
     fn allowed(&self, section: Section, cx: &App) -> bool {
         match section {
-            Section::ChannelOverview | Section::ChannelPermissions | Section::ChannelInvites => self.channel_can(section.needs(), cx),
+            Section::ChannelOverview | Section::ChannelPermissions | Section::ChannelInvites | Section::ChannelIntegrations => self.channel_can(section.needs(), cx),
             _ => self.powers(cx).is_some_and(|powers| powers.can(section.needs())),
         }
     }
@@ -356,7 +360,7 @@ impl ServerSettings {
             Section::AuditLog | Section::Bans | Section::ChannelInvites | Section::Members | Section::Invites | Section::Emoji | Section::Stickers | Section::Soundboard => false,
             Section::Widget => self.people.widget_dirty(),
             Section::SafetySetup => self.safety.dirty(),
-            Section::AutoMod | Section::Integrations => false,
+            Section::AutoMod | Section::Integrations | Section::ChannelIntegrations => false,
             Section::ChannelOverview => self.channel.is_some_and(|channel| self.channel_page.overview_dirty(channel, &self.session, cx)),
             Section::ChannelPermissions => self.channel.is_some_and(|channel| self.channel_page.permissions_dirty(channel, &self.session, cx)),
         }
@@ -394,7 +398,7 @@ impl ServerSettings {
             Section::AuditLog | Section::Bans | Section::ChannelInvites | Section::Members | Section::Invites | Section::Emoji | Section::Stickers | Section::Soundboard => {}
             Section::Widget => self.save_widget(window, cx),
             Section::SafetySetup => self.save_safety(window, cx),
-            Section::AutoMod | Section::Integrations => {}
+            Section::AutoMod | Section::Integrations | Section::ChannelIntegrations => {}
             Section::ChannelOverview | Section::ChannelPermissions => {
                 let Some(channel) = self.channel else { return };
                 let call = if self.section == Section::ChannelOverview { self.channel_page.save_overview(channel, &self.session, cx) } else { self.channel_page.save_permissions(channel, &self.session, cx) };
@@ -419,7 +423,7 @@ impl ServerSettings {
             Section::AuditLog | Section::Bans | Section::ChannelInvites | Section::Members | Section::Invites | Section::Emoji | Section::Stickers | Section::Soundboard => {}
             Section::Widget => self.reset_widget(),
             Section::SafetySetup => self.reset_safety(),
-            Section::AutoMod | Section::Integrations => {}
+            Section::AutoMod | Section::Integrations | Section::ChannelIntegrations => {}
             Section::ChannelOverview | Section::ChannelPermissions => {
                 if let Some(channel) = self.channel {
                     self.channel_page.load(channel, &self.session, window, cx);
@@ -680,7 +684,7 @@ impl ServerSettings {
             Section::Soundboard => self.render_sounds(guild, allowed, cx).into_any_element(),
             Section::SafetySetup => self.render_safety(guild, allowed, cx).into_any_element(),
             Section::AutoMod => self.render_automod(guild, allowed, cx).into_any_element(),
-            Section::Integrations => self.render_integrations(guild, allowed, cx).into_any_element(),
+            Section::Integrations | Section::ChannelIntegrations => self.render_integrations(guild, allowed, cx).into_any_element(),
         };
         let notice = (!allowed).then(|| {
             div()
@@ -695,7 +699,7 @@ impl ServerSettings {
                 .text_size(px(14.))
                 .text_color(c.text_muted)
                 .child(Icon::new(IconName::Lock).size(px(16.)))
-                .child(format!("The bot needs the {} permission to {} these.", section.needs_name(), if matches!(section, Section::AuditLog | Section::Bans | Section::ChannelInvites | Section::Invites | Section::Integrations) { "see" } else { "change" }))
+                .child(format!("The bot needs the {} permission to {} these.", section.needs_name(), if matches!(section, Section::AuditLog | Section::Bans | Section::ChannelInvites | Section::Invites | Section::Integrations | Section::ChannelIntegrations) { "see" } else { "change" }))
         });
         // The rule editor shows its own errors, next to what's wrong.
         let error = self.error.clone().filter(|_| !self.dirty(cx) && !(section == Section::AutoMod && self.safety_editing())).map(|error| error_banner(error, cx));

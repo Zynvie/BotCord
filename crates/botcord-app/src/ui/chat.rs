@@ -3125,7 +3125,8 @@ fn message_menu(message: &Rc<ChatMessage>, context: &MenuContext, at: Point<Pixe
             view.update(cx, |view, cx| view.start_edit(&message, window, cx)).ok();
         }).icon(IconName::Pencil));
     }
-    if own && is_text && message.poll.is_none() {
+    // A webhook's message can be edited as it, if the bot can use it.
+    if (own || (message.webhook && context.guild.is_some())) && is_text && message.poll.is_none() {
         let (store, message) = (context.store.clone(), message.clone());
         items.push(MenuItem::action("Edit with Builder", move |window, cx| {
             super::builder::edit(message.channel_id, message.id, store.clone(), window, cx);
