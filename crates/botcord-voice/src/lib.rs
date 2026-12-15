@@ -18,7 +18,7 @@ use std::{fmt, path::PathBuf, sync::Arc, time::Duration};
 use tokio::sync::mpsc::UnboundedSender;
 
 pub use clip::{Clip, decode as decode_clip};
-pub use hotkey::GlobalKey;
+pub use hotkey::{GlobalKey, Note as HotkeyNote};
 pub use mic::{MicFeed, MicSettings, Microphone, SILENCE_DB, input_devices, output_devices};
 pub use queue::{Queue, QueuedTrack};
 pub use songbird_engine::SongbirdEngine;

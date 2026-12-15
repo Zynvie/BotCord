@@ -939,8 +939,11 @@ dependencies = [
 name = "botcord-voice"
 version = "0.1.0"
 dependencies = [
+ "ashpd",
+ "async-channel",
  "async-trait",
  "cpal",
+ "futures-lite",
  "reqwest",
  "songbird",
  "symphonia",

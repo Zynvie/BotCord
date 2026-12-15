@@ -206,6 +206,7 @@ pub fn render(recording: bool, record: impl Fn(bool, &mut App) + 'static, cx: &A
         .when(settings.push_to_talk, |this| {
             let key = settings.push_to_talk_key.clone();
             let hotkey_error = voice.and_then(|voice| voice.hotkey_error.clone()).filter(|_| key.is_some());
+            let hotkey_trigger = voice.and_then(|voice| voice.hotkey_trigger.clone()).filter(|_| key.is_some());
             this.child(
                 div()
                     .child(heading("SHORTCUT", cx))
@@ -250,7 +251,35 @@ pub fn render(recording: bool, record: impl Fn(bool, &mut App) + 'static, cx: &A
                                     .child(if recording { "Stop Recording" } else if key.is_some() { "Edit Keybind" } else { "Record Keybind" }),
                             ),
                     )
-                    .when_some(hotkey_error, |this, error| this.child(div().mt(px(8.)).text_size(px(13.)).text_color(c.warning).child(error))),
+                    .when_some(hotkey_error, |this, error| this.child(div().mt(px(8.)).text_size(px(13.)).text_color(c.warning).child(error)))
+                    .when_some(hotkey_trigger, |this, (trigger, configurable)| {
+                        let said = if trigger.is_empty() { "Your desktop hasn't given this shortcut a key yet.".to_string() } else { format!("Your desktop sets it off with {trigger}.") };
+                        this.child(
+                            div()
+                                .mt(px(8.))
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .text_size(px(13.))
+                                .text_color(c.text_muted)
+                                .child(said)
+                                .when(configurable, |this| {
+                                    this.child(
+                                        div()
+                                            .id("configure-shortcut")
+                                            .text_color(c.link)
+                                            .cursor_pointer()
+                                            .hover(|style| style.underline())
+                                            .on_click(|_, _, cx| {
+                                                if let Some(voice) = cx.try_global::<AppVoice>() {
+                                                    voice.0.read(cx).configure_hotkey();
+                                                }
+                                            })
+                                            .child("Change in System Settings"),
+                                    )
+                                }),
+                        )
+                    }),
             )
             .child(
                 div()

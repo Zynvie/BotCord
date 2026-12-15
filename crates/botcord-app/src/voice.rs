@@ -4,7 +4,7 @@
 use std::{collections::{HashMap, HashSet}, path::PathBuf, sync::Arc, time::{Duration, Instant}};
 
 use botcord_core::session;
-use botcord_voice::{Connection, ConnectionInfo, GlobalKey, MicSettings, Microphone, Clip, Queue, SharedEngine, Source, SongbirdEngine, Speaker, VoiceEvent};
+use botcord_voice::{Connection, ConnectionInfo, GlobalKey, HotkeyNote, MicSettings, Microphone, Clip, Queue, SharedEngine, Source, SongbirdEngine, Speaker, VoiceEvent};
 use gpui_kit::*;
 use twilight_model::id::{Id, marker::UserMarker};
 
@@ -61,9 +61,12 @@ pub struct VoiceModel {
     pub speaker_error: Option<SharedString>,
     deafened: bool,
     /// Watches the push-to-talk key outside BotCord, by its name.
-    hotkey: Option<(String, GlobalKey)>,
+    hotkey: Option<(String, GlobalKey, Task<()>)>,
     /// Why the push-to-talk key works only while BotCord is focused.
     pub hotkey_error: Option<SharedString>,
+    /// What the desktop set the key off with, where it was registered
+    /// with the desktop (Wayland), and whether it can change that.
+    pub hotkey_trigger: Option<(SharedString, bool)>,
     /// Speakers opened just to hear a sound, out of a call.
     clip_speaker: Option<Task<()>>,
 }
@@ -127,6 +130,7 @@ impl VoiceModel {
             deafened: false,
             hotkey: None,
             hotkey_error: None,
+            hotkey_trigger: None,
             clip_speaker: None,
         }
     }
@@ -174,14 +178,35 @@ impl VoiceModel {
             self.hotkey = None;
             return;
         };
-        if self.hotkey.as_ref().is_some_and(|(watched, _)| *watched == key) {
+        if self.hotkey.as_ref().is_some_and(|(watched, ..)| *watched == key) {
             return;
         }
         self.hotkey = None;
+        self.hotkey_trigger = None;
         let Some(mic) = &self.mic else { return };
-        match GlobalKey::watch(&key, mic.presser()) {
+        let (notes, mut noted) = futures::channel::mpsc::unbounded();
+        let on_note = move |note| drop(notes.unbounded_send(note));
+        match GlobalKey::watch(&key, botcord_core::APP_ID, mic.presser(), on_note) {
             Ok(watch) => {
-                self.hotkey = Some((key, watch));
+                let listen = cx.spawn(async move |this, cx| {
+                    use futures::StreamExt;
+                    while let Some(note) = noted.next().await {
+                        let Ok(()) = this.update(cx, |this, cx| {
+                            match note {
+                                HotkeyNote::Bound { trigger, configurable } => {
+                                    this.hotkey_trigger = Some((trigger.into(), configurable));
+                                    this.hotkey_error = None;
+                                }
+                                HotkeyNote::Failed(error) => {
+                                    this.hotkey_trigger = None;
+                                    this.hotkey_error = Some(error.into());
+                                }
+                            }
+                            cx.notify();
+                        }) else { break };
+                    }
+                });
+                self.hotkey = Some((key, watch, listen));
                 self.hotkey_error = None;
             }
             Err(error) => {
@@ -190,6 +215,14 @@ impl VoiceModel {
             }
         }
         cx.notify();
+    }
+
+    /// Asks the desktop to show its settings for the push-to-talk
+    /// shortcut, where it was registered with the desktop.
+    pub fn configure_hotkey(&self) {
+        if let Some((_, watch, _)) = &self.hotkey {
+            watch.configure();
+        }
     }
 
     /// Opens the speakers in a call, and again on another device.
