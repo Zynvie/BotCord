@@ -13,7 +13,7 @@ use crate::TrackInfo;
 pub const USER_AGENT: &str = "Mozilla/5.0 (X11; Linux x86_64)";
 
 /// How many YouTube results are weighed for each song.
-const CANDIDATES: usize = 6;
+const CANDIDATES: usize = 10;
 
 /// A song from Spotify.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -107,13 +107,20 @@ struct Candidate {
 
 /// Words that mark a different take on a song, unless Spotify's title
 /// has them too.
-const OTHER_TAKES: [&str; 14] = ["live", "cover", "remix", "sped up", "slowed", "nightcore", "karaoke", "8d", "instrumental", "reverb", "432hz", "acoustic", "mashup", "extended"];
+const OTHER_TAKES: [&str; 19] = ["live", "cover", "remix", "sped up", "slowed", "nightcore", "karaoke", "8d", "instrumental", "reverb", "432hz", "acoustic", "mashup", "extended", "clean", "loop", "1 hour", "bass boosted", "reaction"];
+
+/// Letters and digits only, lowercase, so "Official Arctic Monkeys" holds "arcticmonkeys".
+fn squashed(text: &str) -> String {
+    text.chars().filter(|c| c.is_alphanumeric()).flat_map(char::to_lowercase).collect()
+}
 
 /// How far `candidate` is from `song`; lower is closer.
 fn distance(song: &Song, candidate: &Candidate) -> f64 {
     let wanted = song.info.duration.map(|duration| duration.as_secs_f64());
+    // YouTube rounds lengths and uploads gain a second or two, so those
+    // don't count against an official upload.
     let mut score = match (wanted, candidate.seconds) {
-        (Some(wanted), Some(seconds)) => (seconds - wanted).abs(),
+        (Some(wanted), Some(seconds)) => ((seconds - wanted).abs() - 2.).max(0.),
         _ => 30.,
     };
     let title = candidate.title.to_lowercase();
@@ -124,10 +131,16 @@ fn distance(song: &Song, candidate: &Candidate) -> f64 {
             score += 120.;
         }
     }
-    // YouTube's own copies of releases, and uploads called audio, are the
-    // record as it is, without a video's intro.
-    if candidate.channel.ends_with(" - Topic") || title.contains("audio") {
-        score -= 4.;
+    // YouTube's own copies of releases, and the artist's own channel, have
+    // the record as released rather than someone's reupload.
+    let channel = squashed(&candidate.channel);
+    let artist = song.artist.as_deref().map(squashed).unwrap_or_default();
+    if candidate.channel.ends_with(" - Topic") || (!artist.is_empty() && channel.contains(&artist)) || channel.ends_with("vevo") {
+        score -= 6.;
+    }
+    // Uploads called audio are the record without a video's intro.
+    if title.contains("audio") {
+        score -= 3.;
     }
     score
 }
@@ -183,6 +196,16 @@ mod tests {
         // A live take wins when that's what was asked for.
         assert_eq!(pick(&song("Like a Prayer - Live", 341), &results).as_deref(), Some("live"));
         assert_eq!(song("Rio - 2009 Remaster", 337).search(), "Madonna - Rio");
+    }
+
+    #[test]
+    fn prefers_the_artist() {
+        let mut song = song("HUMBLE.", 177);
+        song.artist = Some("Kendrick Lamar".into());
+        let mut official = candidate("official", "Kendrick Lamar - HUMBLE.", 178.);
+        official.channel = "Kendrick Lamar".into();
+        let results = [candidate("lyrics", "Kendrick Lamar - HUMBLE. [Lyrics]", 178.), candidate("clean", "HUMBLE. - Kendrick Lamar | Lyrics Video (Clean Version)", 177.), official];
+        assert_eq!(pick(&song, &results).as_deref(), Some("official"));
     }
 
     #[test]
