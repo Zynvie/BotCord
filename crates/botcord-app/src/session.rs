@@ -166,6 +166,15 @@ pub struct RawEvent {
 
 impl EventEmitter<RawEvent> for SessionModel {}
 
+/// Someone became interested in a scheduled event, or stopped being: its
+/// ID, and 1 or -1.
+pub struct EventInterest {
+    pub event: u64,
+    pub change: i64,
+}
+
+impl EventEmitter<EventInterest> for SessionModel {}
+
 impl SessionModel {
     /// Connects with `source` if given, else with the saved account if there
     /// is one, else starts logged out.
@@ -1131,6 +1140,11 @@ impl SessionModel {
     fn handle_gateway(&mut self, event: Event, cx: &mut Context<Self>) {
         if let Some(guild) = members_changed(&event, self.intents) {
             cx.emit(MembersChanged(guild));
+        }
+        match &event {
+            Event::GuildScheduledEventUserAdd(add) => cx.emit(EventInterest { event: add.guild_scheduled_event_id.get(), change: 1 }),
+            Event::GuildScheduledEventUserRemove(remove) => cx.emit(EventInterest { event: remove.guild_scheduled_event_id.get(), change: -1 }),
+            _ => {}
         }
         let me = match &self.status {
             Status::Ready(user) => Some(Id::new(user.id)),

@@ -22,6 +22,7 @@ pub mod expressions;
 pub mod integrations;
 pub mod dms;
 pub mod emoji;
+pub mod events;
 pub mod embeds;
 pub mod guilds;
 pub mod markdown;

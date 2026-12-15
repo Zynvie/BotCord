@@ -57,7 +57,8 @@ const BASE_INTENTS: Intents = Intents::GUILDS
     .union(Intents::DIRECT_MESSAGE_TYPING)
     .union(Intents::GUILD_MESSAGE_POLLS)
     .union(Intents::DIRECT_MESSAGE_POLLS)
-    .union(Intents::GUILD_VOICE_STATES);
+    .union(Intents::GUILD_VOICE_STATES)
+    .union(Intents::GUILD_SCHEDULED_EVENTS);
 
 /// The intents Discord only gives a bot once they're turned on for it in the
 /// Developer Portal. BotCord asks for those it has and works without the rest.

@@ -66,6 +66,10 @@ impl RenderOnce for ChannelSidebar {
         };
 
         let mut rows: Vec<AnyElement> = Vec::new();
+        // Like Discord, events sit above the channels.
+        if let Some(guild) = model.selected_guild {
+            rows.push(events_row(guild, self.session.clone(), cx).into_any_element());
+        }
         for group in groups {
             let is_collapsed = group.category.as_ref().is_some_and(|category| collapsed.contains(&category.id));
             if let Some(category) = &group.category {
@@ -156,6 +160,55 @@ impl RenderOnce for ChannelSidebar {
             )
             .into_any_element()
     }
+}
+
+/// Opens the server's events, with how many there are, and what's on now.
+fn events_row(guild: Id<GuildMarker>, session: Entity<SessionModel>, cx: &App) -> impl IntoElement {
+    let c = cx.colors();
+    let (count, live) = super::events::count(&session, guild, cx);
+    div()
+        .id("events-row")
+        .mb_2()
+        .flex()
+        .flex_col()
+        .rounded(px(6.))
+        .cursor_pointer()
+        .text_color(c.text_muted)
+        .hover(|style| style.bg(c.hover).text_color(c.text))
+        .on_click(move |_, window, cx| super::events::open(guild, window, cx))
+        .child(
+            div()
+                .h(px(34.))
+                .px_2()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(Icon::new(IconName::CalendarDays).size(px(20.)))
+                .child(div().flex_1().font_weight(FontWeight::MEDIUM).child(match count {
+                    0 => "Events".to_owned(),
+                    1 => "1 Event".to_owned(),
+                    count => format!("{count} Events"),
+                })),
+        )
+        .when_some(live, |this, name| {
+            this.child(
+                div()
+                    .mx_2()
+                    .mb_2()
+                    .px_2()
+                    .py_1()
+                    .rounded(px(6.))
+                    .bg(c.success.opacity(0.15))
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .text_size(px(13.))
+                    .child(Icon::new(IconName::RadioTower).size(px(14.)).text_color(c.success))
+                    .child(div().flex_1().min_w_0().truncate().text_color(c.text).child(name))
+                    .child(div().text_size(px(11.)).font_weight(FontWeight::BOLD).text_color(c.success).child("LIVE")),
+            )
+        })
+        .child(div().h(px(1.)).mx_2().bg(c.border))
 }
 
 /// The home screen's sidebar: the bot's DMs, newest first.
