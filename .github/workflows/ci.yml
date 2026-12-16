@@ -26,6 +26,7 @@ jobs:
         with:
           name: botcord-linux-x86_64
           path: target/release/botcord
+          retention-days: 1
 
   windows:
     runs-on: windows-latest
