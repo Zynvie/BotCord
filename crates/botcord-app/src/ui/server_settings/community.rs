@@ -34,34 +34,38 @@ pub(super) struct CommunityPage {
     /// Makes new IDs differ when made in the same millisecond.
     nonce: u64,
     /// What's open for editing, by ID so it stays put as things move.
-    editing: Option<Editing>,
+    pub(super) editing: Option<Editing>,
     answer_title: Entity<InputState>,
     answer_note: Entity<InputState>,
     question_title: Entity<InputState>,
-    emoji_search: Entity<InputState>,
+    pub(super) emoji_search: Entity<InputState>,
     /// The emoji choices are showing, for the answer being edited.
-    choosing_emoji: bool,
+    pub(super) choosing_emoji: bool,
 }
 
 #[derive(Clone, PartialEq, Eq)]
-enum Editing {
+pub(super) enum Editing {
     Answer { prompt: String, option: String },
     Question(String),
     /// Choosing the emoji of the welcome channel with this ID.
     WelcomeEmoji(String),
+    /// Choosing a forum's default reaction.
+    ForumReaction,
+    /// Choosing the emoji of a forum's tag, by its place.
+    ForumTag(usize),
 }
 
 /// An emoji as onboarding and the welcome screen keep it: a server emoji's
 /// ID, its name, and whether it moves.
 #[derive(Clone)]
-struct Chosen {
-    id: Option<String>,
-    name: String,
-    animated: bool,
+pub(super) struct Chosen {
+    pub(super) id: Option<String>,
+    pub(super) name: String,
+    pub(super) animated: bool,
 }
 
 /// Draws a chosen emoji: a server emoji's picture, or a Unicode one's.
-fn emoji_view(id: Option<&str>, name: Option<&str>, animated: bool, side: Pixels) -> Option<AnyElement> {
+pub(super) fn emoji_view(id: Option<&str>, name: Option<&str>, animated: bool, side: Pixels) -> Option<AnyElement> {
     let picture = match id.and_then(|id| id.parse::<u64>().ok()) {
         Some(id) => Some(messages::emoji_url(id, animated, 64).into()),
         None => assets::twemoji(name?),
@@ -430,7 +434,7 @@ impl ServerSettings {
     }
 
     /// Puts `chosen` on whatever's choosing an emoji, or takes it off with none.
-    fn choose_emoji(&mut self, chosen: Option<Chosen>, cx: &mut Context<Self>) {
+    pub(super) fn choose_emoji(&mut self, chosen: Option<Chosen>, cx: &mut Context<Self>) {
         match self.community.editing.clone() {
             Some(Editing::Answer { prompt, option }) => {
                 self.edit_answer_with(&prompt, &option, cx, |option| {
@@ -448,6 +452,14 @@ impl ServerSettings {
                 }
                 self.community.editing = None;
             }
+            Some(Editing::ForumReaction) => {
+                self.channel_values(cx, |values| values.set_reaction(chosen.as_ref()));
+                self.community.editing = None;
+            }
+            Some(Editing::ForumTag(ix)) => {
+                self.channel_values(cx, |values| values.set_tag_emoji(ix, chosen.as_ref()));
+                self.community.choosing_emoji = false;
+            }
             _ => {}
         }
         self.error = None;
@@ -455,7 +467,7 @@ impl ServerSettings {
     }
 
     /// The emoji search and its choices.
-    fn render_emoji_choices(&self, guild: Id<GuildMarker>, has_emoji: bool, cx: &mut Context<Self>) -> AnyElement {
+    pub(super) fn render_emoji_choices(&self, guild: Id<GuildMarker>, has_emoji: bool, cx: &mut Context<Self>) -> AnyElement {
         let c = cx.colors();
         let choices = self.emoji_choices(guild, cx);
         let searched = !self.community.emoji_search.read(cx).value().trim().is_empty();

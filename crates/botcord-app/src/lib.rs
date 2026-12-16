@@ -1,6 +1,8 @@
 //! The BotCord desktop app. `main.rs` just calls [`run`].
 
 mod assets;
+mod code;
+mod keybinds;
 mod log;
 mod lottie;
 mod messages;
@@ -49,10 +51,12 @@ pub fn run(options: RunOptions) {
             theme::apply_to_components(&colors, cx);
             cx.set_global(colors);
             settings::AppSettings::load(cx);
+            settings::AppSettings::apply_theme(cx);
             if let Some(dir) = botcord_core::config_dir() {
                 botcord_voice::spotify_account::init(dir.join("spotify"));
                 botcord_core::session::runtime().spawn(botcord_voice::spotify_account::warm());
             }
+            code::warm();
             cx.set_global(voice_engine.clone().map_or_else(voice::VoiceEngine::songbird, voice::VoiceEngine));
             ui::devtools::init(cx);
 

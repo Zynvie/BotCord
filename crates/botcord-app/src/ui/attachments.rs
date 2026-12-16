@@ -342,6 +342,24 @@ pub(super) fn file_card(message: &ChatMessage, ix: usize, attachment: &Attachmen
         RichText::new(SharedString::from(format!("file-{}-{ix}", message.id))).link(&attachment.name, attachment.url.clone()).into_any_element()
     };
     let size = embeds::format_size(attachment.size);
+    // How far the message's files are, for the bar under the name.
+    let progress = sending.then(|| botcord_core::upload::progress(message.id.get())).flatten();
+    let status = match progress {
+        Some((sent, total)) if sent >= total && total > 0 => format!("Processing… {size}"),
+        Some((sent, total)) => format!("Uploading… {}%  ·  {size}", sent * 100 / total.max(1)),
+        None if sending => format!("Sending… {size}"),
+        None => size,
+    };
+    let bar = progress.map(|(sent, total)| {
+        let fraction = if total == 0 { 0. } else { sent as f32 / total as f32 };
+        div()
+            .mt(px(6.))
+            .h(px(4.))
+            .w_full()
+            .rounded(px(2.))
+            .bg(c.border)
+            .child(div().h_full().rounded(px(2.)).bg(c.accent).w(relative(fraction.clamp(0., 1.))))
+    });
     div()
         .flex()
         .items_center()
@@ -359,7 +377,8 @@ pub(super) fn file_card(message: &ChatMessage, ix: usize, attachment: &Attachmen
                 .flex_1()
                 .min_w_0()
                 .child(div().truncate().text_size(px(16.)).child(name))
-                .child(div().text_size(px(12.)).text_color(c.text_muted).child(if sending { format!("Sending… {size}") } else { size })),
+                .children(bar)
+                .child(div().mt(px(2.)).text_size(px(12.)).text_color(c.text_muted).child(status)),
         )
         .when(!sending, |this| this.child(
             div()

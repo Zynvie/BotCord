@@ -14,6 +14,7 @@ mod overview;
 mod people;
 mod roles;
 mod safety;
+mod templates;
 
 use std::{
     cell::{Cell, RefCell},
@@ -57,6 +58,7 @@ pub enum Section {
     Members,
     Invites,
     Widget,
+    Template,
     Emoji,
     Stickers,
     Soundboard,
@@ -82,6 +84,7 @@ impl Section {
             Self::Members => "Members",
             Self::Invites => "Invites",
             Self::Widget => "Widget",
+            Self::Template => "Server Template",
             Self::Emoji => "Emoji",
             Self::Stickers => "Stickers",
             Self::Soundboard => "Soundboard",
@@ -107,6 +110,7 @@ impl Section {
             Self::Members => IconName::Users,
             Self::Invites => IconName::Mail,
             Self::Widget => IconName::LayoutDashboard,
+            Self::Template => IconName::LayoutTemplate,
             Self::Emoji => IconName::FaceSlightlySmiling,
             Self::Stickers => IconName::Sticker,
             Self::Soundboard => IconName::AudioLines,
@@ -131,7 +135,7 @@ impl Section {
             Self::Members | Self::BotProfile => Permissions::empty(),
             Self::Onboarding => Permissions::MANAGE_GUILD | Permissions::MANAGE_ROLES,
             Self::WelcomeScreen => Permissions::MANAGE_GUILD,
-            Self::Invites | Self::Widget | Self::SafetySetup | Self::AutoMod => Permissions::MANAGE_GUILD,
+            Self::Invites | Self::Widget | Self::Template | Self::SafetySetup | Self::AutoMod => Permissions::MANAGE_GUILD,
             Self::Integrations | Self::ChannelIntegrations => Permissions::MANAGE_WEBHOOKS,
             Self::Emoji | Self::Stickers | Self::Soundboard => Permissions::CREATE_GUILD_EXPRESSIONS,
         }
@@ -148,7 +152,7 @@ impl Section {
             Self::Members | Self::BotProfile => "",
             Self::Onboarding => "Manage Server and Manage Roles",
             Self::WelcomeScreen => "Manage Server",
-            Self::Invites | Self::Widget | Self::SafetySetup | Self::AutoMod => "Manage Server",
+            Self::Invites | Self::Widget | Self::Template | Self::SafetySetup | Self::AutoMod => "Manage Server",
             Self::Integrations | Self::ChannelIntegrations => "Manage Webhooks",
             Self::Emoji | Self::Stickers | Self::Soundboard => "Create Expressions",
         }
@@ -157,7 +161,7 @@ impl Section {
 
 /// The groups of the nav, as Discord groups them.
 const GROUPS: &[(Option<&str>, &[Section])] = &[
-    (None, &[Section::Overview, Section::Roles, Section::Emoji, Section::Stickers, Section::Soundboard, Section::Widget, Section::BotProfile]),
+    (None, &[Section::Overview, Section::Roles, Section::Emoji, Section::Stickers, Section::Soundboard, Section::Widget, Section::Template, Section::BotProfile]),
     (Some("Community"), &[Section::Onboarding, Section::WelcomeScreen]),
     (Some("Apps"), &[Section::Integrations]),
     (Some("Moderation"), &[Section::SafetySetup, Section::AutoMod, Section::AuditLog, Section::Bans]),
@@ -236,6 +240,9 @@ pub struct ServerSettings {
     community: community::CommunityPage,
     /// The server's invites, None until they come in.
     server_invites: Option<Vec<botcord_core::channel_settings::Invite>>,
+    /// What's paused in the server, None until it comes in.
+    incidents: Option<botcord_core::templates::Incidents>,
+    template: templates::TemplatePage,
     /// Where each dropdown was drawn, so its menu opens under it.
     selects: RefCell<HashMap<&'static str, Spot>>,
     _watch: Vec<Subscription>,
@@ -277,6 +284,8 @@ impl ServerSettings {
             profile: bot_profile::ProfilePage::new(window, cx),
             community: community::CommunityPage::new(window, cx),
             server_invites: None,
+            incidents: None,
+            template: templates::TemplatePage::new(window, cx),
             channel: None,
             session,
             guild: None,
@@ -296,6 +305,7 @@ impl ServerSettings {
         self.channel = Some(channel);
         self.section = Section::ChannelOverview;
         self.clear_state();
+        self.stop_forum_editing();
         self.channel_page.clear();
         self.channel_page.load(channel, &self.session, window, cx);
         window.focus(&self.focus, cx);
@@ -365,6 +375,7 @@ impl ServerSettings {
                 Section::Soundboard => self.sounds.clear(),
                 Section::Invites => self.load_server_invites(window, cx),
                 Section::Widget => self.load_widget(window, cx),
+                Section::Template => self.load_templates(window, cx),
                 Section::SafetySetup => self.load_safety(cx),
                 Section::AutoMod => self.load_rules(window, cx),
                 Section::Integrations => self.load_integrations(window, cx),
@@ -379,6 +390,8 @@ impl ServerSettings {
     /// Whether the bot can change what `section` shows.
     fn allowed(&self, section: Section, cx: &App) -> bool {
         match section {
+            // A thread's settings need Manage Threads instead.
+            Section::ChannelOverview if self.in_thread(cx) => self.channel_can(Permissions::MANAGE_THREADS, cx),
             Section::ChannelOverview | Section::ChannelPermissions | Section::ChannelInvites | Section::ChannelIntegrations => self.channel_can(section.needs(), cx),
             _ => self.powers(cx).is_some_and(|powers| powers.can(section.needs())),
         }
@@ -397,6 +410,7 @@ impl ServerSettings {
             Section::Roles => self.roles.dirty(guild, &self.session, cx),
             Section::AuditLog | Section::Bans | Section::ChannelInvites | Section::Members | Section::Invites | Section::Emoji | Section::Stickers | Section::Soundboard => false,
             Section::Widget => self.people.widget_dirty(),
+            Section::Template => false,
             Section::SafetySetup => self.safety.dirty(),
             Section::AutoMod | Section::Integrations | Section::ChannelIntegrations => false,
             Section::ChannelOverview => self.channel.is_some_and(|channel| self.channel_page.overview_dirty(channel, &self.session, cx)),
@@ -438,6 +452,7 @@ impl ServerSettings {
             }
             Section::AuditLog | Section::Bans | Section::ChannelInvites | Section::Members | Section::Invites | Section::Emoji | Section::Stickers | Section::Soundboard => {}
             Section::Widget => self.save_widget(window, cx),
+            Section::Template => {}
             Section::SafetySetup => self.save_safety(window, cx),
             Section::BotProfile => self.save_profile(window, cx),
             Section::Onboarding => self.save_onboarding(window, cx),
@@ -445,11 +460,19 @@ impl ServerSettings {
             Section::AutoMod | Section::Integrations | Section::ChannelIntegrations => {}
             Section::ChannelOverview | Section::ChannelPermissions => {
                 let Some(channel) = self.channel else { return };
+                if self.section == Section::ChannelOverview
+                    && let Some(problem) = self.channel_page.overview_problem()
+                {
+                    self.error = Some(problem.into());
+                    cx.notify();
+                    return;
+                }
                 let call = if self.section == Section::ChannelOverview { self.channel_page.save_overview(channel, &self.session, cx) } else { self.channel_page.save_permissions(channel, &self.session, cx) };
                 let Some(call) = call else { return };
                 self.saving = true;
                 self.run(call, move |this, _, window, cx| {
                     this.nag = false;
+                    this.stop_forum_editing();
                     this.channel_page.load(channel, &this.session, window, cx);
                 }, window, cx);
             }
@@ -466,6 +489,7 @@ impl ServerSettings {
             Section::Roles => self.roles.reset(guild, &self.session, window, cx),
             Section::AuditLog | Section::Bans | Section::ChannelInvites | Section::Members | Section::Invites | Section::Emoji | Section::Stickers | Section::Soundboard => {}
             Section::Widget => self.reset_widget(),
+            Section::Template => {}
             Section::SafetySetup => self.reset_safety(),
             Section::BotProfile => self.reset_profile(window, cx),
             Section::Onboarding => self.reset_onboarding(),
@@ -473,6 +497,7 @@ impl ServerSettings {
             Section::AutoMod | Section::Integrations | Section::ChannelIntegrations => {}
             Section::ChannelOverview | Section::ChannelPermissions => {
                 if let Some(channel) = self.channel {
+                    self.stop_forum_editing();
                     self.channel_page.load(channel, &self.session, window, cx);
                 }
             }
@@ -645,7 +670,9 @@ impl ServerSettings {
         let c = cx.colors();
         let mut items: Vec<AnyElement> = Vec::new();
         let in_channel = self.channel.is_some();
-        for (label, sections) in if in_channel { CHANNEL_GROUPS } else { GROUPS } {
+        // A thread only has its overview.
+        let thread_groups: &[(Option<&str>, &[Section])] = &[(None, &[Section::ChannelOverview])];
+        for (label, sections) in if self.in_thread(cx) { thread_groups } else if in_channel { CHANNEL_GROUPS } else { GROUPS } {
             if let Some(label) = label {
                 items.push(group_label(label, cx).into_any_element());
             }
@@ -662,7 +689,8 @@ impl ServerSettings {
             }
         }
         let (name, kind) = if in_channel { self.channel_name_label(cx) } else { (self.guild_name(cx), "Server Settings".into()) };
-        let can_delete = in_channel && self.channel_can(Permissions::MANAGE_CHANNELS, cx);
+        let thread = self.in_thread(cx);
+        let can_delete = in_channel && self.channel_can(if thread { Permissions::MANAGE_THREADS } else { Permissions::MANAGE_CHANNELS }, cx);
         div()
             .id("server-settings-nav")
             .w(px(248.))
@@ -695,7 +723,7 @@ impl ServerSettings {
                     })))
                 } else {
                     this.child(
-                        nav_button("channel-settings-delete", IconName::Trash, "Delete Channel", if can_delete { c.danger } else { c.text_muted }, c.hover)
+                        nav_button("channel-settings-delete", IconName::Trash, if thread { "Delete Thread" } else { "Delete Channel" }, if can_delete { c.danger } else { c.text_muted }, c.hover)
                             .when(!can_delete, |this| this.opacity(0.5))
                             .when(can_delete, |this| {
                                 this.on_click(cx.listener(|this, _, _, cx| {
@@ -726,6 +754,7 @@ impl ServerSettings {
             Section::Members => self.render_members(guild, cx).into_any_element(),
             Section::Invites => self.render_server_invites(guild, allowed, cx).into_any_element(),
             Section::Widget => self.render_widget(guild, allowed, cx).into_any_element(),
+            Section::Template => self.render_template(guild, allowed, cx).into_any_element(),
             Section::Emoji => self.render_emoji(guild, allowed, cx).into_any_element(),
             Section::Stickers => self.render_stickers(guild, allowed, cx).into_any_element(),
             Section::Soundboard => self.render_sounds(guild, allowed, cx).into_any_element(),

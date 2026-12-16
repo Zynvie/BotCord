@@ -81,6 +81,7 @@ impl ServerSettings {
             return;
         }
         self.run(channel_settings::guild_invites(&api, guild), |this, invites, _, _| this.server_invites = Some(invites), window, cx);
+        self.load_incidents(window, cx);
     }
 
     pub(super) fn load_widget(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -277,12 +278,14 @@ impl ServerSettings {
         let now_ms = messages::now_micros() / 1000;
         let rows: Vec<AnyElement> = invites.unwrap_or_default().into_iter().map(|invite| invite_row(invite, guild, &cache, now_ms, allowed, true, cx).into_any_element()).collect();
         let empty = rows.is_empty() && !loading && allowed;
+        let pauses = self.render_pauses(allowed, cx);
         let header = |text: &'static str| div().text_size(px(12.)).font_weight(FontWeight::BOLD).text_color(c.text_muted).child(text);
         div()
             .flex()
             .flex_col()
             .child(div().text_size(px(20.)).font_weight(FontWeight::SEMIBOLD).mb(px(8.)).child("Invites"))
             .child(div().mb(px(20.)).text_size(px(14.)).text_color(c.text_muted).child("Every active invite link to this server. Make new ones from a channel's settings."))
+            .child(pauses)
             .child(
                 div()
                     .px(px(12.))

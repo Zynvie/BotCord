@@ -17,12 +17,13 @@ use std::{cell::Cell, rc::Rc};
 use twilight_model::user::User;
 
 use super::DEVELOPER_PORTAL;
+use super::tooltip::{Tooltip, TooltipExt as _};
 use super::rich_text::RichText;
 use super::avatar::{Avatar, fallback_color};
 use crate::{
     session::{SessionModel, Status},
     settings::{AppSettings, DEV_BUILD},
-    theme::ActiveColors,
+    theme::{self, ActiveColors},
     zoom,
 };
 
@@ -33,19 +34,21 @@ enum Section {
     MyBot,
     Appearance,
     Voice,
+    Keybinds,
     Notifications,
     Advanced,
     About,
 }
 
 impl Section {
-    const ALL: [Self; 6] = [Self::MyBot, Self::Appearance, Self::Voice, Self::Notifications, Self::Advanced, Self::About];
+    const ALL: [Self; 7] = [Self::MyBot, Self::Appearance, Self::Voice, Self::Keybinds, Self::Notifications, Self::Advanced, Self::About];
 
     fn title(self) -> &'static str {
         match self {
             Self::MyBot => "My Bot",
             Self::Appearance => "Appearance",
             Self::Voice => "Voice & Audio",
+            Self::Keybinds => "Keybinds",
             Self::Notifications => "Notifications",
             Self::Advanced => "Advanced",
             Self::About => "About BotCord",
@@ -57,6 +60,7 @@ impl Section {
             Self::MyBot => IconName::Bot,
             Self::Appearance => IconName::Palette,
             Self::Voice => IconName::Mic,
+            Self::Keybinds => IconName::Keyboard,
             Self::Notifications => IconName::Bell,
             Self::Advanced => IconName::CodeXml,
             Self::About => IconName::Info,
@@ -67,8 +71,9 @@ impl Section {
     fn keywords(self) -> &'static str {
         match self {
             Self::MyBot => "account profile username user id intents presence members message content",
-            Self::Appearance => "zoom scale size interface bigger smaller",
-            Self::Voice => "microphone mic speakers headphones input output device volume push talk ptt sensitivity voice activity",
+            Self::Appearance => "zoom scale size interface bigger smaller theme dark onyx color gradient",
+            Self::Voice => "microphone mic speakers headphones input output device volume push talk ptt sensitivity voice activity noise suppression",
+            Self::Keybinds => "keyboard shortcut hotkey keybind mute deafen push talk global",
             Self::Notifications => "desktop notification mention ping dm mute alert",
             Self::Advanced => "developer mode devtools console gateway api debug",
             Self::About => "version build platform github source",
@@ -103,6 +108,8 @@ pub struct SettingsModal {
     zoom_track: Rc<Cell<Bounds<Pixels>>>,
     /// The next key pressed becomes the push-to-talk shortcut.
     recording_key: bool,
+    /// The next key pressed becomes this keybind, on the Keybinds page.
+    recording_bind: Option<super::keybind_settings::Bind>,
     /// The microphone's level is showing, so it's open.
     testing_mic: bool,
     _subscriptions: Vec<Subscription>,
@@ -144,6 +151,7 @@ impl SettingsModal {
             zoom_drag: None,
             zoom_track: Rc::default(),
             recording_key: false,
+            recording_bind: None,
             testing_mic: false,
             _subscriptions: subscriptions,
         }
@@ -239,6 +247,15 @@ impl Render for SettingsModal {
             .occlude()
             .track_focus(&self.focus)
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                if let Some(bind) = this.recording_bind.take() {
+                    let key = event.keystroke.key.clone();
+                    if key != "escape" {
+                        bind.set(Some(key), cx);
+                    }
+                    cx.notify();
+                    cx.stop_propagation();
+                    return;
+                }
                 if this.recording_key {
                     this.recording_key = false;
                     let key = event.keystroke.key.clone();
@@ -288,7 +305,7 @@ impl SettingsModal {
             items.push(label("Bot Settings").into_any_element());
             items.push(self.nav_item(Section::MyBot, cx).into_any_element());
         }
-        let app_sections = [Section::Appearance, Section::Voice, Section::Notifications, Section::Advanced, Section::About];
+        let app_sections = [Section::Appearance, Section::Voice, Section::Keybinds, Section::Notifications, Section::Advanced, Section::About];
         if app_sections.into_iter().any(shown) {
             items.push(label("App Settings").into_any_element());
         }
@@ -369,6 +386,7 @@ impl SettingsModal {
         .when(selected, |this| this.bg(c.selected))
         .on_click(cx.listener(move |this, _, _, cx| {
             this.section = section;
+            this.recording_bind = None;
             cx.notify();
         }))
     }
@@ -388,6 +406,17 @@ impl SettingsModal {
                     .ok();
                 };
                 super::voice_settings::render(self.recording_key, record, cx).into_any_element()
+            }
+            Section::Keybinds => {
+                let this = cx.entity().downgrade();
+                let record = move |bind, cx: &mut App| {
+                    this.update(cx, |this, cx| {
+                        this.recording_bind = bind;
+                        cx.notify();
+                    })
+                    .ok();
+                };
+                super::keybind_settings::render(self.recording_bind, record, cx).into_any_element()
             }
             Section::Notifications => render_notifications(cx).into_any_element(),
             Section::Advanced => self.render_advanced(cx).into_any_element(),
@@ -617,7 +646,8 @@ impl SettingsModal {
         div()
             .flex()
             .flex_col()
-            .child(div().text_size(px(16.)).font_weight(FontWeight::MEDIUM).child("Zoom Level"))
+            .child(self.render_themes(cx))
+            .child(div().mt(px(32.)).text_size(px(16.)).font_weight(FontWeight::MEDIUM).child("Zoom Level"))
             .child(
                 div()
                     .mt(px(6.))
@@ -627,6 +657,102 @@ impl SettingsModal {
                     .child("Adjust the size of the interface. You can also change this with Ctrl +/-, and Ctrl 0 puts it back to 100."),
             )
             .child(self.zoom_slider(cx))
+    }
+
+    /// Discord's theme circles: Dark and Onyx, then the color themes and a
+    /// custom gradient.
+    fn render_themes(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let c = cx.colors();
+        let (current, custom) = AppSettings::theme(cx);
+        let [top, bottom] = custom.unwrap_or([0x5348ca, 0x140730]);
+        let circle = |id: &'static str, name: &'static str, fill: Fill, picked: bool| {
+            let value = if id == "dark" { "" } else { id };
+            div()
+                .id(id)
+                .size(px(52.))
+                .flex_none()
+                .relative()
+                .rounded_full()
+                .bg(fill)
+                .border_2()
+                .border_color(if picked { c.accent } else { c.border })
+                .cursor_pointer()
+                .hover(|style| style.border_color(if picked { c.accent } else { c.text_muted }))
+                .when(picked, |this| {
+                    this.child(
+                        div()
+                            .absolute()
+                            .top(px(-4.))
+                            .right(px(-4.))
+                            .size(px(20.))
+                            .rounded_full()
+                            .bg(c.accent)
+                            .border_2()
+                            .border_color(c.sidebar)
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(Icon::new(IconName::Check).size(px(11.)).text_color(white())),
+                    )
+                })
+                .on_click(move |_, _, cx| AppSettings::set_theme(value, (value == "custom").then_some([top, bottom]), cx))
+                .with_tooltip(SharedString::from(format!("theme-tip-{id}")), Tooltip::text(name))
+        };
+        let gradient = |from: u32, to: u32| -> Fill { linear_gradient(180., linear_color_stop(rgb(from), 0.), linear_color_stop(rgb(to), 1.)).into() };
+        let heading = |text: &'static str| div().text_size(px(16.)).font_weight(FontWeight::MEDIUM).child(text);
+        let note = |text: &'static str| div().mt(px(6.)).text_size(px(14.)).line_height(px(20.)).text_color(c.text_muted).child(text);
+        let picker = |id: &'static str, color: u32, top_side: bool| {
+            div()
+                .id(id)
+                .h(px(36.))
+                .px(px(10.))
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .rounded(px(8.))
+                .border_1()
+                .border_color(c.border)
+                .cursor_pointer()
+                .hover(|style| style.bg(c.hover))
+                .child(div().size(px(18.)).rounded(px(4.)).bg(rgb(color)))
+                .child(format!("{} #{color:06X}", if top_side { "Top" } else { "Bottom" }))
+                .on_click(move |event, window, cx| {
+                    super::color_picker::open(
+                        event.position() + point(px(0.), px(12.)),
+                        Some(color),
+                        move |color, _, cx| {
+                            let [top, bottom] = AppSettings::theme(cx).1.unwrap_or([0x5348ca, 0x140730]);
+                            AppSettings::set_theme("custom", Some(if top_side { [color, bottom] } else { [top, color] }), cx);
+                        },
+                        window,
+                        cx,
+                    );
+                })
+        };
+        div()
+            .flex()
+            .flex_col()
+            .child(heading("Theme"))
+            .child(note("BotCord only comes in dark. Onyx is the darkest."))
+            .child(
+                div()
+                    .mt(px(14.))
+                    .flex()
+                    .gap(px(14.))
+                    .child(circle("dark", "Dark", rgb(0x1d1d22).into(), current.is_empty()))
+                    .child(circle("onyx", "Onyx", rgb(0x050506).into(), current == "onyx")),
+            )
+            .child(div().mt(px(28.)).child(heading("Color Themes")))
+            .child(note("Discord's dark color themes, drawn behind the whole window."))
+            .child(div().mt(px(14.)).flex().flex_wrap().gap(px(14.)).children(theme::PRESETS.iter().map(|preset| circle(preset.id, preset.name, gradient(preset.from, preset.to), current == preset.id))).child(circle(
+                "custom",
+                "Custom",
+                gradient(top, bottom),
+                current == "custom",
+            )))
+            .when(current == "custom", |this| {
+                this.child(div().mt(px(14.)).flex().gap(px(10.)).text_size(px(14.)).child(picker("custom-top", top, true)).child(picker("custom-bottom", bottom, false)))
+            })
     }
 
     /// Discord's zoom slider: a mark for each step with its number above,

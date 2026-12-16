@@ -19,6 +19,41 @@ use crate::theme::ActiveColors;
 /// The bar down a quote's left side.
 const QUOTE_BAR: u32 = 0x4e5058;
 
+/// Code colors, like Discord's dark theme.
+fn code_color(kind: crate::code::Kind) -> (u32, bool) {
+    use crate::code::Kind;
+    match kind {
+        Kind::Keyword => (0xc678dd, false),
+        Kind::Text => (0x98c379, false),
+        Kind::Comment => (0x7f848e, true),
+        Kind::Number => (0xd19a66, false),
+        Kind::Function => (0x61afef, false),
+        Kind::Type => (0xe5c07b, false),
+        Kind::Tag => (0xe06c75, false),
+        Kind::Attribute => (0xd19a66, false),
+        Kind::Operator => (0x56b6c2, false),
+    }
+}
+
+/// `code` with its pieces colored; the rest is plain.
+fn colored_code(id: SharedString, code: &str, pieces: &[(std::ops::Range<usize>, crate::code::Kind)]) -> RichText {
+    let mut text = RichText::new(id);
+    let mut at = 0;
+    for (range, kind) in pieces {
+        if range.start > at {
+            text = text.text(&code[at..range.start]);
+        }
+        let (color, italic) = code_color(*kind);
+        let style = HighlightStyle { color: Some(rgb(color).into()), font_style: italic.then_some(FontStyle::Italic), ..Default::default() };
+        text = text.span(&code[range.clone()], style);
+        at = range.end;
+    }
+    if at < code.len() {
+        text = text.text(&code[at..]);
+    }
+    text
+}
+
 /// `text` with its markdown, and "(edited)" after it if it was edited.
 pub(super) fn markdown(
     id: SharedString,
@@ -117,7 +152,11 @@ impl Draw<'_> {
                     .child(div().flex_none().w(px(4.)).rounded(px(4.)).bg(rgb(QUOTE_BAR)))
                     .child(div().flex_1().min_w_0().pl(px(12.)).flex().flex_col().gap(px(2.)).children(self.blocks(&key, inner, depth, tail, cx)))
                     .into_any_element(),
-                Block::Code { code, .. } => {
+                Block::Code { language, code } => {
+                    let text: AnyElement = match language.and_then(|language| crate::code::highlight(language, code)) {
+                        Some(pieces) => colored_code(key.clone(), code, &pieces).into_any_element(),
+                        None => code.to_string().into_any_element(),
+                    };
                     let element = div()
                         .my(px(2.))
                         .w_full()
@@ -129,7 +168,7 @@ impl Draw<'_> {
                         .font_family(cx.theme().mono_font_family.clone())
                         .text_size(px(14.))
                         .line_height(px(18.))
-                        .child(code.to_string())
+                        .child(text)
                         .into_any_element();
                     out.push(element);
                     if let Some(style) = tail {

@@ -415,6 +415,29 @@ impl MessageStore {
         };
         let (content, reply, uploads, stickers) = content;
         let generation = self.generation;
+        if !uploads.is_empty() {
+            // Redraws now and then so the progress bar moves.
+            cx.spawn(async move |this, cx| loop {
+                cx.background_executor().timer(std::time::Duration::from_millis(100)).await;
+                let going = this
+                    .update(cx, |this, cx| {
+                        let going = this
+                            .channels
+                            .get(&channel)
+                            .and_then(|history| history.pending.iter().find(|p| p.message.id.get() == nonce))
+                            .is_some_and(|pending| pending.error.is_none());
+                        if going {
+                            cx.notify();
+                        }
+                        going
+                    })
+                    .unwrap_or(false);
+                if !going {
+                    break;
+                }
+            })
+            .detach();
+        }
         let request = session::runtime().spawn(api.create_message(channel, content, nonce, reply, uploads, stickers));
         cx.spawn(async move |this, cx| {
             let result = match request.await {

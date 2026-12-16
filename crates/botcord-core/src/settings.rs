@@ -31,6 +31,10 @@ pub struct Settings {
     pub disable_notifications: bool,
     /// How zoomed in the app is, in percent, if not 100%.
     pub zoom: Option<u32>,
+    /// The theme: empty for Dark, "onyx", a color theme's id or "custom".
+    pub theme: String,
+    /// The custom color theme's gradient, top and bottom.
+    pub custom_theme: Option<[u32; 2]>,
     /// Microphone, speakers and how the bot talks in calls.
     pub voice: VoiceSettings,
 }
@@ -52,6 +56,12 @@ pub struct VoiceSettings {
     pub push_to_talk_key: Option<String>,
     /// How loud sound must be to send, in dBFS, from -100 to 0.
     pub sensitivity: i32,
+    /// Takes background noise out of the microphone.
+    pub noise_suppression: bool,
+    /// Keys that mute and deafen from anywhere on the desktop, named as
+    /// `push_to_talk_key` is.
+    pub mute_key: Option<String>,
+    pub deafen_key: Option<String>,
     /// How loud each person is, in percent up to 200, by user ID; 100 if
     /// not here.
     pub user_volumes: BTreeMap<String, u32>,
@@ -59,7 +69,7 @@ pub struct VoiceSettings {
 
 impl Default for VoiceSettings {
     fn default() -> Self {
-        Self { input_device: None, output_device: None, input_volume: 100, output_volume: 100, push_to_talk: false, push_to_talk_key: None, sensitivity: -50, user_volumes: BTreeMap::new() }
+        Self { input_device: None, output_device: None, input_volume: 100, output_volume: 100, push_to_talk: false, push_to_talk_key: None, sensitivity: -50, noise_suppression: true, mute_key: None, deafen_key: None, user_volumes: BTreeMap::new() }
     }
 }
 
@@ -116,8 +126,8 @@ mod tests {
         assert_eq!(Settings::load_from(&path).unwrap(), Settings::default());
 
         let settings = Settings { developer_mode: true, hide_dm_profile: true, disable_notifications: true, trusted_domains: vec!["example.com".into()], recent_emoji: vec!["👍".into()], skin_tone: 2,
-            sidebar_width: Some(300), side_panel_width: Some(520), member_list_width: Some(260), dm_profile_width: Some(360), zoom: Some(125),
-            voice: VoiceSettings { input_device: Some("USB Mic".into()), push_to_talk: true, push_to_talk_key: Some("f13".into()), sensitivity: -40, user_volumes: BTreeMap::from([("42".into(), 150)]), ..VoiceSettings::default() } };
+            sidebar_width: Some(300), side_panel_width: Some(520), member_list_width: Some(260), dm_profile_width: Some(360), zoom: Some(125), theme: "onyx".into(), custom_theme: Some([1, 2]),
+            voice: VoiceSettings { input_device: Some("USB Mic".into()), push_to_talk: true, push_to_talk_key: Some("f13".into()), mute_key: Some("f14".into()), sensitivity: -40, user_volumes: BTreeMap::from([("42".into(), 150)]), ..VoiceSettings::default() } };
         settings.save_to(&path).unwrap();
         assert_eq!(Settings::load_from(&path).unwrap(), settings);
 

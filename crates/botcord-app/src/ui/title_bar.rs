@@ -19,7 +19,7 @@ impl RenderOnce for TitleBar {
     fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
         let c = cx.colors();
 
-        KitTitleBar::new().bg(c.base).border_b_0().child(
+        KitTitleBar::new().bg(if c.backdrop.is_some() { transparent_black() } else { c.base }).border_b_0().child(
             div()
                 .flex()
                 .items_center()

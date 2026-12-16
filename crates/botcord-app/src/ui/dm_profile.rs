@@ -123,7 +123,7 @@ impl Render for DmProfile {
             .w(AppSettings::width(Column::DmProfile, cx))
             .h_full()
             .flex_none()
-            .bg(c.sidebar)
+            .bg(c.layer_sidebar)
             .rounded_br(radii.bottom_right)
             .border_t_1()
             .border_l_1()

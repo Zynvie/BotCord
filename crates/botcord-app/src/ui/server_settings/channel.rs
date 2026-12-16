@@ -17,22 +17,38 @@ use crate::zoom::px;
 use serde_json::{Value, json};
 use twilight_model::{
     channel::{
-        Channel, ChannelType,
+        Channel, ChannelFlags, ChannelType,
         permission_overwrite::{PermissionOverwrite, PermissionOverwriteType},
     },
     guild::Permissions,
     id::{
         Id,
-        marker::{ChannelMarker, GenericMarker, GuildMarker},
+        marker::{ChannelMarker, EmojiMarker, GenericMarker, GuildMarker, TagMarker},
     },
 };
 
-use super::{ServerSettings, audit_log::person, divider, label, solid_button, switch_row};
+use super::{ServerSettings, audit_log::person, community::Editing, divider, label, solid_button, switch_row, text_button};
 use crate::{
     session::SessionModel,
     theme::ActiveColors,
     ui::{avatar::Avatar, context_menu::{self, MenuItem}},
 };
+
+/// A forum's tag as the page edits it; new ones have no ID yet.
+#[derive(Clone, PartialEq, Eq)]
+pub(super) struct Tag {
+    id: Option<Id<TagMarker>>,
+    name: String,
+    moderated: bool,
+    emoji_id: Option<Id<EmojiMarker>>,
+    emoji_name: Option<String>,
+}
+
+/// A forum can have this many tags.
+const MOST_TAGS: usize = 20;
+
+/// How long threads stay in the list without messages, in minutes.
+const ARCHIVE_AFTER: &[(u16, &str)] = &[(60, "1 Hour"), (1440, "24 Hours"), (4320, "3 Days"), (10080, "1 Week")];
 
 #[derive(Clone, PartialEq, Eq)]
 pub(super) struct Values {
@@ -40,17 +56,72 @@ pub(super) struct Values {
     nsfw: bool,
     bitrate: u32,
     user_limit: u32,
+    /// Slow mode new threads start with.
+    thread_slowmode: u16,
+    /// Minutes until threads hide: the default for a channel, a thread's own
+    /// for a thread.
+    archive: u16,
+    /// Forums: 0 by recent activity, 1 by creation time.
+    sort: Option<u8>,
+    /// Forums: 0 not set, 1 list, 2 gallery.
+    layout: u8,
+    require_tag: bool,
+    reaction: Option<(Option<Id<EmojiMarker>>, Option<String>)>,
+    tags: Vec<Tag>,
+    /// Threads.
+    locked: bool,
+    archived: bool,
+    invitable: bool,
 }
 
 impl Values {
     fn of(channel: &Channel) -> Self {
+        let thread = channel.thread_metadata.as_ref();
         Self {
             slowmode: channel.rate_limit_per_user.unwrap_or(0),
             nsfw: channel.nsfw.unwrap_or(false),
             bitrate: channel.bitrate.unwrap_or(64000),
             user_limit: channel.user_limit.unwrap_or(0),
+            thread_slowmode: channel.default_thread_rate_limit_per_user.unwrap_or(0),
+            archive: match thread {
+                Some(thread) => thread.auto_archive_duration.number(),
+                None => channel.default_auto_archive_duration.map_or(4320, |duration| duration.number()),
+            },
+            sort: channel.default_sort_order.map(u8::from),
+            layout: channel.default_forum_layout.map_or(0, u8::from),
+            require_tag: channel.flags.is_some_and(|flags| flags.contains(ChannelFlags::REQUIRE_TAG)),
+            reaction: channel.default_reaction_emoji.as_ref().map(|reaction| (reaction.emoji_id, reaction.emoji_name.clone())),
+            tags: channel
+                .available_tags
+                .iter()
+                .flatten()
+                .map(|tag| Tag { id: Some(tag.id), name: tag.name.clone(), moderated: tag.moderated, emoji_id: tag.emoji_id, emoji_name: tag.emoji_name.clone() })
+                .collect(),
+            locked: thread.is_some_and(|thread| thread.locked),
+            archived: thread.is_some_and(|thread| thread.archived),
+            invitable: thread.and_then(|thread| thread.invitable).unwrap_or(true),
         }
     }
+
+    pub(super) fn set_reaction(&mut self, chosen: Option<&super::community::Chosen>) {
+        self.reaction = chosen.map(|chosen| (chosen.id.as_deref().and_then(|id| id.parse().ok()).and_then(Id::new_checked), chosen.id.is_none().then(|| chosen.name.clone())));
+    }
+
+    pub(super) fn set_tag_emoji(&mut self, ix: usize, chosen: Option<&super::community::Chosen>) {
+        if let Some(tag) = self.tags.get_mut(ix) {
+            tag.emoji_id = chosen.and_then(|chosen| chosen.id.as_deref()?.parse().ok()).and_then(Id::new_checked);
+            tag.emoji_name = chosen.filter(|chosen| chosen.id.is_none()).map(|chosen| chosen.name.clone());
+        }
+    }
+}
+
+fn is_forum(kind: ChannelType) -> bool {
+    matches!(kind, ChannelType::GuildForum | ChannelType::GuildMedia)
+}
+
+/// What a tag or reaction emoji looks like, if it has one.
+fn emoji_of(id: Option<Id<EmojiMarker>>, name: Option<&str>, side: Pixels) -> Option<AnyElement> {
+    super::community::emoji_view(id.map(|id| id.to_string()).as_deref(), name, false, side)
 }
 
 pub(super) struct ChannelPage {
@@ -63,6 +134,8 @@ pub(super) struct ChannelPage {
     selected: Option<Id<GenericMarker>>,
     /// None until the list comes in.
     invites: Option<Vec<Invite>>,
+    /// The name of the forum tag being edited.
+    tag_name: Entity<InputState>,
 }
 
 fn input(placeholder: &'static str, window: &mut Window, cx: &mut Context<ServerSettings>) -> Entity<InputState> {
@@ -102,6 +175,23 @@ impl ChannelPage {
             overrides: Vec::new(),
             selected: None,
             invites: None,
+            tag_name: {
+                let state = cx.new(|cx| InputState::new(window, cx).placeholder("Tag name"));
+                cx.subscribe(&state, |this, input, event: &InputEvent, cx| {
+                    if let InputEvent::Change = event
+                        && let Some(Editing::ForumTag(ix)) = this.community.editing
+                    {
+                        let name = input.read(cx).value().to_string();
+                        this.channel_values(cx, |values| {
+                            if let Some(tag) = values.tags.get_mut(ix) {
+                                tag.name = name;
+                            }
+                        });
+                    }
+                })
+                .detach();
+                state
+            },
         }
     }
 
@@ -150,6 +240,66 @@ impl ChannelPage {
         if values.user_limit != now.user_limit {
             changes.insert("user_limit".into(), json!(values.user_limit));
         }
+        if channel.kind.is_thread() {
+            if values.archive != now.archive {
+                changes.insert("auto_archive_duration".into(), json!(values.archive));
+            }
+            if values.locked != now.locked {
+                changes.insert("locked".into(), json!(values.locked));
+            }
+            if values.archived != now.archived {
+                changes.insert("archived".into(), json!(values.archived));
+            }
+            if values.invitable != now.invitable {
+                changes.insert("invitable".into(), json!(values.invitable));
+            }
+            return Some(changes);
+        }
+        if values.thread_slowmode != now.thread_slowmode {
+            changes.insert("default_thread_rate_limit_per_user".into(), json!(values.thread_slowmode));
+        }
+        if values.archive != now.archive && !is_voice(channel.kind) && !is_category(channel.kind) {
+            changes.insert("default_auto_archive_duration".into(), json!(values.archive));
+        }
+        if values.sort != now.sort {
+            changes.insert("default_sort_order".into(), json!(values.sort));
+        }
+        if values.layout != now.layout {
+            changes.insert("default_forum_layout".into(), json!(values.layout));
+        }
+        if values.require_tag != now.require_tag {
+            let flags = channel.flags.unwrap_or(ChannelFlags::empty()).difference(ChannelFlags::REQUIRE_TAG);
+            let flags = if values.require_tag { flags | ChannelFlags::REQUIRE_TAG } else { flags };
+            changes.insert("flags".into(), json!(flags.bits()));
+        }
+        if values.reaction != now.reaction {
+            changes.insert(
+                "default_reaction_emoji".into(),
+                match &values.reaction {
+                    Some((id, name)) => json!({ "emoji_id": id.map(|id| id.to_string()), "emoji_name": name }),
+                    None => Value::Null,
+                },
+            );
+        }
+        if values.tags != now.tags {
+            let tags: Vec<Value> = values
+                .tags
+                .iter()
+                .map(|tag| {
+                    let mut entry = json!({
+                        "name": tag.name.trim(),
+                        "moderated": tag.moderated,
+                        "emoji_id": tag.emoji_id.map(|id| id.to_string()),
+                        "emoji_name": tag.emoji_name,
+                    });
+                    if let Some(id) = tag.id {
+                        entry["id"] = json!(id.to_string());
+                    }
+                    entry
+                })
+                .collect();
+            changes.insert("available_tags".into(), Value::Array(tags));
+        }
         Some(changes)
     }
 
@@ -159,6 +309,15 @@ impl ChannelPage {
 
     pub fn permissions_dirty(&self, channel: Id<ChannelMarker>, session: &Entity<SessionModel>, cx: &App) -> bool {
         channel_of(channel, session, cx).is_some_and(|channel| !channel_settings::same_overrides(&self.overrides, channel.permission_overwrites.as_deref().unwrap_or_default()))
+    }
+
+    /// Why the overview can't be saved as it is.
+    pub fn overview_problem(&self) -> Option<&'static str> {
+        let values = self.values.as_ref()?;
+        if values.tags.iter().any(|tag| tag.name.trim().is_empty()) {
+            return Some("Every tag needs a name.");
+        }
+        None
     }
 
     pub fn save_overview(&self, channel: Id<ChannelMarker>, session: &Entity<SessionModel>, cx: &App) -> Option<botcord_core::session::ApiFuture<()>> {
@@ -236,11 +395,195 @@ impl ServerSettings {
             ChannelType::GuildCategory => "Category",
             ChannelType::GuildVoice | ChannelType::GuildStageVoice => "Voice Channel",
             ChannelType::GuildForum => "Forum Channel",
+            ChannelType::GuildMedia => "Media Channel",
             ChannelType::GuildAnnouncement => "Announcement Channel",
+            ChannelType::PrivateThread => "Private Thread",
+            kind if kind.is_thread() => "Thread",
             _ => "Text Channel",
         };
-        let shown = if matches!(channel.kind, ChannelType::GuildCategory | ChannelType::GuildVoice | ChannelType::GuildStageVoice) { name.to_uppercase() } else { format!("# {name}") };
+        let shown = if matches!(channel.kind, ChannelType::GuildCategory | ChannelType::GuildVoice | ChannelType::GuildStageVoice) { name.to_uppercase() } else if channel.kind.is_thread() { name } else { format!("# {name}") };
         (shown.into(), kind.into())
+    }
+
+    /// Whether these are a thread's settings.
+    pub(super) fn in_thread(&self, cx: &App) -> bool {
+        self.channel.and_then(|channel| channel_of(channel, &self.session, cx)).is_some_and(|channel| channel.kind.is_thread())
+    }
+
+    pub(super) fn stop_forum_editing(&mut self) {
+        if matches!(self.community.editing, Some(Editing::ForumReaction | Editing::ForumTag(_))) {
+            self.community.editing = None;
+            self.community.choosing_emoji = false;
+        }
+    }
+
+    fn edit_tag(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let name = self.channel_page.values.as_ref().and_then(|values| values.tags.get(ix)).map(|tag| tag.name.clone()).unwrap_or_default();
+        // Its name box first, so filling it doesn't rename another tag.
+        self.community.editing = None;
+        self.channel_page.tag_name.update(cx, |input, cx| input.set_value(name, window, cx));
+        self.community.editing = Some(Editing::ForumTag(ix));
+        self.community.choosing_emoji = false;
+        self.channel_page.tag_name.update(cx, |input, cx| input.focus(window, cx));
+        cx.notify();
+    }
+
+    fn add_tag(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(values) = self.channel_page.values.as_mut() else { return };
+        if values.tags.len() >= MOST_TAGS {
+            return;
+        }
+        values.tags.push(Tag { id: None, name: String::new(), moderated: false, emoji_id: None, emoji_name: None });
+        let ix = values.tags.len() - 1;
+        self.edit_tag(ix, window, cx);
+    }
+
+    fn remove_tag(&mut self, ix: usize, cx: &mut Context<Self>) {
+        self.community.editing = None;
+        self.community.choosing_emoji = false;
+        self.channel_values(cx, |values| {
+            if ix < values.tags.len() {
+                values.tags.remove(ix);
+            }
+        });
+    }
+
+    fn open_emoji_choices(&mut self, editing: Editing, window: &mut Window, cx: &mut Context<Self>) {
+        let same = self.community.editing.as_ref() == Some(&editing);
+        self.community.editing = Some(editing);
+        self.community.choosing_emoji = !(same && self.community.choosing_emoji);
+        self.community.emoji_search.update(cx, |input, cx| {
+            input.set_value("", window, cx);
+            input.focus(window, cx);
+        });
+        cx.notify();
+    }
+
+    /// A forum's tags and default reaction.
+    fn render_forum_parts(&self, values: &Values, allowed: bool, cx: &mut Context<Self>) -> AnyElement {
+        let c = cx.colors();
+        let Some(guild) = self.guild else { return div().into_any_element() };
+        let editing = self.community.editing.clone();
+        let choosing = self.community.choosing_emoji;
+        let emoji_box = |id: SharedString, emoji: Option<AnyElement>| {
+            div()
+                .id(id)
+                .size(px(40.))
+                .flex_none()
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(px(6.))
+                .bg(c.base)
+                .when(allowed, |this| this.cursor_pointer().hover(move |style| style.bg(c.hover)))
+                .child(emoji.unwrap_or_else(|| Icon::new(IconName::FaceSlightlySmiling).size(px(20.)).text_color(c.text_muted).into_any_element()))
+        };
+
+        let mut tags = div().flex().flex_col().gap(px(8.));
+        for (ix, tag) in values.tags.iter().enumerate() {
+            let open = editing == Some(Editing::ForumTag(ix));
+            let emoji = emoji_of(tag.emoji_id, tag.emoji_name.as_deref(), px(18.));
+            if !open {
+                tags = tags.child(
+                    div()
+                        .id(("forum-tag", ix))
+                        .px(px(12.))
+                        .py(px(10.))
+                        .rounded(px(8.))
+                        .bg(c.sidebar)
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .when(allowed, |this| {
+                            this.cursor_pointer().hover(move |style| style.bg(c.hover)).on_click(cx.listener(move |this, _, window, cx| this.edit_tag(ix, window, cx)))
+                        })
+                        .children(emoji)
+                        .child(div().flex_1().min_w_0().truncate().text_size(px(14.)).child(if tag.name.trim().is_empty() { "Untitled tag".to_owned() } else { tag.name.clone() }))
+                        .when(tag.moderated, |this| this.child(div().text_size(px(12.)).text_color(c.text_muted).child("Moderators only")))
+                        .when(allowed, |this| this.child(Icon::new(IconName::ChevronRight).size(px(16.)).text_color(c.text_muted))),
+                );
+                continue;
+            }
+            let entity = cx.entity().downgrade();
+            let moderated = tag.moderated;
+            let editor = div()
+                .p(px(12.))
+                .rounded(px(8.))
+                .bg(c.sidebar)
+                .flex()
+                .flex_col()
+                .gap(px(10.))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .child(emoji_box(SharedString::from(format!("forum-tag-emoji-{ix}")), emoji).on_click(cx.listener(move |this, _, window, cx| this.open_emoji_choices(Editing::ForumTag(ix), window, cx))))
+                        .child(div().flex_1().child(Input::new(&self.channel_page.tag_name).h(px(40.)).aria_label("Tag name")))
+                        .child(text_button(("forum-tag-remove", ix), "Remove", c.danger).on_click(cx.listener(move |this, _, _, cx| this.remove_tag(ix, cx))))
+                        .child(solid_button(("forum-tag-done", ix), "Done", c.accent).on_click(cx.listener(|this, _, _, cx| {
+                            this.stop_forum_editing();
+                            cx.notify();
+                        }))),
+                )
+                .when(choosing, |this| this.child(self.render_emoji_choices(guild, true, cx)))
+                .child(switch_row(
+                    ("forum-tag-moderated", ix),
+                    "Only moderators can use this tag",
+                    Some("People who can manage threads can still add and remove it."),
+                    moderated,
+                    true,
+                    move |on, _, cx| {
+                        entity
+                            .update(cx, |this, cx| {
+                                this.channel_values(cx, |values| {
+                                    if let Some(tag) = values.tags.get_mut(ix) {
+                                        tag.moderated = on;
+                                    }
+                                })
+                            })
+                            .ok();
+                    },
+                    cx,
+                ));
+            tags = tags.child(editor);
+        }
+        let can_add = allowed && values.tags.len() < MOST_TAGS;
+
+        let reaction = values.reaction.as_ref().and_then(|(id, name)| emoji_of(*id, name.as_deref(), px(24.)));
+        let has_reaction = reaction.is_some();
+        let reaction_open = editing == Some(Editing::ForumReaction) && choosing;
+        let reaction_box = emoji_box("forum-reaction".into(), reaction).when(allowed, |this| {
+            this.on_click(cx.listener(|this, _, window, cx| this.open_emoji_choices(Editing::ForumReaction, window, cx)))
+        });
+        let reaction_choices = reaction_open.then(|| self.render_emoji_choices(guild, has_reaction, cx));
+
+        div()
+            .flex()
+            .flex_col()
+            .child(divider(cx))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .child(div().flex_1().child(label("TAGS", cx)))
+                    .when(can_add, |this| this.child(text_button("forum-tag-add", "+ Add Tag", c.link).on_click(cx.listener(|this, _, window, cx| this.add_tag(window, cx))))),
+            )
+            .child(div().mb(px(10.)).text_size(px(14.)).text_color(c.text_muted).child(format!("Tags help people find posts. Up to {MOST_TAGS}.")))
+            .when(values.tags.is_empty(), |this| this.child(div().text_size(px(14.)).text_color(c.text_muted).child("No tags yet.")))
+            .child(tags)
+            .child(divider(cx))
+            .child(label("DEFAULT REACTION", cx))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(12.))
+                    .child(reaction_box)
+                    .child(div().text_size(px(14.)).text_color(c.text_muted).child(if has_reaction { "Added to every new post." } else { "Choose an emoji added to every new post." })),
+            )
+            .children(reaction_choices.map(|choices| div().mt(px(8.)).child(choices)))
+            .into_any_element()
     }
 
     pub(super) fn render_channel_overview(&self, allowed: bool, cx: &mut Context<Self>) -> impl IntoElement + use<> {
@@ -249,6 +592,82 @@ impl ServerSettings {
         let Some(values) = self.channel_page.values.clone() else { return div().into_any_element() };
         let entity = cx.entity().downgrade();
         let texty = !is_voice(channel.kind) && !is_category(channel.kind);
+        let thread = channel.kind.is_thread();
+        let forum = is_forum(channel.kind);
+        // Made first: these need the context for clicks.
+        let forum_parts = forum.then(|| self.render_forum_parts(&values, allowed, cx));
+
+        let pick = |id: &'static str, now: String, choices: Vec<(u16, String)>, set: fn(&mut Values, u16)| {
+            let entity = entity.clone();
+            self.select(
+                id,
+                now,
+                move |_| {
+                    choices
+                        .iter()
+                        .map(|(value, name)| {
+                            let (value, entity) = (*value, entity.clone());
+                            MenuItem::action(name.clone(), move |_, cx| {
+                                entity.update(cx, |this, cx| this.channel_values(cx, |values| set(values, value))).ok();
+                            })
+                        })
+                        .collect()
+                },
+                allowed,
+                cx,
+            )
+        };
+        let slowmode_name = |secs: u16| SLOWMODES.iter().find(|(value, _)| *value == secs).map_or_else(|| channel_settings::slowmode_words(secs), |(_, name)| (*name).to_owned());
+        let slowmodes = || SLOWMODES.iter().map(|(secs, name)| (*secs, (*name).to_owned())).collect::<Vec<_>>();
+        let archive_name = ARCHIVE_AFTER.iter().find(|(minutes, _)| *minutes == values.archive).map_or_else(|| format!("{} minutes", values.archive), |(_, name)| (*name).to_owned());
+        let archive = pick("channel-archive", archive_name, ARCHIVE_AFTER.iter().map(|(minutes, name)| (*minutes, (*name).to_owned())).collect(), |values, minutes| values.archive = minutes);
+        let thread_slowmode = pick("channel-thread-slowmode", slowmode_name(values.thread_slowmode), slowmodes(), |values, secs| values.thread_slowmode = secs);
+        let sort = pick(
+            "channel-sort",
+            match values.sort {
+                Some(1) => "Creation Time",
+                Some(_) => "Recent Activity",
+                None => "Not set",
+            }
+            .to_owned(),
+            vec![(0, "Recent Activity".to_owned()), (1, "Creation Time".to_owned())],
+            |values, sort| values.sort = Some(sort as u8),
+        );
+        let layout = pick(
+            "channel-layout",
+            match values.layout {
+                1 => "List View",
+                2 => "Gallery View",
+                _ => "Not set",
+            }
+            .to_owned(),
+            vec![(0, "Not set".to_owned()), (1, "List View".to_owned()), (2, "Gallery View".to_owned())],
+            |values, layout| values.layout = layout as u8,
+        );
+        let switch = |id: &'static str, title: &'static str, note: &'static str, on: bool, set: fn(&mut Values, bool)| {
+            let entity = entity.clone();
+            switch_row(id, title, Some(note), on, allowed, move |on, _, cx| {
+                entity.update(cx, |this, cx| this.channel_values(cx, |values| set(values, on))).ok();
+            }, cx)
+        };
+        let require_tag = forum.then(|| switch(
+            "channel-require-tag",
+            "Require people to tag their posts",
+            "Posts will need at least one tag.",
+            values.require_tag,
+            |values, on| values.require_tag = on,
+        ));
+        let thread_switches = thread.then(|| {
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(16.))
+                .child(switch("thread-locked", "Lock Thread", "Only people who can manage threads can send messages or reopen it.", values.locked, |values, on| values.locked = on))
+                .child(switch("thread-archived", "Close Thread", "It's hidden from the list until someone sends a message, unless it's locked.", values.archived, |values, on| values.archived = on))
+                .when(channel.kind == ChannelType::PrivateThread, |this| {
+                    this.child(switch("thread-invitable", "Allow Anyone to Invite", "Anyone in the thread can add others to it, not only moderators.", values.invitable, |values, on| values.invitable = on))
+                })
+        });
 
         let slowmode_entity = entity.clone();
         let slowmode = self.select(
@@ -321,20 +740,54 @@ impl ServerSettings {
             .flex()
             .flex_col()
             .child(div().text_size(px(20.)).font_weight(FontWeight::SEMIBOLD).mb(px(20.)).child("Overview"))
-            .child(label(if is_category(channel.kind) { "CATEGORY NAME" } else { "CHANNEL NAME" }, cx))
+            .child(label(if is_category(channel.kind) { "CATEGORY NAME" } else if thread { "THREAD NAME" } else { "CHANNEL NAME" }, cx))
             .child(Input::new(&self.channel_page.name).h(px(40.)).disabled(!allowed).aria_label("Channel name"))
+            .when(texty && !thread, |this| {
+                this.child(divider(cx))
+                    .child(label(if forum { "POST GUIDELINES" } else { "CHANNEL TOPIC" }, cx))
+                    .child(Input::new(&self.channel_page.topic).h(px(40.)).disabled(!allowed).aria_label("Channel topic"))
+                    .child(div().mt(px(6.)).text_size(px(12.)).text_color(c.text_muted).child(format!("{} / {}", self.channel_page.topic.read(cx).value().chars().count(), if forum { 4096 } else { 1024 })))
+            })
+            .children(forum_parts)
             .when(texty, |this| {
                 this.child(divider(cx))
-                    .child(label("CHANNEL TOPIC", cx))
-                    .child(Input::new(&self.channel_page.topic).h(px(40.)).disabled(!allowed).aria_label("Channel topic"))
-                    .child(div().mt(px(6.)).text_size(px(12.)).text_color(c.text_muted).child(format!("{} / 1024", self.channel_page.topic.read(cx).value().chars().count())))
-                    .child(divider(cx))
-                    .child(label("SLOWMODE", cx))
+                    .child(label(if forum { "POST SLOWMODE" } else { "SLOWMODE" }, cx))
                     .child(div().w(px(240.)).child(slowmode))
-                    .child(div().mt(px(8.)).text_size(px(14.)).text_color(c.text_muted).child("Members will only be able to send one message and create one thread per this interval, unless they have Bypass Slowmode, Manage Channel or Manage Messages."))
-                    .child(divider(cx))
-                    .child(nsfw)
+                    .child(div().mt(px(8.)).text_size(px(14.)).text_color(c.text_muted).child(if thread {
+                        "Members will only be able to send one message per this interval, unless they have Bypass Slowmode, Manage Threads or Manage Messages."
+                    } else if forum {
+                        "Members will only be able to make one post per this interval, unless they have Bypass Slowmode, Manage Channel or Manage Messages."
+                    } else {
+                        "Members will only be able to send one message and create one thread per this interval, unless they have Bypass Slowmode, Manage Channel or Manage Messages."
+                    }))
             })
+            .when(texty && !thread && channel.kind != ChannelType::GuildAnnouncement || forum, |this| {
+                this.child(divider(cx))
+                    .child(label(if forum { "DEFAULT SLOWMODE IN POSTS" } else { "DEFAULT SLOWMODE IN THREADS" }, cx))
+                    .child(div().w(px(240.)).child(thread_slowmode))
+                    .child(div().mt(px(8.)).text_size(px(14.)).text_color(c.text_muted).child("New threads start with this slowmode."))
+            })
+            .when(texty, |this| {
+                this.child(divider(cx))
+                    .child(label("HIDE AFTER INACTIVITY", cx))
+                    .child(div().w(px(240.)).child(archive))
+                    .child(div().mt(px(8.)).text_size(px(14.)).text_color(c.text_muted).child(if thread {
+                        "The thread stops showing in the channel list after this long without new messages."
+                    } else {
+                        "New threads stop showing in the channel list after this long without new messages."
+                    }))
+            })
+            .when(forum, |this| {
+                this.child(divider(cx))
+                    .child(label("DEFAULT SORT ORDER", cx))
+                    .child(div().w(px(240.)).child(sort))
+                    .when(channel.kind == ChannelType::GuildForum, |this| {
+                        this.child(divider(cx)).child(label("DEFAULT LAYOUT", cx)).child(div().w(px(240.)).child(layout))
+                    })
+            })
+            .when_some(require_tag, |this, row| this.child(divider(cx)).child(row))
+            .when_some(thread_switches, |this, rows| this.child(divider(cx)).child(rows))
+            .when(texty && !thread, |this| this.child(divider(cx)).child(nsfw))
             .when(is_voice(channel.kind), |this| {
                 this.child(divider(cx))
                     .child(div().flex().gap(px(16.)).child(div().flex_1().flex().flex_col().child(label("BITRATE", cx)).child(bitrate)).child(div().flex_1().flex().flex_col().child(label("USER LIMIT", cx)).child(user_limit)))

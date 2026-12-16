@@ -41,11 +41,59 @@ pub struct MicSettings {
     pub push_to_talk: bool,
     /// How loud, in dBFS, sound must be to send in voice activity mode.
     pub threshold_db: f32,
+    /// Takes background noise out with RNNoise before anything else.
+    pub noise_suppression: bool,
 }
 
 impl Default for MicSettings {
     fn default() -> Self {
-        Self { device: None, volume: 1., push_to_talk: false, threshold_db: -50. }
+        Self { device: None, volume: 1., push_to_talk: false, threshold_db: -50., noise_suppression: true }
+    }
+}
+
+/// RNNoise's frame: 10 ms at 48 kHz.
+const FRAME: usize = nnnoiseless::DenoiseState::FRAME_SIZE;
+
+/// Takes background noise out of the microphone with RNNoise, one
+/// denoiser per channel. RNNoise only works at 48 kHz, so other rates pass
+/// through as they are. The audio comes out one frame late.
+#[derive(Default)]
+pub(crate) struct Denoiser {
+    states: Vec<Box<nnnoiseless::DenoiseState<'static>>>,
+    /// Samples waiting for a whole frame, per channel, scaled as RNNoise
+    /// wants them: like 16-bit audio.
+    waiting: Vec<Vec<f32>>,
+    ready: VecDeque<f32>,
+}
+
+impl Denoiser {
+    pub(crate) fn process(&mut self, samples: &mut [f32], channels: usize, rate: u32) {
+        if rate != 48_000 || channels == 0 {
+            return;
+        }
+        if self.states.len() != channels {
+            self.states = (0..channels).map(|_| nnnoiseless::DenoiseState::new()).collect();
+            self.waiting = vec![Vec::with_capacity(FRAME * 2); channels];
+            self.ready = std::iter::repeat_n(0., FRAME * channels).collect();
+        }
+        for frame in samples.chunks(channels) {
+            for (channel, sample) in frame.iter().enumerate() {
+                self.waiting[channel].push(sample * 32768.);
+            }
+        }
+        let mut cleaned = vec![[0f32; FRAME]; channels];
+        while self.waiting[0].len() >= FRAME {
+            for (channel, state) in self.states.iter_mut().enumerate() {
+                state.process_frame(&mut cleaned[channel], &self.waiting[channel][..FRAME]);
+                self.waiting[channel].drain(..FRAME);
+            }
+            for at in 0..FRAME {
+                self.ready.extend(cleaned.iter().map(|channel| channel[at] / 32768.));
+            }
+        }
+        for sample in samples {
+            *sample = self.ready.pop_front().unwrap_or(0.);
+        }
     }
 }
 
@@ -78,6 +126,7 @@ struct Shared {
     volume: AtomicU32,
     threshold: AtomicU32,
     push_to_talk: AtomicBool,
+    noise_suppression: AtomicBool,
     pressed: AtomicBool,
     open: AtomicBool,
     closed: AtomicBool,
@@ -131,6 +180,7 @@ impl Microphone {
             volume: AtomicU32::new(1f32.to_bits()),
             threshold: AtomicU32::new((-50f32).to_bits()),
             push_to_talk: AtomicBool::new(false),
+            noise_suppression: AtomicBool::new(true),
             pressed: AtomicBool::new(false),
             open: AtomicBool::new(false),
             closed: AtomicBool::new(false),
@@ -167,6 +217,7 @@ impl Microphone {
         store(&self.shared.volume, settings.volume);
         store(&self.shared.threshold, settings.threshold_db);
         self.shared.push_to_talk.store(settings.push_to_talk, Ordering::Relaxed);
+        self.shared.noise_suppression.store(settings.noise_suppression, Ordering::Relaxed);
     }
 
     /// The push-to-talk key went down or up.
@@ -231,12 +282,18 @@ where
 {
     let mut gate = Gate::default();
     let mut samples = Vec::new();
+    let mut denoiser = Denoiser::default();
+    let (channels, rate) = (usize::from(config.channels), config.sample_rate.0);
     device.build_input_stream(
         config,
         move |data: &[T], _| {
             let volume = load(&shared.volume);
             samples.clear();
             samples.extend(data.iter().map(|sample| cpal::Sample::to_sample::<f32>(*sample) * volume));
+            // Cleaned first, so noise alone doesn't open the gate either.
+            if shared.noise_suppression.load(Ordering::Relaxed) {
+                denoiser.process(&mut samples, channels, rate);
+            }
             let level = level_db(&samples);
             store(&shared.level, level);
             let was_open = shared.open.load(Ordering::Relaxed);
@@ -346,6 +403,30 @@ impl MediaSource for MicReader {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn denoises() {
+        let mut denoiser = Denoiser::default();
+        // Other rates pass through.
+        let mut samples = vec![0.25f32; 882];
+        denoiser.process(&mut samples, 2, 44_100);
+        assert!(samples.iter().all(|sample| *sample == 0.25));
+        // Steady hiss at 48 kHz comes out much quieter, one frame late.
+        let mut seed = 1u32;
+        let mut noise = || {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (seed >> 8) as f32 / (1 << 24) as f32 * 0.1 - 0.05
+        };
+        let mut last = 0.;
+        for _ in 0..100 {
+            let mut samples: Vec<f32> = (0..960).map(|_| noise()).collect();
+            let before = level_db(&samples);
+            denoiser.process(&mut samples, 2, 48_000);
+            assert_eq!(samples.len(), 960);
+            last = before - level_db(&samples);
+        }
+        assert!(last > 6., "only {last} dB quieter");
+    }
 
     #[test]
     fn levels() {

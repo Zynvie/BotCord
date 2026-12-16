@@ -10,6 +10,11 @@ repository.workspace = true
 dirs.workspace = true
 http = "1"
 futures-util = { version = "0.3", default-features = false }
+bytes = "1"
+http-body-util = "0.1"
+hyper = { version = "1", features = ["client", "http1", "http2"] }
+hyper-rustls = { version = "0.27", default-features = false, features = ["http1", "http2", "rustls-platform-verifier"] }
+hyper-util = { version = "0.1", features = ["client-legacy", "http1", "http2", "tokio"] }
 jiff = "0.2"
 keyring = "4"
 rustls = { version = "0.23", default-features = false, features = ["ring"] }

@@ -20,7 +20,7 @@ use botcord_core::{
     suggest::{self, Suggestion},
 };
 use gpui_kit::assets::IconName;
-use gpui_kit::component::{ActiveTheme as _, Icon};
+use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _};
 use gpui_kit::component::input::{Editor, EditorState, Enter, Escape, IndentInline, Input, InputEvent, InputState, MoveDown, MoveUp, Paste, Textarea, TextareaState};
 use gpui_kit::component::message_scroller::{MessageScroller, MessageScrollerState};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -247,6 +247,9 @@ pub struct ChatView {
     thread_list: Option<Entity<super::thread_list::ThreadList>>,
     /// Pinned messages, under the header's pin button.
     pins: Entity<super::pins::PinsList>,
+    /// The inbox and the search box's results, in the main pane only.
+    inbox: Option<Entity<super::inbox::InboxPanel>>,
+    search: Option<Entity<super::search::SearchPanel>>,
     /// Whether the list is away from the newest messages, for the bar on
     /// top of the message box.
     scrolled_up: bool,
@@ -300,6 +303,11 @@ impl ChatView {
             Pane::Side => (None, None),
         };
         let pins = cx.new(|cx| super::pins::PinsList::new(session.clone(), cx));
+        let (inbox, search) = if pane == Pane::Main {
+            (Some(cx.new(|cx| super::inbox::InboxPanel::new(session.clone(), cx))), Some(cx.new(|cx| super::search::SearchPanel::new(session.clone(), window, cx))))
+        } else {
+            (None, None)
+        };
         let subscriptions = vec![
             cx.subscribe(&pins, |this, _, super::pins::JumpToPin(channel, message), cx| {
                 let (channel, message) = (*channel, *message);
@@ -408,6 +416,8 @@ impl ChatView {
             forum,
             thread_list,
             pins,
+            inbox,
+            search,
             scrolled_up: false,
             composer_height: Rc::default(),
             formatting,
@@ -493,6 +503,13 @@ impl ChatView {
     }
 
     /// Whether the bot may post in the open channel.
+    /// Seconds between messages in this channel, if it has slow mode.
+    fn slowmode(&self, cx: &App) -> Option<u16> {
+        let channel = self.channel?;
+        let model = self.session.read(cx);
+        model.cache()?.channel(channel)?.rate_limit_per_user.filter(|secs| *secs > 0)
+    }
+
     fn can_send(&self, cx: &App) -> bool {
         let model = self.session.read(cx);
         let (Some(channel), Some(cache), Status::Ready(user)) = (self.channel, model.cache(), &model.status) else {
@@ -1046,6 +1063,11 @@ impl ChatView {
         if !enter.shift && !enter.secondary && let Some(selected) = self.suggesting.as_ref().map(|suggesting| suggesting.selected) {
             self.accept_suggestion(selected, window, cx);
             cx.stop_propagation();
+        } else if enter.shift && !enter.secondary {
+            // A plain line break: the box is a code editor underneath and
+            // would copy the line's indent, which Discord doesn't.
+            self.composer.update(cx, |composer, cx| composer.replace("\n", window, cx));
+            cx.stop_propagation();
         }
     }
 
@@ -1403,7 +1425,32 @@ impl ChatView {
         });
         // Its row is always there, so the list doesn't jump when someone
         // starts typing.
-        let typing = div().h(px(18.)).px_2().flex().items_center().text_size(px(13.)).text_color(c.text_muted).children(typing);
+        let slowmode = self.slowmode(cx).map(|secs| {
+            let tip = format!(
+                "Slowmode is enabled. Members can send one message every {}. Bots aren't slowed down.",
+                botcord_core::channel_settings::slowmode_words(secs)
+            );
+            div()
+                .id("slowmode")
+                .ml_auto()
+                .flex_none()
+                .flex()
+                .items_center()
+                .gap_1()
+                .pl_2()
+                .child(Icon::empty().path("icons/timer.svg").size(px(14.)))
+                .child("Slowmode is enabled")
+                .with_tooltip("slowmode-tip", Tooltip::text(tip))
+        });
+        let typing = div()
+            .h(px(18.))
+            .px_2()
+            .flex()
+            .items_center()
+            .text_size(px(13.))
+            .text_color(c.text_muted)
+            .child(div().flex_1().min_w_0().flex().items_center().children(typing))
+            .children(slowmode);
         // Joined to the top of the box, like Discord's.
         let older = (self.scrolled_up && self.channel.is_some()).then(|| {
             jump_to_present(replying, cx).on_click(cx.listener(|this, _, _, cx| this.messages.update(cx, |messages, cx| messages.jump_to_present(cx))))
@@ -1472,7 +1519,7 @@ pub(super) struct MessagesView {
     scrolled_up: bool,
     /// Where unread messages started in the open channel, as the session says.
     new_since: Option<(Id<ChannelMarker>, u64)>,
-    _subscriptions: [Subscription; 3],
+    _subscriptions: [Subscription; 4],
 }
 
 impl EventEmitter<MessageAction> for MessagesView {}
@@ -1495,6 +1542,8 @@ impl MessagesView {
         let subscriptions = [
             // Invite cards fill in once Discord says where they lead.
             cx.observe(&invite_cards, |_, _, cx| cx.notify()),
+            // Upload progress bars.
+            cx.observe(&store, |_, _, cx| cx.notify()),
             cx.subscribe(&store, |this, _, HistoryChanged(channel), cx| {
                 this.sync(*channel, cx);
                 this.check_seek(*channel, cx);
@@ -1991,7 +2040,7 @@ impl MessagesView {
                 .with_list_style(StyleRefinement::default().pt(px(0.)).pb(px(0.)))
                 .scrollbar(true)
                 .jump_button(false)
-                .with_bottom_fade(c.chat),
+                .with_bottom_fade(c.layer_chat),
             )
             .when_some(top_notice, |this, notice| {
                 this.child(div().absolute().top_2().left_0().right_0().flex().justify_center().child(notice))
@@ -2083,12 +2132,56 @@ impl Render for ChatView {
                                 .with_tooltip("show-threads-tip", Tooltip::text("Threads")),
                         )
                     })
+                    .when_some(self.search.clone().filter(|_| !is_dm), |header, search| {
+                        let input = search.read(cx).input.clone();
+                        let open = search.read(cx).is_open();
+                        header.child(
+                            div()
+                                .w(px(220.))
+                                .flex_none()
+                                .flex()
+                                .items_center()
+                                .child(Input::new(&input).small().prefix(Icon::new(IconName::Search).size(px(14.)).text_color(c.text_muted)))
+                                .when(open, |this| this.border_b_2().border_color(c.accent)),
+                        )
+                    })
                     .when(is_dm, |header| {
                         let shown = AppSettings::dm_profile(cx);
                         header.child(
                             header_button("toggle-dm-profile", IconName::CircleUser, shown, cx)
                                 .on_click(move |_, _, cx| AppSettings::set_dm_profile(!shown, cx))
                                 .with_tooltip("toggle-dm-profile-tip", Tooltip::text(if shown { "Hide User Profile" } else { "Show User Profile" })),
+                        )
+                    })
+                    .when_some(self.inbox.clone(), |header, inbox| {
+                        let open = inbox.read(cx).is_open();
+                        let new = self.session.read(cx).inbox.new;
+                        header.child(
+                            div()
+                                .relative()
+                                .child(header_button("show-inbox", IconName::Inbox, open, cx).on_click(move |_, _, cx| inbox.update(cx, |inbox, cx| inbox.toggle(cx))).with_tooltip("show-inbox-tip", Tooltip::text("Inbox")))
+                                .when(new > 0, |this| {
+                                    this.child(
+                                        div()
+                                            .absolute()
+                                            .top(px(-3.))
+                                            .right(px(-4.))
+                                            .min_w(px(16.))
+                                            .h(px(16.))
+                                            .px(px(4.))
+                                            .rounded_full()
+                                            .bg(c.danger)
+                                            .border_2()
+                                            .border_color(c.chat)
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .text_size(px(10.))
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(white())
+                                            .child(if new > 99 { "99+".to_owned() } else { new.to_string() }),
+                                    )
+                                }),
                         )
                     })
                     .into_any_element()
@@ -2120,7 +2213,7 @@ impl Render for ChatView {
             .relative()
             .flex()
             .flex_col()
-            .bg(c.chat)
+            .bg(c.layer_chat)
             .border_t_1()
             .border_color(c.border)
             .child(
@@ -2140,6 +2233,8 @@ impl Render for ChatView {
             .child(self.emoji_picker.clone())
             .when_some(self.thread_list.clone(), |this, list| this.child(list))
             .child(self.pins.clone())
+            .when_some(self.inbox.clone(), |this, inbox| this.child(inbox))
+            .when_some(self.search.clone(), |this, search| this.child(search))
             .when(can_drop, |this| {
                 // Files dragged over the chat light it up, and go in the
                 // message box when dropped.

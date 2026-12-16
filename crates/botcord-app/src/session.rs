@@ -106,6 +106,8 @@ pub struct SessionModel {
     pub self_deaf: bool,
     /// Which channels have something new, kept per bot.
     pub unread: Unreads,
+    /// Messages that mentioned the bot.
+    pub inbox: botcord_core::inbox::Inbox,
     /// Servers and channels that don't notify, kept per bot.
     pub mutes: Mutes,
     /// A message to scroll to and highlight once its channel shows.
@@ -204,6 +206,7 @@ impl SessionModel {
             self_mute: false,
             self_deaf: false,
             unread: Unreads::default(),
+            inbox: botcord_core::inbox::Inbox::default(),
             mutes: Mutes::default(),
             jump_to: None,
             new_since: None,
@@ -904,15 +907,21 @@ impl SessionModel {
 
     /// Writes what was read, the DM list and where the app is, after a
     /// moment's quiet.
+    /// Saves the inbox after a change made elsewhere.
+    pub fn save_inbox(&mut self, cx: &mut Context<Self>) {
+        self.save_later(cx);
+    }
+
     fn save_later(&mut self, cx: &mut Context<Self>) {
         self.save_unread = Some(cx.spawn(async move |this, cx| {
             cx.background_executor().timer(Duration::from_secs(2)).await;
-            let Ok((read, dms, places)) = this.update(cx, |this, _| (this.unread.snapshot(), this.dms.snapshot(), this.places())) else { return };
+            let Ok((read, dms, places, inbox)) = this.update(cx, |this, _| (this.unread.snapshot(), this.dms.snapshot(), this.places(), this.inbox.snapshot())) else { return };
             let mutes = places.as_ref().map(|(bot, _)| (*bot, this.update(cx, |this, _| this.mutes.clone()).unwrap_or_default()));
             let saved = session::runtime()
                 .spawn_blocking(move || {
                     unread::save(read)?;
                     dms::save(dms)?;
+                    botcord_core::inbox::save(inbox)?;
                     if let Some(mutes) = mutes {
                         mutes::save(mutes)?;
                     }
@@ -1192,6 +1201,7 @@ impl SessionModel {
                 self.guild_order = ready.guilds.iter().map(|guild| guild.id).collect();
                 if self.viewer() != Some(ready.user.id) {
                     self.unread = Unreads::load(ready.user.id.get());
+                    self.inbox = botcord_core::inbox::Inbox::load(ready.user.id.get());
                     self.dms = Dms::load(ready.user.id.get());
                     self.mutes = Mutes::load(ready.user.id.get());
                     self.new_since = None;
@@ -1277,6 +1287,10 @@ impl SessionModel {
                 let changed = listed | self.unread.arrived(message.channel_id.get(), message.id.get(), message.author.id.get(), mentions, open);
                 if mentions && Some(message.author.id) != me {
                     self.notify(message, open, cx);
+                    if !dm {
+                        self.inbox.add(message);
+                        self.save_later(cx);
+                    }
                 }
                 self.messages.update(cx, |messages, cx| messages.handle(&event, me, cx));
                 if changed {
@@ -1296,6 +1310,20 @@ impl SessionModel {
             | Event::ReactionRemove(_)
             | Event::ReactionRemoveAll(_)
             | Event::ReactionRemoveEmoji(_) => {
+                // The inbox keeps its copies up to date.
+                let inbox_changed = match &event {
+                    Event::MessageUpdate(update) => {
+                        self.inbox.update(update);
+                        false
+                    }
+                    Event::MessageDelete(deleted) => self.inbox.remove(deleted.id),
+                    Event::MessageDeleteBulk(deleted) => deleted.ids.iter().fold(false, |changed, id| self.inbox.remove(*id) | changed),
+                    _ => false,
+                };
+                if inbox_changed {
+                    self.save_later(cx);
+                    cx.notify();
+                }
                 // Only the chat shows messages, and it listens to the store.
                 self.messages.update(cx, |messages, cx| messages.handle(&event, me, cx));
                 return;

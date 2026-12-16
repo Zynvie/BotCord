@@ -135,7 +135,7 @@ impl RenderOnce for ChannelSidebar {
             .h_full()
             .flex()
             .flex_col()
-            .bg(c.sidebar)
+            .bg(c.layer_sidebar)
             .border_t_1()
             .border_l_1()
             .border_color(c.border)
@@ -285,7 +285,7 @@ fn dm_sidebar(session: Entity<SessionModel>, cx: &App) -> impl IntoElement + use
         .h_full()
         .flex()
         .flex_col()
-        .bg(c.sidebar)
+        .bg(c.layer_sidebar)
         .border_t_1()
         .border_l_1()
         .border_color(c.border)
@@ -693,8 +693,8 @@ pub fn channel_menu(session: &Entity<SessionModel>, guild: Option<Id<GuildMarker
         items.push(MenuItem::Separator);
     }
     let thread = session.read(cx).cache().and_then(|cache| cache.channel(channel)).is_some_and(|channel| channel.kind.is_thread());
-    if let Some(guild) = guild.filter(|_| !thread) {
-        items.push(MenuItem::action("Edit Channel", move |window, cx| super::server_settings::open_channel(guild, channel, window, cx)).icon(IconName::Settings));
+    if let Some(guild) = guild {
+        items.push(MenuItem::action(if thread { "Edit Thread" } else { "Edit Channel" }, move |window, cx| super::server_settings::open_channel(guild, channel, window, cx)).icon(IconName::Settings));
         items.push(MenuItem::Separator);
     }
     if let Some(follow) = follow_menu(session, channel, cx) {

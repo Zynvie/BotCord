@@ -3,6 +3,7 @@
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::Icon;
+use gpui_kit::component::switch::Switch;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use crate::zoom::px;
@@ -139,7 +140,7 @@ fn mode_row(push_to_talk: bool, cx: &App) -> impl IntoElement {
 }
 
 /// Shows a key the way it's printed on keyboards.
-fn key_label(key: &str) -> String {
+pub(super) fn key_label(key: &str) -> String {
     match key {
         "space" => "Space".into(),
         "`" => "`".into(),
@@ -310,8 +311,41 @@ pub fn render(recording: bool, record: impl Fn(bool, &mut App) + 'static, cx: &A
                             .child("Speak to see the level: green sends, yellow stays quiet. Move the knob to where only your voice goes past it."),
                     ),
             )
-        })        .child(div().h(px(1.)).bg(c.border))
+        })
+        .child(div().h(px(1.)).bg(c.border))
+        .child(noise_suppression(settings.noise_suppression, cx))
+        .child(div().h(px(1.)).bg(c.border))
         .child(spotify(cx))
+}
+
+/// RNNoise, in place of Discord's Krisp, which can't be used outside it.
+fn noise_suppression(on: bool, cx: &App) -> impl IntoElement {
+    let c = cx.colors();
+    div().child(heading("NOISE SUPPRESSION", cx)).child(
+        div()
+            .flex()
+            .items_center()
+            .gap(px(16.))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .text_size(px(14.))
+                    .line_height(px(20.))
+                    .text_color(c.text_muted)
+                    .child("Takes out background noise like fans, typing and traffic before your mic sends, so only your voice goes through. Uses RNNoise, and works with microphones running at 48 kHz."),
+            )
+            .child(
+                Switch::new("noise-suppression")
+                    .checked(on)
+                    .color(c.success)
+                    .accessibility_label("Noise Suppression")
+                    .on_click(|checked, _, cx| {
+                        let on = *checked;
+                        AppSettings::set_voice(cx, move |voice| voice.noise_suppression = on);
+                    }),
+            ),
+    )
 }
 
 /// Connecting a Spotify Premium account, so Spotify links play Spotify's own

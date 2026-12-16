@@ -248,7 +248,7 @@ pub fn check_token(token: String) -> JoinHandle<Result<BotUser, LoginError>> {
 }
 
 /// An error and its causes, like "request failed: connection refused".
-fn error_chain(error: &dyn std::error::Error) -> String {
+pub(crate) fn error_chain(error: &dyn std::error::Error) -> String {
     let mut text = error.to_string();
     let mut source = error.source();
     while let Some(cause) = source {
@@ -568,6 +568,16 @@ impl Api for HttpApi {
         stickers: Vec<Id<StickerMarker>>,
     ) -> ApiFuture<Message> {
         let client = self.0.clone();
+        if !uploads.is_empty()
+            && let Some(token) = client.token().map(str::to_owned)
+        {
+            // Sent by hand so the bytes can be counted for the progress bar.
+            let payload = message_payload(&content, nonce, reply, &uploads, &stickers).to_string();
+            return Box::pin(async move {
+                let body = crate::upload::post(&token, channel.get(), nonce, payload, &uploads).await?;
+                serde_json::from_slice(&body).map_err(|error| ApiError::Network(error.to_string()))
+            });
+        }
         Box::pin(async move {
             let mentions = reply.map(ReplyTo::allowed_mentions);
             let files: Vec<Attachment> = uploads
@@ -896,6 +906,30 @@ impl Api for HttpApi {
     }
 }
 
+/// A new message as Discord's JSON, with its files listed but not in it.
+fn message_payload(content: &str, nonce: u64, reply: Option<ReplyTo>, uploads: &[Upload], stickers: &[Id<StickerMarker>]) -> serde_json::Value {
+    let silent = crate::message_actions::silent(content);
+    let mut body = serde_json::json!({ "content": silent.unwrap_or(content), "nonce": nonce.to_string() });
+    if silent.is_some() {
+        body["flags"] = crate::message_actions::SUPPRESS_NOTIFICATIONS.into();
+    }
+    if let Some(reply) = reply {
+        body["message_reference"] = serde_json::json!({ "message_id": reply.message.to_string(), "fail_if_not_exists": false });
+        body["allowed_mentions"] = serde_json::to_value(reply.allowed_mentions()).unwrap_or_default();
+    }
+    if !uploads.is_empty() {
+        body["attachments"] = uploads
+            .iter()
+            .enumerate()
+            .map(|(ix, upload)| serde_json::json!({ "id": ix, "filename": upload.sent_name() }))
+            .collect();
+    }
+    if !stickers.is_empty() {
+        body["sticker_ids"] = stickers.iter().map(ToString::to_string).collect();
+    }
+    body
+}
+
 /// Records every call it passes on, for DevTools.
 struct RecordingApi(Arc<dyn Api>);
 
@@ -962,25 +996,12 @@ impl Api for RecordingApi {
         uploads: Vec<Upload>,
         stickers: Vec<Id<StickerMarker>>,
     ) -> ApiFuture<Message> {
-        let silent = crate::message_actions::silent(&content);
-        let mut body = serde_json::json!({ "content": silent.unwrap_or(&content), "nonce": nonce.to_string() });
-        if silent.is_some() {
-            body["flags"] = crate::message_actions::SUPPRESS_NOTIFICATIONS.into();
-        }
-        if let Some(reply) = reply {
-            body["message_reference"] = serde_json::json!({ "message_id": reply.message.to_string(), "fail_if_not_exists": false });
-            body["allowed_mentions"] = serde_json::to_value(reply.allowed_mentions()).unwrap_or_default();
-        }
-        if !uploads.is_empty() {
-            // The files themselves go alongside, not in the JSON.
-            body["attachments"] = uploads
-                .iter()
-                .enumerate()
-                .map(|(ix, upload)| serde_json::json!({ "id": ix, "filename": upload.sent_name(), "size": upload.bytes.len() }))
-                .collect();
-        }
-        if !stickers.is_empty() {
-            body["sticker_ids"] = stickers.iter().map(ToString::to_string).collect();
+        let mut body = message_payload(&content, nonce, reply, &uploads, &stickers);
+        // The files themselves go alongside, not in the JSON.
+        if let Some(attachments) = body.get_mut("attachments").and_then(serde_json::Value::as_array_mut) {
+            for (attachment, upload) in attachments.iter_mut().zip(&uploads) {
+                attachment["size"] = upload.bytes.len().into();
+            }
         }
         let call = self.0.create_message(channel, content, nonce, reply, uploads, stickers);
         record(ApiSource::App, "POST", format!("channels/{channel}/messages"), Some(&body.to_string()), call, json_answer)

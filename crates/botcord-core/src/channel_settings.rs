@@ -112,6 +112,18 @@ pub const SLOWMODES: &[(u16, &str)] = &[
     (1800, "30m"), (3600, "1h"), (7200, "2h"), (21600, "6h"),
 ];
 
+/// A slow mode's wait in words, like "5 seconds" or "1 hour".
+pub fn slowmode_words(secs: u16) -> String {
+    let (count, unit) = match secs {
+        0..60 => (secs, "second"),
+        60..3600 if secs.is_multiple_of(60) => (secs / 60, "minute"),
+        3600.. if secs.is_multiple_of(3600) => (secs / 3600, "hour"),
+        3600.. if secs.is_multiple_of(60) => (secs / 60, "minute"),
+        _ => (secs, "second"),
+    };
+    format!("{count} {unit}{}", if count == 1 { "" } else { "s" })
+}
+
 /// Bitrates a voice channel can use without boosts, in bits a second.
 pub const BITRATES: &[(u32, &str)] = &[(8000, "8kbps"), (32000, "32kbps"), (64000, "64kbps"), (96000, "96kbps")];
 
@@ -346,6 +358,16 @@ pub fn reorder(api: &Arc<dyn Api>, guild: Id<GuildMarker>, moves: &[Move]) -> Ap
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn words_slowmodes() {
+        assert_eq!(slowmode_words(1), "1 second");
+        assert_eq!(slowmode_words(5), "5 seconds");
+        assert_eq!(slowmode_words(60), "1 minute");
+        assert_eq!(slowmode_words(90), "90 seconds");
+        assert_eq!(slowmode_words(7200), "2 hours");
+        assert_eq!(slowmode_words(5400), "90 minutes");
+    }
 
     fn slot(id: u64, category: bool, voice: bool, position: i32, parent: Option<u64>) -> Slot {
         Slot { id: Id::new(id), category, voice, position, parent: parent.map(Id::new) }

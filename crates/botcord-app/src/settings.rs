@@ -75,6 +75,32 @@ impl AppSettings {
         cx.refresh_windows();
     }
 
+    /// The theme picked: "" for Dark, "onyx", a color theme's id or "custom".
+    pub fn theme(cx: &App) -> (String, Option<[u32; 2]>) {
+        let saved = &cx.global::<Self>().saved;
+        (saved.theme.clone(), saved.custom_theme)
+    }
+
+    /// Switches to a theme, and keeps it for next time.
+    pub fn set_theme(id: &str, custom: Option<[u32; 2]>, cx: &mut App) {
+        let saved = &mut cx.global_mut::<Self>().saved;
+        saved.theme = id.to_owned();
+        if custom.is_some() {
+            saved.custom_theme = custom;
+        }
+        Self::save(cx);
+        Self::apply_theme(cx);
+    }
+
+    /// Draws with the saved theme from now on.
+    pub fn apply_theme(cx: &mut App) {
+        let (id, custom) = Self::theme(cx);
+        let colors = crate::theme::Colors::named(&id, custom);
+        crate::theme::apply_to_components(&colors, cx);
+        cx.set_global(colors);
+        cx.refresh_windows();
+    }
+
     pub fn developer_mode(cx: &App) -> bool {
         DEV_BUILD || cx.global::<Self>().saved.developer_mode
     }

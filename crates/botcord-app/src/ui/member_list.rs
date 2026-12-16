@@ -149,7 +149,7 @@ impl Render for MemberList {
             .flex_none()
             .flex()
             .flex_col()
-            .bg(c.sidebar)
+            .bg(c.layer_sidebar)
             .rounded_br(radii.bottom_right)
             .border_t_1()
             .border_color(c.border)

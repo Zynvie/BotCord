@@ -2,12 +2,13 @@
 //! their cards, making and changing them, starting, ending and canceling
 //! them, and who is interested.
 
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
 
 use botcord_core::{
-    events::{self, Draft},
+    events::{self, Draft, REPEATS, Repeat},
     messages::avatar_url,
     session::{self, ApiError, ApiFuture},
 };
@@ -85,6 +86,7 @@ struct Form {
     old_cover: Option<String>,
     /// The start it had, which can stay in the past when changing a live one.
     old_start: Option<i64>,
+    repeat: Repeat,
 }
 
 pub struct EventsModal {
@@ -108,6 +110,8 @@ pub struct EventsModal {
     end_date: Entity<InputState>,
     end_time: Entity<InputState>,
     description: Entity<TextareaState>,
+    /// Where the frequency box is, to open its choices under it.
+    repeat_box: Rc<Cell<Option<Bounds<Pixels>>>>,
     focus: FocusHandle,
 }
 
@@ -141,7 +145,8 @@ impl EventsModal {
             shown: 0,
             error: None,
             ask: None,
-            form: Form { kind: EntityType::Voice, channel: None, image: None, picture: None, old_cover: None, old_start: None },
+            form: Form { kind: EntityType::Voice, channel: None, image: None, picture: None, old_cover: None, old_start: None, repeat: Repeat::Never },
+            repeat_box: Rc::default(),
             focus: cx.focus_handle(),
         }
     }
@@ -279,6 +284,7 @@ impl EventsModal {
             picture: event.as_ref().and_then(|event| self.covers.get(&event.id).cloned()),
             old_cover: event.as_ref().and_then(|event| events::cover_url(event, 600)),
             old_start: draft.as_ref().map(|draft| draft.start),
+            repeat: draft.as_ref().map_or(Repeat::Never, |draft| draft.repeat),
         };
         self.view = View::Form(event.map(|event| event.id));
         self.shown += 1;
@@ -381,6 +387,7 @@ impl EventsModal {
             start,
             end,
             image: self.form.image.clone(),
+            repeat: self.form.repeat,
         };
         let check_start = self.form.old_start != Some(start);
         match draft.problem(jiff::Timestamp::now().as_second(), check_start) {
@@ -532,6 +539,8 @@ impl EventsModal {
             EntityType::Voice => (IconName::Volume2, channel_name.unwrap_or_else(|| "Voice channel".into())),
             _ => (IconName::MapPin, events::location(event).unwrap_or("Somewhere else").to_owned()),
         };
+        let repeat = Repeat::of(event.recurrence_rule.as_ref());
+        let repeat_text = repeat.label(start, tz);
         let id = event.id;
         let count = self.counts.get(&id).copied().or(event.user_count);
         let modal = cx.entity();
@@ -595,6 +604,7 @@ impl EventsModal {
                             .text_color(when_color)
                             .child(Icon::new(when_icon).size(px(16.)))
                             .child(when_text)
+                            .when(repeat != Repeat::Never, |this| this.child(Icon::empty().path("icons/repeat.svg").size(px(14.))).child(div().font_weight(FontWeight::NORMAL).child(repeat_text)))
                             .when_some(creator, |this, creator| this.child(div().flex_1()).child(div().font_weight(FontWeight::NORMAL).text_color(c.text_muted).child(format!("by {creator}")))),
                     )
                     .child(div().mt_1().text_size(px(17.)).font_weight(FontWeight::SEMIBOLD).child(event.name.clone()))
@@ -777,6 +787,8 @@ impl EventsModal {
             .child(Input::new(&self.name))
             .child(label("START DATE AND TIME", cx))
             .child(pair(&self.start_date, &self.start_time))
+            .child(label("EVENT FREQUENCY", cx))
+            .child(self.render_repeat(cx))
             .child(label(end_label, cx))
             .child(pair(&self.end_date, &self.end_time))
             .child(div().mt_1().text_size(px(12.)).text_color(c.text_muted).child("Dates are YYYY-MM-DD and times 20:00 or 8:00 PM, in your time zone."))
@@ -805,6 +817,63 @@ impl EventsModal {
             )
             .into_any_element();
         ((if editing { "Edit Event" } else { "Create Event" }).into(), body, Some(footer))
+    }
+
+    /// The frequency box: its choices are worked out from the start typed in.
+    fn render_repeat(&self, cx: &mut Context<Self>) -> AnyElement {
+        let c = cx.colors();
+        let tz = TimeZone::system();
+        let text = |input: &Entity<InputState>| input.read(cx).value().trim().to_owned();
+        let start = events::parse_local(&text(&self.start_date), &text(&self.start_time), &tz).ok();
+        let shown = match (self.form.repeat, start) {
+            (repeat, Some(start)) => repeat.label(start, &tz),
+            (Repeat::Never, None) => "Does not repeat".into(),
+            (_, None) => "Repeats".into(),
+        };
+        let cell = self.repeat_box.clone();
+        let at = cell.clone();
+        let modal = cx.entity();
+        div()
+            .id("event-repeat")
+            .h(px(40.))
+            .px(px(12.))
+            .rounded(px(8.))
+            .border_1()
+            .border_color(c.border)
+            .flex()
+            .items_center()
+            .justify_between()
+            .cursor_pointer()
+            .hover(|style| style.bg(c.hover))
+            .child(div().truncate().child(shown))
+            .child(Icon::new(IconName::ChevronDown).size(px(16.)).text_color(c.text_muted))
+            .child(canvas(move |bounds, _, _| cell.set(Some(bounds)), |_, _, _, _| {}).absolute().inset_0())
+            .on_click(move |_, window, cx| {
+                let Some(start) = start else {
+                    modal.update(cx, |this, cx| {
+                        this.error = Some("Fill in the start date and time first.".into());
+                        cx.notify();
+                    });
+                    return;
+                };
+                let tz = TimeZone::system();
+                let items = REPEATS
+                    .iter()
+                    .map(|repeat| {
+                        let (repeat, modal) = (*repeat, modal.clone());
+                        MenuItem::action(repeat.label(start, &tz), move |_, cx| {
+                            modal.update(cx, |this, cx| {
+                                this.form.repeat = repeat;
+                                cx.notify();
+                            });
+                        })
+                    })
+                    .collect();
+                if let Some(bounds) = at.get() {
+                    context_menu::open_under(items, bounds, window, cx);
+                }
+            })
+            .into_any_element()
     }
 
     fn render_interested(&self, id: Id<ScheduledEventMarker>, load: &Load<Vec<GuildScheduledEventUser>>, cx: &mut Context<Self>) -> (SharedString, AnyElement, Option<AnyElement>) {

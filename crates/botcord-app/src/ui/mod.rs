@@ -32,6 +32,10 @@ mod dm_profile;
 mod forum;
 mod thread_list;
 mod pins;
+mod found;
+mod inbox;
+mod keybind_settings;
+mod search;
 mod forward;
 mod invites;
 mod new_dm;
@@ -175,6 +179,7 @@ impl AppShell {
         let voice = cx.new(|cx| crate::voice::VoiceModel::new(&session, cx));
         cx.observe(&voice, |_, _, cx| cx.notify()).detach();
         cx.set_global(crate::voice::AppVoice(voice));
+        crate::keybinds::Keybinds::install(session.clone(), cx);
         let sounds = cx.new(|cx| crate::soundboard::SoundboardModel::new(&session, cx));
         cx.observe(&sounds, |_, _, cx| cx.notify()).detach();
         cx.set_global(crate::soundboard::AppSoundboard(sounds));
@@ -248,7 +253,20 @@ impl Render for AppShell {
                 .size_full()
                 .flex()
                 .flex_col()
-                .bg(c.base)
+                .relative()
+                .map(|this| match c.backdrop {
+                    Some((top, bottom)) => this.bg(linear_gradient(180., linear_color_stop(top, 0.), linear_color_stop(bottom, 1.))).child(
+                        div()
+                            .absolute()
+                            .inset_0()
+                            .bg(c.layer_base)
+                            .rounded_tl(radii.top_left)
+                            .rounded_tr(radii.top_right)
+                            .rounded_bl(radii.bottom_left)
+                            .rounded_br(radii.bottom_right),
+                    ),
+                    None => this.bg(c.base),
+                })
                 .rounded_tl(radii.top_left)
                 .rounded_tr(radii.top_right)
                 .rounded_bl(radii.bottom_left)
@@ -268,6 +286,9 @@ impl Render for AppShell {
                         return;
                     }
                     push_to_talk(&event.keystroke, true, cx);
+                    if !event.is_held {
+                        crate::keybinds::key_down(&event.keystroke.key, cx);
+                    }
                     if let Some(level) = crate::zoom::from_keystroke(&event.keystroke) {
                         AppSettings::set_zoom(level, cx);
                         cx.stop_propagation();

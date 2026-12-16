@@ -13,7 +13,10 @@ use serde_json::{Value, json};
 use twilight_model::{
     guild::{
         Permissions,
-        scheduled_event::{EntityType, GuildScheduledEvent, GuildScheduledEventUser, Status},
+        scheduled_event::{
+            EntityType, GuildScheduledEvent, GuildScheduledEventUser, Status,
+            recurrence_rule::{RecurrenceRule, RecurrenceRuleFrequency},
+        },
     },
     id::{
         Id,
@@ -99,6 +102,78 @@ pub struct Draft {
     /// A new cover: its bytes and file name, or `None` to remove it.
     /// Left out, it stays as it is.
     pub image: Option<Option<(Vec<u8>, String)>>,
+    pub repeat: Repeat,
+}
+
+/// How often an event happens again, as Discord's event form offers it.
+/// Discord only takes these few shapes of recurrence rule, each worked
+/// out from the start.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Repeat {
+    #[default]
+    Never,
+    Weekly,
+    OtherWeek,
+    /// On the same weekday of the month, like the second Tuesday.
+    Monthly,
+    Yearly,
+    Weekdays,
+    /// A rule Discord made some other way, left as it is.
+    Other,
+}
+
+/// The choices the form shows, in Discord's order.
+pub const REPEATS: [Repeat; 6] = [Repeat::Never, Repeat::Weekly, Repeat::OtherWeek, Repeat::Monthly, Repeat::Yearly, Repeat::Weekdays];
+
+const NTH: [&str; 5] = ["first", "second", "third", "fourth", "fifth"];
+
+impl Repeat {
+    /// The rule's words for an event starting at `start`: "Weekly on
+    /// Wednesday", "Monthly on the fourth Wednesday".
+    pub fn label(self, start: i64, tz: &TimeZone) -> String {
+        let at = zoned(start, tz);
+        let day = at.strftime("%A");
+        match self {
+            Repeat::Never => "Does not repeat".into(),
+            Repeat::Weekly => format!("Weekly on {day}"),
+            Repeat::OtherWeek => format!("Every other {day}"),
+            Repeat::Monthly => format!("Monthly on the {} {day}", NTH[(at.day() as usize - 1) / 7]),
+            Repeat::Yearly => format!("Annually on {}", at.strftime("%B %-d")),
+            Repeat::Weekdays => "Every weekday (Monday to Friday)".into(),
+            Repeat::Other => "Repeats".into(),
+        }
+    }
+
+    /// What an event's rule is.
+    pub fn of(rule: Option<&RecurrenceRule>) -> Self {
+        let Some(rule) = rule else { return Repeat::Never };
+        let days = rule.by_weekday.as_ref().map_or(0, Vec::len);
+        match (rule.frequency, rule.interval) {
+            (RecurrenceRuleFrequency::Weekly, 1) if days <= 1 => Repeat::Weekly,
+            (RecurrenceRuleFrequency::Weekly, 2) if days <= 1 => Repeat::OtherWeek,
+            (RecurrenceRuleFrequency::Monthly, 1) if rule.by_n_weekday.is_some() => Repeat::Monthly,
+            (RecurrenceRuleFrequency::Yearly, 1) => Repeat::Yearly,
+            (RecurrenceRuleFrequency::Daily, 1) if days == 5 => Repeat::Weekdays,
+            _ => Repeat::Other,
+        }
+    }
+
+    /// The recurrence rule Discord takes for it. Discord reads the rule
+    /// against the start in UTC, so the days come from that.
+    fn rule(self, start: i64) -> Value {
+        let at = zoned(start, &TimeZone::UTC);
+        let weekday = at.weekday().to_monday_zero_offset();
+        let mut rule = json!({"start": iso(start), "interval": 1});
+        match self {
+            Repeat::Never | Repeat::Other => return Value::Null,
+            Repeat::Weekly => (rule["frequency"], rule["by_weekday"]) = (json!(2), json!([weekday])),
+            Repeat::OtherWeek => (rule["frequency"], rule["by_weekday"], rule["interval"]) = (json!(2), json!([weekday]), json!(2)),
+            Repeat::Monthly => (rule["frequency"], rule["by_n_weekday"]) = (json!(1), json!([{"n": (at.day() - 1) / 7 + 1, "day": weekday}])),
+            Repeat::Yearly => (rule["frequency"], rule["by_month"], rule["by_month_day"]) = (json!(0), json!([at.month()]), json!([at.day()])),
+            Repeat::Weekdays => (rule["frequency"], rule["by_weekday"]) = (json!(3), json!([0, 1, 2, 3, 4])),
+        }
+        rule
+    }
 }
 
 impl Draft {
@@ -156,6 +231,11 @@ impl Draft {
                 }
             }
         }
+        match self.repeat {
+            Repeat::Other => {}
+            Repeat::Never if new => {}
+            repeat => body["recurrence_rule"] = repeat.rule(self.start),
+        }
         match &self.image {
             Some(Some((bytes, file))) => body["image"] = json!(data_uri(bytes, file)),
             Some(None) if !new => body["image"] = Value::Null,
@@ -175,6 +255,7 @@ impl Draft {
             start: start(event),
             end: end(event),
             image: None,
+            repeat: Repeat::of(event.recurrence_rule.as_ref()),
         }
     }
 }
@@ -301,7 +382,28 @@ mod tests {
             start: 2000,
             end: Some(5000),
             image: None,
+            repeat: Repeat::Never,
         }
+    }
+
+    #[test]
+    fn builds_repeats() {
+        let tz = TimeZone::UTC;
+        let start = parse_local("2026-12-20", "20:00", &tz).unwrap();
+        assert_eq!(Repeat::Weekly.label(start, &tz), "Weekly on Sunday");
+        assert_eq!(Repeat::Monthly.label(start, &tz), "Monthly on the third Sunday");
+        assert_eq!(Repeat::Yearly.label(start, &tz), "Annually on December 20");
+        assert_eq!(Repeat::Weekly.rule(start)["by_weekday"], json!([6]));
+        assert_eq!(Repeat::OtherWeek.rule(start)["interval"], 2);
+        assert_eq!(Repeat::Monthly.rule(start)["by_n_weekday"], json!([{"n": 3, "day": 6}]));
+        assert_eq!(Repeat::Yearly.rule(start)["by_month_day"], json!([20]));
+        assert_eq!(Repeat::Weekdays.rule(start)["frequency"], 3);
+        let draft = Draft { start, repeat: Repeat::Weekly, ..draft() };
+        assert_eq!(draft.body(true)["recurrence_rule"]["frequency"], 2);
+        assert!(Draft { repeat: Repeat::Never, ..draft.clone() }.body(true).get("recurrence_rule").is_none());
+        assert_eq!(Draft { repeat: Repeat::Never, ..draft.clone() }.body(false)["recurrence_rule"], Value::Null);
+        let rule: RecurrenceRule = serde_json::from_value(draft.body(true)["recurrence_rule"].clone()).unwrap();
+        assert_eq!(Repeat::of(Some(&rule)), Repeat::Weekly);
     }
 
     #[test]

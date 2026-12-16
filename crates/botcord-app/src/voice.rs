@@ -709,6 +709,7 @@ fn mic_settings(cx: &App) -> MicSettings {
         volume: voice.input_volume as f32 / 100.,
         push_to_talk: voice.push_to_talk,
         threshold_db: voice.sensitivity as f32,
+        noise_suppression: voice.noise_suppression,
     }
 }
 

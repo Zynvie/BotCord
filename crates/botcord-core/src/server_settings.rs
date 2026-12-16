@@ -18,7 +18,7 @@ use crate::session::{Api, ApiError, ApiFuture, Cache, RawMethod, RawResponse};
 
 /// What Discord said, as an error the UI can show: its message, and the
 /// first field it complained about.
-fn refusal(response: &RawResponse) -> ApiError {
+pub(crate) fn refusal(response: &RawResponse) -> ApiError {
     if response.status == 403 {
         return ApiError::Forbidden;
     }

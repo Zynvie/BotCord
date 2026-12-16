@@ -96,6 +96,8 @@ struct Opened {
     corner: Anchor,
     /// The submenu shown, by its item's place.
     submenu: Option<usize>,
+    /// How wide the top list is.
+    width: Pixels,
 }
 
 pub struct ContextMenu {
@@ -144,11 +146,21 @@ pub fn open_above(items: Vec<MenuItem>, button: Bounds<Pixels>, window: &mut Win
     show(items, point(button.left(), button.top() - px(8.)), Anchor::BottomLeft, window, cx);
 }
 
+/// Opens a menu just under `field`, as wide as it, the way a dropdown
+/// opens.
+pub fn open_under(items: Vec<MenuItem>, field: Bounds<Pixels>, window: &mut Window, cx: &mut App) {
+    show_wide(items, field.bottom_left() + point(px(0.), px(4.)), Anchor::TopLeft, field.size.width.max(px(WIDTH)), window, cx);
+}
+
 fn show(items: Vec<MenuItem>, at: Point<Pixels>, corner: Anchor, window: &mut Window, cx: &mut App) {
+    show_wide(items, at, corner, px(WIDTH), window, cx);
+}
+
+fn show_wide(items: Vec<MenuItem>, at: Point<Pixels>, corner: Anchor, width: Pixels, window: &mut Window, cx: &mut App) {
     let items = tidy(items);
     let Some(menu) = cx.try_global::<Menus>().map(|menus| menus.0.clone()) else { return };
     menu.update(cx, |menu, cx| {
-        menu.opened = (!items.is_empty()).then(|| Opened { items: Rc::new(items), at, corner, submenu: None });
+        menu.opened = (!items.is_empty()).then(|| Opened { items: Rc::new(items), at, corner, submenu: None, width });
         menu.focus.focus(window, cx);
         cx.notify();
     });
@@ -158,7 +170,7 @@ impl Render for ContextMenu {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let Some(opened) = &self.opened else { return div().into_any_element() };
         // Submenus open to the left when there's no room on the right.
-        let flip = opened.at.x + px(WIDTH) * 2. + px(16.) > window.viewport_size().width;
+        let flip = opened.at.x + opened.width + px(WIDTH) + px(16.) > window.viewport_size().width;
         let list = self.list(opened.items.clone(), opened.submenu, flip, true, window, cx);
         let menu = div()
             .id("context-menu")
@@ -239,7 +251,7 @@ impl ContextMenu {
         div()
             .id(if top { "menu-list" } else { "menu-sublist" })
             .when(scrolls, |this| this.max_h(tallest).overflow_y_scroll())
-            .w(px(WIDTH))
+            .w(if top { self.opened.as_ref().map_or(px(WIDTH), |opened| opened.width) } else { px(WIDTH) })
             .p(px(6.))
             .rounded(px(8.))
             .bg(c.tooltip)

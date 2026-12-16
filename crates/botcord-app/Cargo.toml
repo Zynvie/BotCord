@@ -33,6 +33,8 @@ miniz_oxide = "0.8"
 notify-rust = "4"
 anyhow = "1"
 tokio = { version = "1", features = ["sync"] }
+syntect = { version = "5.3", default-features = false, features = ["parsing", "regex-fancy"] }
+two-face = { version = "0.4.5", default-features = false, features = ["syntect-fancy"] }
 
 [target.'cfg(any(target_os = "linux", target_os = "freebsd"))'.dependencies]
 arboard = { version = "3.7.0", default-features = false, features = ["wayland-data-control"] }
